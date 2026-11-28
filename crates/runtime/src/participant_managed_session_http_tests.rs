@@ -94,7 +94,7 @@ async fn signed_round(
     watch: &Value,
     peer: &str,
     nonce: &str,
-) {
+) -> String {
     let sent = frontend
         .call(
             AgentRequest::parse(
@@ -132,6 +132,25 @@ async fn signed_round(
         panic!("target harness did not send a correlated signed reply for {nonce}")
     });
     eprintln!("verified signed reply for {nonce}");
+    id.as_str().unwrap().to_owned()
+}
+
+async fn consumed(registry: &Path, workspace: &str, peer: &str, id: &str) {
+    let profile = Connect::inspect(registry).unwrap()
+        .profile_for_scope(Some(peer), Some(workspace)).unwrap().unwrap();
+    let client = RuntimeClient::connect(profile.receive_endpoint_path.unwrap(),
+        &profile.expected_origin, &profile.expected_actor).await.unwrap();
+    let bindings = client.call(json!({"method":"bindings"})).await.unwrap();
+    let watch = bindings.as_array().unwrap().iter().find(|binding| binding["workspace_id"] == workspace).unwrap();
+    tokio::time::timeout(Duration::from_secs(25), async {
+        loop {
+            let page = client.call(json!({"method":"inbox","options":watch,"after":0,"limit":32})).await.unwrap();
+            if !page["items"].as_array().unwrap().iter().any(|item| item["envelope"]["message"]["message_id"] == id) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }).await.expect("signed challenge remained pending after the reply");
 }
 
 struct CodexCleanup(PathBuf);
@@ -415,7 +434,7 @@ async fn independent_managed_sessions(reviewer_harness: &str) {
                     .unwrap();
                 writeln!(
                     config,
-                    "\n[mcp_servers.{name}.tools.peerwork_reply]\napproval_mode = \"approve\""
+                    "\n[mcp_servers.{name}.tools.peerwork_reply]\napproval_mode = \"approve\"\n[mcp_servers.{name}.tools.peerwork_consume]\napproval_mode = \"approve\""
                 )
                 .unwrap();
             }
@@ -510,7 +529,7 @@ async fn independent_managed_sessions(reviewer_harness: &str) {
         let watches = receiver.call(json!({"method":"bindings"})).await.unwrap();
         let watch = &watches[0];
         assert_eq!(watch["workspace_id"], workspace);
-        tokio::join!(
+        let (b_message, c_message) = tokio::join!(
             signed_round(
                 &rebound,
                 &receiver,
@@ -526,6 +545,8 @@ async fn independent_managed_sessions(reviewer_harness: &str) {
                 review_nonces[0]
             ),
         );
+        tokio::join!(consumed(&location, &workspace, "builder", &b_message),
+            consumed(&location, &workspace, "reviewer", &c_message));
         let stopped = wait_state(&rebound, "stop", "implement", None, "STOPPED").await;
         assert_eq!(stopped["stop_effect"], "DEDICATED_CODEX_HOST_EXITED");
         assert_eq!(
@@ -534,11 +555,9 @@ async fn independent_managed_sessions(reviewer_harness: &str) {
                 .unwrap()["state"],
             "STOPPED"
         );
-        assert_eq!(
-            session(&rebound, "status", "review", None).await.unwrap()["state"],
-            "READY"
-        );
-        signed_round(
+        let after = wait_state(&rebound, "status", "review", None, "READY").await;
+        assert_eq!(after["session"], c["session"]);
+        let message = signed_round(
             &rebound,
             &receiver,
             watch,
@@ -546,6 +565,7 @@ async fn independent_managed_sessions(reviewer_harness: &str) {
             review_nonces[1],
         )
         .await;
+        consumed(&location, &workspace, "reviewer", &message).await;
     }
     let stopped = wait_state(&rebound, "stop", "review", None, "STOPPED").await;
     assert_eq!(stopped["stop_effect"], review_stop);

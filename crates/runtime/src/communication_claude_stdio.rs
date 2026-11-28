@@ -54,7 +54,7 @@ impl ClaudeStdio {
             return Err("HOST_CONFIG_INVALID");
         }
         let peerwork = std::env::current_exe().map_err(|_| "HOST_CONFIG_INVALID")?;
-        let mcp = json!({"mcpServers":{(server):{"type":"stdio","command":peerwork,
+        let mcp = json!({"mcpServers":{(server):{"type":"stdio","command":peerwork,"alwaysLoad":true,
             "args":["agent","--local",registry,"--participant",participant,"--workspace",workspace,"mcp"]}}}).to_string();
         let path = Path::new(text(config, "launch_fence")?);
         let fence = SecureStateStore::open(path).map_err(|_| "HOST_SESSION_ALREADY_OWNED")?;

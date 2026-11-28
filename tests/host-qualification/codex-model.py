@@ -47,12 +47,15 @@ class Model(BaseHTTPRequestHandler):
             message = json.dumps(history[user_index].get('content'), ensure_ascii=False).replace('\\"','"')
             batch = re.search(r'"batch"\s*:\s*"([A-Za-z0-9_-]{43})"', message)
         seen = set()
+        consume_requested = False
         next_action = None
         results = []
         for obj in objects(output):
             if obj.get('type') == 'function_call' and str(obj.get('name','')).endswith('peerwork_reply'):
                 arguments = json.loads(obj.get('arguments','{}'))
                 seen.add(arguments.get('operation_id'))
+            if obj.get('type') == 'function_call' and str(obj.get('name', '')).endswith('peerwork_consume'):
+                consume_requested = True
             if 'state' in obj or 'error' in obj or 'code' in obj:
                 results.append({k:obj[k] for k in ('state','code','operation_id','error') if k in obj})
         for obj in objects(output):
@@ -67,6 +70,9 @@ class Model(BaseHTTPRequestHandler):
                 operation = 'fixture-reply-' + nonce
                 if operation not in seen:
                     next_action = ('peerwork_reply', {'scope': obj['scope'], 'item': item['item'], 'operation_id': operation, 'text': 'PONG '+nonce, 'wait_ms':5000})
+                    break
+                if not consume_requested and any(result.get('state') == 'ACCEPTED' for result in results):
+                    next_action = ('peerwork_consume', {'scope': obj['scope'], 'items': [item['item']]})
                     break
             if next_action:
                 break

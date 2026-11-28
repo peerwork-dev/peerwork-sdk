@@ -19,7 +19,7 @@ python3 tests/host-qualification/run.py \
   --claude /path/to/claude
 ```
 
-The default runs all cases. Repeat `--case` to select specific cases and omit
+The default runs the offline cases. Repeat `--case` to select specific cases and omit
 unused hosts. Pass `--postgres-library-path` for a relocatable PostgreSQL
 distribution, or both `--runner-loader` and `--runner-libraries` for a test runner
 with its own compatible loader. When launched as root, PostgreSQL runs as the
@@ -40,3 +40,11 @@ points the Gemini provider at a deterministic loopback endpoint. The managed
 Claude Code runner uses the supported print-mode stream and a loopback Messages
 fixture. Always select the host version being qualified explicitly. An
 installed service or live user inbox is never an input to these cases.
+
+The explicit `--case claude-channel-smoke` tests the real interactive Claude
+Channel with a synthetic MCP server and the loopback Messages fixture. It
+temporarily allows only `api.anthropic.com:443`, proves an unsolicited turn,
+cuts existing and new egress, and verifies a second unsolicited turn in that
+session. This case reports `CHANNEL_SMOKE_PASS`. It qualifies Channel transport
+under the selected test conditions. The managed, signed Peerwork case reports
+its own result independently.

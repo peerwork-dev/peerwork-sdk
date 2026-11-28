@@ -79,8 +79,14 @@ class Completion(BaseHTTPRequestHandler):
                     ]})
                 elif "functionResponse" in part:
                     response = part["functionResponse"]
+                    body = response["response"]
+                    output = body.get("output") if isinstance(body, dict) else None
+                    if isinstance(output, str) and output.startswith("Created At:"):
+                        record = output.split("\n", 2)
+                        if len(record) == 3 and record[1].startswith("Completed At:"):
+                            body = json.JSONDecoder().raw_decode(record[2].lstrip())[0]
                     messages.append({"role": "tool", "tool_call_id": pending[response["name"]],
-                                     "content": json.dumps(response["response"])})
+                                     "content": json.dumps(body)})
                 elif "text" in part:
                     messages.append({"role": "assistant" if content["role"] == "model" else "user",
                                      "content": part["text"]})

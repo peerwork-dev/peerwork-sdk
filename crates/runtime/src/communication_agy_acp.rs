@@ -43,7 +43,9 @@ impl Session {
                 return Err("HOST_CONFIG_INVALID");
             }
             let suffix = super::mcp_server(config)?.ok_or("HOST_CONFIG_INVALID")?;
-            let name = format!("peerwork_{suffix}");
+            // Match the installed project entry so project loading on later
+            // turns cannot add a second server for the same Peerwork scope.
+            let name = format!("peerwork-{suffix}");
             let executable = std::env::current_exe().map_err(|_| "HOST_CONFIG_INVALID")?;
             mcp = json!([{"name":name,"command":executable,
                 "args":["agent","--local",registry,"--participant",participant,"--workspace",workspace,"mcp"],
@@ -60,7 +62,7 @@ impl Session {
                         | "peerwork_subscriptions" | "peerwork_recover");
                     (ordinary_read || ordinary_work).then_some(name)
                 })
-                .map(|tool| format!("mcp_{name}_{tool}"))
+                .flat_map(|tool| [format!("mcp_{name}_{tool}"), format!("mcp_peerwork_{suffix}_{tool}")])
                 .collect();
         } else if config.get("mcp_server").is_some() {
             return Err("HOST_CONFIG_INVALID");

@@ -251,8 +251,8 @@ def run_cases(args, case_names, postgres_url):
                             parsed = json.loads(request.read_text())
                             observations.append({
                                 "tool_count": len(parsed.get("tools", [])),
-                                "peerwork_tools": [tool["function"]["name"] for tool in parsed.get("tools", [])
-                                                   if "peerwork" in tool["function"]["name"]],
+                                "inbox_tools": [tool["function"]["name"] for tool in parsed.get("tools", [])
+                                                if tool["function"]["name"].endswith("peerwork_inbox")],
                                 "last_tool_result": next((str(item.get("content", ""))[:300]
                                     for item in reversed(parsed["messages"]) if item["role"] == "tool"), None),
                             })
@@ -322,19 +322,28 @@ def main():
         parser.add_argument("--" + name, type=lambda path: Path(path).resolve(strict=True))
     parser.add_argument("--postgres-user", default="nobody",
                         help="unprivileged fixture owner when the TEST launcher runs as root")
-    parser.add_argument("--case", choices=CASES, action="append")
+    parser.add_argument("--case", choices=[*CASES, "claude-channel-smoke"], action="append")
     parser.add_argument("--isolated-fixture", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if bool(args.runner_loader) != bool(args.runner_libraries):
         parser.error("--runner-loader and --runner-libraries must be supplied together")
     selected = list(dict.fromkeys(args.case or CASES))
-    for harness in set().union(*(CASES[name][1] for name in selected)):
+    offline_cases = [name for name in selected if name in CASES]
+    harnesses = set().union(*(CASES[name][1] for name in offline_cases))
+    if "claude-channel-smoke" in selected:
+        harnesses.add("claude")
+    for harness in sorted(harnesses):
         if getattr(args, harness) is None:
             parser.error(f"--{harness} is required for the selected cases")
     if args.isolated_fixture:
-        return run_cases(args, selected, os.environ["PEERWORK_QUALIFICATION_POSTGRES_URL"])
+        return run_cases(args, offline_cases, os.environ["PEERWORK_QUALIFICATION_POSTGRES_URL"])
     print(json.dumps({"suite": "peerwork-host-qualification", "sdk_sha256": digest(args.sdk),
                       "test_runner_sha256": digest(args.runner), "cases": selected}), flush=True)
+    if "claude-channel-smoke" in selected:
+        result = subprocess.run([sys.executable, "-B", SUITE / "channel.py", args.claude],
+                                check=False).returncode
+        if result or not offline_cases:
+            return result
     return postgres_fixture(args, [sys.executable, __file__, *sys.argv[1:]])
 
 

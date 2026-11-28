@@ -708,7 +708,8 @@ pub(crate) struct RetirementControl {
 impl Drop for Host {
     fn drop(&mut self) {
         // Retain the physical-session locks until owned provider IO/processes
-        // are terminal. A second bridge must not overlap a managed CLI exit.
+        // are terminal. A draining Claude print turn keeps its durable process
+        // fence until a later owner can verify that it exited.
         self.agy_stdio.take();
         self.claude_stdio.take();
         self.codex.take();
