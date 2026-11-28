@@ -64,17 +64,18 @@ def relay(left, right):
         return
 
 
-def outer(executable):
-    with tempfile.TemporaryDirectory(prefix="pw-channel-qualification-") as directory:
-        root = Path(directory)
-        live = set()
-        lock = threading.Lock()
-        disabled = threading.Event()
-        sockets = 0
+@contextlib.contextmanager
+def egress_gate(root, rounds):
+    live = set()
+    lock = threading.Lock()
+    disabled = threading.Event()
+    sockets = 0
+    completed = []
 
-        class Connect(socketserver.BaseRequestHandler):
-            def handle(self):
-                nonlocal sockets
+    class Connect(socketserver.BaseRequestHandler):
+        def handle(self):
+            nonlocal sockets
+            with lock:
                 if disabled.is_set():
                     self.request.sendall(b"N")
                     return
@@ -83,27 +84,38 @@ def outer(executable):
                 except OSError:
                     self.request.sendall(b"N")
                     return
-                with target:
+                live.add(target)
+                sockets += 1
+            with target:
+                try:
+                    self.request.sendall(b"Y")
+                    relay(self.request, target)
+                finally:
                     with lock:
-                        if disabled.is_set():
-                            self.request.sendall(b"N")
-                            return
-                        live.add(target)
-                        sockets += 1
-                    try:
-                        self.request.sendall(b"Y")
-                        relay(self.request, target)
-                    finally:
-                        with lock:
-                            live.discard(target)
+                        live.discard(target)
 
-        class Relay(socketserver.ThreadingUnixStreamServer):
-            daemon_threads = True
+    class Relay(socketserver.ThreadingUnixStreamServer):
+        daemon_threads = True
 
-        def cut(stop):
-            while not (root / "cut").exists():
-                if stop.wait(.05):
-                    return
+    stop = threading.Event()
+
+    def await_file(name):
+        while not (root / name).exists():
+            if stop.wait(.05):
+                return False
+        return True
+
+    def cut():
+        for begin, close, observed in rounds:
+            if begin and not await_file(begin):
+                return
+            with lock:
+                before = sockets
+                disabled.clear()
+                if begin:
+                    (root / f"{begin}-ready").touch()
+            if not await_file(close):
+                return
             with lock:
                 disabled.set()
                 for target in tuple(live):
@@ -112,40 +124,40 @@ def outer(executable):
                     except OSError:
                         pass
                     target.close()
-            (root / "cut-observed").touch()
+                completed.append(sockets > before)
+            (root / observed).touch()
 
-        def run():
-            stop = threading.Event()
-            watcher = threading.Thread(target=cut, args=(stop,), daemon=True)
-            watcher.start()
-            try:
-                return subprocess.run(["unshare", "-Urn", sys.executable, "-B", __file__,
-                    str(executable), str(root)], timeout=110, check=False).returncode
-            finally:
-                stop.set()
-                watcher.join(2)
+    with Relay(str(root / "egress.sock"), Connect) as broker:
+        disabled.set()
+        watcher = threading.Thread(target=cut, daemon=True)
+        watcher.start()
+        threading.Thread(target=broker.serve_forever, daemon=True).start()
+        try:
+            yield completed
+        finally:
+            stop.set()
+            watcher.join(2)
+            broker.shutdown()
 
-        with Relay(str(root / "egress.sock"), Connect) as broker:
-            threading.Thread(target=broker.serve_forever, daemon=True).start()
-            try:
-                result = run()
-            finally:
-                broker.shutdown()
-        if result == 0 and (not disabled.is_set() or sockets == 0):
+
+def outer(executable):
+    with tempfile.TemporaryDirectory(prefix="pw-channel-qualification-") as directory:
+        root = Path(directory)
+        with egress_gate(root, [(None, "cut", "cut-observed")]) as completed:
+            result = subprocess.run(["unshare", "-Urn", sys.executable, "-B", __file__,
+                str(executable), str(root)], timeout=110, check=False).returncode
+        if result == 0 and completed != [True]:
             raise RuntimeError("Channel test did not exercise and close Anthropic egress")
         return result
 
 
-def inner(executable, root):
-    from run import enable_loopback, stop_group
-    enable_loopback()
-
+def local_proxy(root, stack):
     class Proxy(BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
 
         def do_CONNECT(self):
-            if self.path != "api.anthropic.com:443" or (root / "cut-observed").exists():
+            if self.path != "api.anthropic.com:443":
                 self.send_error(403)
                 return
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
@@ -157,6 +169,17 @@ def inner(executable, root):
                 self.send_response(200, "Connection Established")
                 self.end_headers()
                 relay(self.connection, connection)
+
+    proxy = ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+    stack.callback(proxy.server_close)
+    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    stack.callback(proxy.shutdown)
+    return f"http://127.0.0.1:{proxy.server_port}"
+
+
+def inner(executable, root):
+    from run import enable_loopback, stop_group
+    enable_loopback()
 
     class Model:
         output = root
@@ -177,11 +200,7 @@ def inner(executable, root):
     home = root / "home"
     home.mkdir()
     with contextlib.ExitStack() as stack:
-        proxy = ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
-        stack.callback(proxy.server_close)
-        threading.Thread(target=proxy.serve_forever, daemon=True).start()
-        stack.callback(proxy.shutdown)
-        proxy_url = f"http://127.0.0.1:{proxy.server_port}"
+        proxy_url = local_proxy(root, stack)
         env = {"HOME": str(home), "PATH": "/usr/local/bin:/usr/bin:/bin", "TERM": "xterm-256color",
                "LANG": "C.UTF-8", "HTTP_PROXY": proxy_url, "HTTPS_PROXY": proxy_url,
                "NO_PROXY": "127.0.0.1,localhost"}

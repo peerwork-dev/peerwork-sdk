@@ -50,3 +50,12 @@ cuts existing and new egress, and verifies a second unsolicited turn in that
 session. This case reports `CHANNEL_SMOKE_PASS`. It qualifies Channel transport
 under the selected test conditions. The managed, signed Peerwork case reports
 its own result independently.
+
+Select `--case claude-channel-signed` to exercise the installed Peerwork
+Channel against real Claude Code. It creates synthetic Peers in the product
+fixture, starts a disposable Claude conversation, and then exits and resumes
+the exact conversation. In each launch it waits for an unsolicited startup
+check, closes Anthropic egress, and verifies an authenticated Peerwork reply
+and consumption for a fresh message. The two launch checks must each exercise
+the allowlisted connection. This is an internal compatibility check of the
+selected Claude executable and its local fixture settings.

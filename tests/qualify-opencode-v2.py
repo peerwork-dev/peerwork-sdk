@@ -56,7 +56,7 @@ class Model(ThreadingHTTPServer):
         text = current[0]['content']
         if isinstance(text, list):
             text = ' '.join(p.get('text', '') for p in text)
-        match = re.search(r'\{"batch":"([A-Za-z0-9_-]{43})"\}', text)
+        match = re.search(r'\{"batch":"([A-Za-z0-9_-]{43}|claude-activation-[A-Za-z0-9_-]{32})"\}', text)
         if not match:
             return None, 'Synthetic qualification: no notification.'
         batch = match[1]
@@ -74,6 +74,10 @@ class Model(ThreadingHTTPServer):
                 page = json.loads(content)
                 if 'content' in page:
                     page = json.loads(next(v['text'] for v in page['content'] if v['type'] == 'text'))
+                if batch.startswith('claude-activation-'):
+                    assert page['state'] == 'CLAUDE_CHANNEL_CONFIRMED', 'CHANNEL_STARTUP_READ_NOT_CONFIRMED'
+                    atomic(self.output / 'claude-activation.json', self.requests)
+                    return None, f'Synthetic qualification: Claude activation {self.requests} confirmed.'
                 items = [v for v in page.get('items', []) if v.get('message', {}).get('text', '').startswith('PING ')]
                 if not items:
                     return None, 'Synthetic qualification: notification observed.'

@@ -196,8 +196,64 @@ async fn independent_managed_codex_and_claude_sessions() {
     independent_managed_sessions("claude").await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires an isolated real Claude Channel and loopback model"]
+async fn signed_claude_channel_across_restart() {
+    independent_managed_sessions("claude-channel").await;
+}
+
+async fn signed_claude_channel(
+    control: &Path,
+    location: &Path,
+    workspace: &str,
+    service: &Service,
+    configs: &[ParticipantConfig; 3],
+) {
+    let frontend = Lifecycle::local(
+        location.into(),
+        Some("coordinator".into()),
+        Some(workspace.into()),
+    );
+    let profile = Connect::inspect(location)
+        .unwrap()
+        .profile_for_scope(Some("coordinator"), Some(workspace))
+        .unwrap()
+        .unwrap();
+    let sender = RuntimeClient::connect(
+        profile.receive_endpoint_path.unwrap(),
+        &service.origin,
+        &configs[0].expected_actor,
+    )
+    .await
+    .unwrap();
+    let bindings = sender.call(json!({"method":"bindings"})).await.unwrap();
+    for (round, nonce) in [(1, "CHANNEL-1"), (2, "CHANNEL-2")] {
+        let ready = control.join(format!("launch-{round}-egress-closed"));
+        tokio::time::timeout(Duration::from_secs(115), async {
+            while !ready.is_file() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("Claude did not read the Channel startup check before the egress deadline");
+        let message = signed_round(
+            &frontend,
+            &sender,
+            &bindings[0],
+            &configs[2].expected_actor,
+            nonce,
+        ).await;
+        consumed(location, workspace, "reviewer", &message).await;
+        std::fs::write(control.join(format!("signed-{round}")), b"verified\n").unwrap();
+    }
+}
+
 async fn independent_managed_sessions(reviewer_harness: &str) {
     use std::path::PathBuf;
+    let channel = (reviewer_harness == "claude-channel").then(|| {
+        PathBuf::from(std::env::var_os("PEERWORK_TEST_CLAUDE_CHANNEL_CONTROL").unwrap())
+    });
+    let reviewer_harness = if channel.is_some() { "claude" } else { reviewer_harness };
     let root = crate::test_support::protected_test_dir();
     let service = Service::start();
     let handles = ["coordinator", "builder", "reviewer"];
@@ -398,6 +454,9 @@ async fn independent_managed_sessions(reviewer_harness: &str) {
             ("builder", "codex", codex.clone()),
             ("reviewer", reviewer_harness, reviewer_project),
         ] {
+            if channel.is_some() && harness == "codex" {
+                continue;
+            }
             let installed = registry
                 .install(
                     handle,
@@ -416,7 +475,24 @@ async fn independent_managed_sessions(reviewer_harness: &str) {
                 settings["permissions"]["allow"] = json!(["inbox", "reply", "consume"].map(|tool| {
                     format!("mcp__{name}__peerwork_{tool}")
                 }));
+                if channel.is_some() {
+                    settings["enabledMcpjsonServers"] = json!([name]);
+                }
                 std::fs::write(&path, serde_json::to_vec(&settings).unwrap()).unwrap();
+                if let Some(control) = &channel {
+                    let mut mcp: Value = serde_json::from_slice(
+                        &std::fs::read(project.join(".mcp.json")).unwrap()
+                    ).unwrap();
+                    mcp["mcpServers"][name]["alwaysLoad"] = json!(true);
+                    std::fs::write(project.join(".mcp.json"), serde_json::to_vec(&mcp).unwrap())
+                        .unwrap();
+                    std::fs::write(
+                        control.join("installed.json.tmp"),
+                        serde_json::to_vec(&json!({"server":name})).unwrap(),
+                    ).unwrap();
+                    std::fs::rename(control.join("installed.json.tmp"), control.join("installed.json"))
+                        .unwrap();
+                }
             }
             if harness == "codex" {
                 use std::io::Write;
@@ -439,11 +515,18 @@ async fn independent_managed_sessions(reviewer_harness: &str) {
                 .unwrap();
             }
         }
-        registry.private_directory.replace_private(POLICY,None,&serde_json::to_vec(&json!({
-            "format":"peerwork.session-launch.v1","controller":"coordinator","workspace_id":workspace,
-            "peers":{"builder":{"harness":"codex"},
-                     "reviewer":reviewer_slot}
-        })).unwrap()).unwrap();
+        if channel.is_none() {
+            registry.private_directory.replace_private(POLICY,None,&serde_json::to_vec(&json!({
+                "format":"peerwork.session-launch.v1","controller":"coordinator","workspace_id":workspace,
+                "peers":{"builder":{"harness":"codex"},
+                         "reviewer":reviewer_slot}
+            })).unwrap()).unwrap();
+        }
+    }
+    if let Some(control) = &channel {
+        signed_claude_channel(control, &location, &workspace, &service, &configs).await;
+        process.stop_gracefully().await;
+        return;
     }
     let frontend = || {
         Lifecycle::local(

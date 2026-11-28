@@ -25,6 +25,7 @@ from urllib.parse import quote
 from urllib.request import ProxyHandler, Request, build_opener
 
 import agy
+import channel
 import claude
 
 
@@ -50,6 +51,11 @@ CASES = {
         ("codex", "claude"), ("HANDOFF-1", "CLAUDE-1", "CLAUDE-2")
     ),
 }
+SIGNED_CHANNEL = "claude-channel-signed"
+DEFAULT_CASES = tuple(CASES)
+CASES[SIGNED_CHANNEL] = (
+    "signed_claude_channel_across_restart", ("claude",), ("CHANNEL-1", "CHANNEL-2")
+)
 
 
 def digest(path):
@@ -221,14 +227,26 @@ def run_case(args, name, postgres_url):
 
         with contextlib.ExitStack() as stack:
             model_config(args, root, env, stack, harnesses)
+            control = None
+            if name == SIGNED_CHANNEL:
+                control = Path(os.environ["PEERWORK_QUALIFICATION_CLAUDE_CONTROL"])
+                env["PEERWORK_TEST_CLAUDE_CHANNEL_CONTROL"] = str(control)
             command = [args.runner]
             if args.runner_loader:
                 command = [args.runner_loader, "--library-path", args.runner_libraries, *command]
             command += [rust_test, "--include-ignored", "--nocapture", "--test-threads=1"]
             child = start(stack, command, env, root / f"{name}.log")
             try:
+                if control is not None:
+                    spec = importlib.util.spec_from_file_location(
+                        "signed_channel", SUITE / "signed-channel.py")
+                    driver = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(driver)
+                    driver.run(args, root, Path(env["PEERWORK_TEST_CLAUDE_PROJECT"]),
+                               env, child, control, channel.local_proxy(control, stack))
                 code = child.wait(timeout=240)
-            except subprocess.TimeoutExpired:
+            except (RuntimeError, subprocess.TimeoutExpired) as error:
+                print(str(error), file=sys.stderr)
                 stop_group(child)
                 code = 124
             trace = (root / f"{name}.log").read_text(errors="replace")
@@ -286,7 +304,7 @@ def run_cases(args, case_names, postgres_url):
     return int(failed)
 
 
-def postgres_fixture(args, command):
+def postgres_fixture(args, command, channel_control=None):
     with tempfile.TemporaryDirectory(prefix="pwdb-") as directory:
         root = Path(directory)
         port = 5432
@@ -321,10 +339,13 @@ def postgres_fixture(args, command):
         try:
             url = (f"postgresql://fixture:{password}@localhost:{port}/postgres"
                    f"?host={quote(str(root), safe='')}&sslmode=disable")
+            environment = dict(os.environ, PEERWORK_QUALIFICATION_POSTGRES_URL=url)
+            if channel_control is not None:
+                environment["PEERWORK_QUALIFICATION_CLAUDE_CONTROL"] = str(channel_control)
             return subprocess.run(
                 ["unshare", "--user", "--map-root-user", "--net", *command,
                  "--isolated-fixture"],
-                env=dict(os.environ, PEERWORK_QUALIFICATION_POSTGRES_URL=url), check=False,
+                env=environment, check=False,
             ).returncode
         finally:
             postgres("pg_ctl", "-D", data, "-m", "fast", "-w", "stop")
@@ -345,7 +366,7 @@ def main():
     args = parser.parse_args()
     if bool(args.runner_loader) != bool(args.runner_libraries):
         parser.error("--runner-loader and --runner-libraries must be supplied together")
-    selected = list(dict.fromkeys(args.case or CASES))
+    selected = list(dict.fromkeys(args.case or DEFAULT_CASES))
     offline_cases = [name for name in selected if name in CASES]
     harnesses = set().union(*(CASES[name][1] for name in offline_cases))
     if "claude-channel-smoke" in selected:
@@ -360,9 +381,28 @@ def main():
     if "claude-channel-smoke" in selected:
         result = subprocess.run([sys.executable, "-B", SUITE / "channel.py", args.claude],
                                 check=False).returncode
-        if result or not offline_cases:
+        if result:
             return result
-    return postgres_fixture(args, [sys.executable, __file__, *sys.argv[1:]])
+    arguments = [sys.executable, __file__]
+    for name, value in vars(args).items():
+        if value is not None and name not in {"case", "isolated_fixture"}:
+            arguments.extend(["--" + name.replace("_", "-"), str(value)])
+    failed = False
+    if SIGNED_CHANNEL in offline_cases:
+        offline_cases.remove(SIGNED_CHANNEL)
+        with tempfile.TemporaryDirectory(prefix="pw-signed-channel-") as directory:
+            control = Path(directory)
+            rounds = [(f"launch-{index}-allow-egress", f"launch-{index}-close-egress",
+                       f"launch-{index}-egress-closed") for index in (1, 2)]
+            with channel.egress_gate(control, rounds) as completed:
+                result = postgres_fixture(args, [*arguments, "--case", SIGNED_CHANNEL], control)
+            failed = result != 0 or completed != [True, True]
+            print(json.dumps({"native_channel_egress_closed": completed,
+                              "state": "FAIL" if failed else "PASS"}), flush=True)
+    if offline_cases:
+        cases = [argument for name in offline_cases for argument in ("--case", name)]
+        failed |= postgres_fixture(args, [*arguments, *cases]) != 0
+    return int(failed)
 
 
 if __name__ == "__main__":
