@@ -47,6 +47,7 @@ enum Harness {
     Codex,
     Opencode,
     Agy,
+    Claude,
 }
 
 impl Harness {
@@ -55,6 +56,7 @@ impl Harness {
             Self::Codex => "codex",
             Self::Opencode => "opencode",
             Self::Agy => "agy",
+            Self::Claude => "claude",
         }
     }
 
@@ -63,6 +65,7 @@ impl Harness {
             Self::Codex => ("codex", "thread_id"),
             Self::Opencode => ("opencode", "session_id"),
             Self::Agy => ("agy-stdio", "conversation_id"),
+            Self::Claude => ("claude-stdio", "session_id"),
         };
         adapter
             .get(field)
@@ -96,6 +99,10 @@ impl Slot {
                     !id.is_empty() && id.len() <= 256
                         && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
                 }),
+            Harness::Claude => self.service_file.is_none()
+                && self.executable.as_ref().is_some_and(|file| file.is_absolute())
+                && crate::communication_host::claude_stdio::destination(
+                    &json!({"session_id":self.conversation_id})).is_ok(),
         }
     }
 }
@@ -194,6 +201,7 @@ fn outcome(id: &str, job: &Job, state: &str, code: &str) -> Value {
             Harness::Codex => "DEDICATED_CODEX_HOST_EXITED",
             Harness::Opencode => "OPENCODE_RECEIVING_ROUTE_RETIRED",
             Harness::Agy => "AGY_RECEIVING_ROUTE_RETIRED",
+            Harness::Claude => "CLAUDE_RECEIVING_ROUTE_RETIRED",
         });
     }
     value
@@ -541,6 +549,7 @@ impl Connect {
         let features = status["value"]["optional_features"].as_array();
         let required = match job.selection.slot.harness {
             Harness::Agy => "agy-acp-resident-rebind-v1",
+            Harness::Claude => "claude-managed-resident-rebind-v1",
             _ => "resident-scope-rebind-v1",
         };
         if !features.is_some_and(|features| features.iter().any(|feature| feature == required)) {
@@ -603,6 +612,13 @@ impl Connect {
                 "conversation_id": job.selection.slot.conversation_id,
                 "mcp_server": name,
                 "acp_client": {"registry": self.directory, "participant": peer, "workspace": workspace},
+            })),
+            Harness::Claude => Ok(json!({
+                "kind": "claude-stdio", "executable": job.selection.slot.executable,
+                "working_directory": project, "session_id": job.selection.slot.conversation_id,
+                "mcp_server": name, "local_client": {
+                    "registry": self.directory, "participant": peer, "workspace": workspace,
+                },
             })),
         }
         .map_err(problem)?;
@@ -731,7 +747,7 @@ impl Connect {
                     .await
                     .map_err(problem)?
             }
-            Harness::Agy => {
+            Harness::Agy | Harness::Claude => {
                 let observations = self.managed_delivery(&job, "status").await?;
                 observations["observations"].as_array().is_some_and(|rows| {
                     rows.len() == 1 && rows[0]["transport_health"]["execution_state"] == "IDLE"

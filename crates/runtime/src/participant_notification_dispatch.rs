@@ -51,7 +51,8 @@ pub(super) async fn step(
         let admitted = hub.clone();
         let key = owner.clone();
         let sent = wake.clone();
-        let owned_acp = config.adapter["kind"] == "agy-stdio" && config.adapter["stdio_protocol"] == "acp";
+        let owned_stream = (config.adapter["kind"] == "agy-stdio" && config.adapter["stdio_protocol"] == "acp")
+            || config.adapter["kind"] == "claude-stdio";
         let result = tokio::task::spawn_blocking(move || {
             crate::communication_host::operation::with_host(
                 &selected,
@@ -62,13 +63,13 @@ pub(super) async fn step(
                     let _inflight = admitted
                         .admit(&key, &sent.batch, sent.revision)
                         .map_err(|_| "DELIVERY_PAUSED_OR_SUPERSEDED")?;
-                    if owned_acp {
+                    if owned_stream {
                         admitted.store.protect_owned_input(&key, &sent)
                             .map_err(|_| "NOTIFICATION_FENCE_STATE_FAILED")?;
                     }
                     let result = host.deliver_notice(&scope, &sent);
-                    if owned_acp {
-                        match host_outcome("agy-stdio", result.clone()) {
+                    if owned_stream {
+                        match host_outcome("owned-stdio", result.clone()) {
                             HostOutcome::NotSent { .. } => admitted.store.release_unwritten_input(&key, &sent)
                                 .map_err(|_| "NOTIFICATION_FENCE_STATE_FAILED")?,
                             HostOutcome::HostAccepted { .. } => admitted.store.record_replay_block(&key, &sent,

@@ -278,6 +278,7 @@ impl Connect {
         let host_kind = match adapter["kind"].as_str() {
             Some("opencode") => "opencode",
             Some("agy-stdio") => "agy",
+            Some("claude-stdio") => "claude",
             _ => "codex",
         };
         self.original_client(&request.participant).await?;

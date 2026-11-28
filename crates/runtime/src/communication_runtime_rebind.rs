@@ -92,6 +92,9 @@ impl Runtime {
                     .filter(|value| !value.is_empty()).ok_or_else(|| local("HOST_CONFIG_INVALID"))?;
                 crate::participant_inbox::HostBinding::new(json!({"host":"ANTIGRAVITY_CLI",
                     "conversation_id":session,"session_id":session}))?
+            }else if request.adapter["kind"] == "claude-stdio" {
+                crate::participant_inbox::HostBinding::new(
+                    crate::communication_host::claude_stdio::destination(&request.adapter).map_err(local)?)?
             }else{
                 let adapter=request.adapter.clone();let executor=tokio::runtime::Handle::current();
                 tokio::task::spawn_blocking(move||{
@@ -136,8 +139,8 @@ impl Runtime {
         let borrowed=self.hosts.lock().await.rebind_adapter(snapshot)?;
         let mut adapter=snapshot.request.adapter.clone();let scopes=snapshot.access_scopes.clone();
         let wanted=snapshot.destination.clone();let executor=tokio::runtime::Handle::current();
-        if borrowed.is_none() && adapter["kind"] == "agy-stdio" && adapter["managed"] == true {
-            adapter["launch_fence"] = json!(self.directory.join(format!("rebind-acp-{}.state", wanted.digest)));
+        if borrowed.is_none() && matches!(adapter["kind"].as_str(), Some("agy-stdio" | "claude-stdio")) {
+            adapter["launch_fence"] = json!(self.directory.join(format!("rebind-stdio-{}.state", wanted.digest)));
         }
         let deadline=std::time::Instant::now()+Duration::from_secs(10);
         tokio::task::spawn_blocking(move||{

@@ -5,7 +5,8 @@ interface. The existing resident Peerwork runtime keeps the Peer identities,
 mailboxes, journals, and delivery routes. A managed Codex session uses a
 private App Server. Managed OpenCode V2 sessions use the original registered
 service in the selected project. Managed AGY uses ACP to resume the selected
-conversation in its original project.
+conversation in its original project. Managed Claude Code uses programmatic
+print-mode turns in an owner-selected, dedicated session.
 
 ## Authorize the selected installation
 
@@ -36,6 +37,11 @@ As the local installation owner, put a private file named
       "harness": "agy",
       "executable": "/path/to/agy",
       "conversation_id": "REPLACE_WITH_EXACT_AGY_CONVERSATION_ID"
+    },
+    "analyst": {
+      "harness": "claude",
+      "executable": "/path/to/claude",
+      "conversation_id": "REPLACE_WITH_EXACT_CLAUDE_SESSION_ID"
     }
   }
 }
@@ -47,8 +53,13 @@ Peerwork MCP entry for that project without a conflicting Peerwork entry. For
 AGY, enroll the intended Peer with its native inbox and commit its AGY MCP
 installation. Select an existing ACP-resumable conversation from that project
 that is available to the local owner. The resident runtime must support managed
-AGY rebind. The harness uses the local account's model login and tool approval
-policy. Space membership does not authorize host execution.
+AGY rebind. For Claude Code, use a dedicated existing session in the original
+project, with its ordinary local model configuration and tool permissions. Close
+any interactive owner of that session before enrolling it for managed launch.
+The managed route sends one input at a time using Claude Code's documented
+`stream-json` interface and waits for the active turn to finish before admitting
+another. Existing interactive Claude Channel connections keep their original
+launch and consent flow. Space membership does not authorize host execution.
 
 ## Launch, verify, and stop
 
@@ -85,8 +96,8 @@ where supported.
 Stop pauses notification dispatch on just the selected managed route and waits
 for a verified idle state. Follow the returned `next_action` with the original
 ID. The `stop_effect` in the final response reports whether the dedicated Codex
-App Server exited or the OpenCode or AGY receiving route retired. OpenCode and
-AGY preserve the selected conversation and stop dispatching Peerwork input to
-it. The identity, inbox, and operation journal remain available. A stopped ID
-stays stopped.
+App Server exited or the OpenCode, AGY, or Claude receiving route retired.
+Retirement preserves the selected conversation and stops dispatching Peerwork
+input to it. The identity, inbox, and operation journal remain available. A
+stopped ID stays stopped.
 For new work use a new launch ID with an available enrolled Peer.

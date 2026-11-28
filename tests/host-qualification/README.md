@@ -15,7 +15,8 @@ python3 tests/host-qualification/run.py \
   --postgres-bin /path/to/postgres/bin \
   --codex /path/to/codex \
   --opencode /path/to/opencode \
-  --agy /path/to/agy
+  --agy /path/to/agy \
+  --claude /path/to/claude
 ```
 
 The default runs all cases. Repeat `--case` to select specific cases and omit
@@ -33,8 +34,9 @@ required by the case. The JSON output identifies the executable digests, case an
 verified signed replies. Logs and transient state are removed on exit.
 
 The cases cover compact receiver reconnect, Codex handoff and restart, and a
-common signed-message flow with managed Codex plus either OpenCode V2 or AGY
-ACP. The AGY runner provisions its own conversation through ACP and points the
-Gemini provider at a deterministic loopback endpoint. Always select the host
-version being qualified explicitly. An installed service or live user inbox
-is never an input to these cases.
+common signed-message flow with managed Codex plus OpenCode V2, AGY ACP, or
+Claude Code. The AGY runner provisions its own conversation through ACP and
+points the Gemini provider at a deterministic loopback endpoint. The managed
+Claude Code runner uses the supported print-mode stream and a loopback Messages
+fixture. Always select the host version being qualified explicitly. An
+installed service or live user inbox is never an input to these cases.

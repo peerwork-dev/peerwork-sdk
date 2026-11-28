@@ -17,6 +17,8 @@ use tungstenite::{
 type R<T> = Result<T, &'static str>;
 #[path = "communication_agy_stdio.rs"]
 mod agy_stdio;
+#[path = "communication_claude_stdio.rs"]
+pub(crate) mod claude_stdio;
 #[path = "communication_agy_context.rs"]
 mod agy_context;
 #[path = "communication_codex_proxy.rs"]
@@ -692,6 +694,7 @@ pub(crate) struct Host {
     config: Value,
     codex: Option<Codex>,
     agy_stdio: Option<agy_stdio::AgyStdio>,
+    claude_stdio: Option<claude_stdio::ClaudeStdio>,
     bridge_client: reqwest::Client,
     executor: tokio::runtime::Handle,
     pub destination: Value,
@@ -707,6 +710,7 @@ impl Drop for Host {
         // Retain the physical-session locks until owned provider IO/processes
         // are terminal. A second bridge must not overlap a managed CLI exit.
         self.agy_stdio.take();
+        self.claude_stdio.take();
         self.codex.take();
     }
 }
@@ -737,7 +741,7 @@ impl RetirementControl {
 impl Host {
     pub(crate) fn notification_control(config:Value,binding:Value,control:Value,executor:tokio::runtime::Handle)->R<Value>{
         let client=reqwest::Client::builder().no_proxy().build().map_err(|_|"BRIDGE_CLIENT_FAILED")?;
-        let host=Self{owner:None,destination:config["destination"].clone(),config,codex:None,agy_stdio:None,bridge_client:client,executor,kind:"BRIDGE".into(),mode:"LIVE".into(),progress:Budget::new(Duration::from_secs(2))};
+        let host=Self{owner:None,destination:config["destination"].clone(),config,codex:None,agy_stdio:None,claude_stdio:None,bridge_client:client,executor,kind:"BRIDGE".into(),mode:"LIVE".into(),progress:Budget::new(Duration::from_secs(2))};
         host.bridge("notice-control",&binding,json!({"notification":control}))
     }
     pub(crate) fn deliver_notice(&mut self,binding:&Value,wake:&crate::notification_delivery::Wake)->R<Value>{
@@ -756,6 +760,7 @@ impl Host {
                 config: self.config.clone(),
                 codex: None,
                 agy_stdio: None,
+                claude_stdio: None,
                 bridge_client: self.bridge_client.clone(),
                 executor: self.executor.clone(),
                 destination: self.destination.clone(),
@@ -768,6 +773,9 @@ impl Host {
     pub fn reconnect(&mut self) -> R<()> {
         if self.config["kind"] == "agy-stdio" {
             return Err("AGY_STDIO_EXPLICIT_RESTART_REQUIRED");
+        }
+        if self.config["kind"] == "claude-stdio" {
+            return Err("CLAUDE_MANAGED_EXPLICIT_RESTART_REQUIRED");
         }
         let mut config=self.config.clone();
         if config["kind"]=="codex" {config["expected_session_id"]=self.destination["session_id"].clone();}
@@ -962,6 +970,7 @@ impl Host {
         let kind = text(&config, "kind")?;
         let (name, mode, destination) = match kind {
             "opencode" => ("OPENCODE_V2","LIVE",opencode::destination(&config)?),
+            "claude-stdio" => ("CLAUDE_CODE_MANAGED", "LIVE", claude_stdio::destination(&config)?),
             "codex" => (
                 "CODEX_APP_SERVER",
                 "LIVE",
@@ -1034,6 +1043,9 @@ impl Host {
         } else {
             None
         };
+        let claude_stdio = (kind == "claude-stdio")
+            .then(|| claude_stdio::ClaudeStdio::open(&config, executor.clone(), progress.clone()))
+            .transpose()?;
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
@@ -1054,6 +1066,7 @@ impl Host {
             config,
             codex,
             agy_stdio,
+            claude_stdio,
             bridge_client: client,
             executor,
             destination,
@@ -1200,6 +1213,9 @@ impl Host {
         if let Some(host) = &mut self.agy_stdio {
             return host.health();
         }
+        if let Some(host) = &mut self.claude_stdio {
+            return host.health();
+        }
         if self.codex.as_ref().is_some_and(|host|
             !Self::codex_route_allowed(&self.config, &host.endpoint).unwrap_or(false)
         ) {
@@ -1250,6 +1266,9 @@ impl Host {
     fn deliver_inner(&mut self, binding: &Value, message: &Value) -> R<Value> {
         if self.config["kind"]=="opencode" {return opencode::deliver(self,message)}
         if let Some(host) = &mut self.agy_stdio {
+            return host.deliver(message);
+        }
+        if let Some(host) = &mut self.claude_stdio {
             return host.deliver(message);
         }
         if let Some(host) = &mut self.codex {

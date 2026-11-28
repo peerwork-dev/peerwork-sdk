@@ -45,6 +45,7 @@ impl HostConfig {
         }
         let keys: &[&str] = match self.adapter["kind"].as_str() {
             Some("opencode")=>&["kind","service_file","session_id","directory"],
+            Some("claude-stdio") => &["kind", "executable", "session_id", "working_directory", "mcp_server", "local_client"],
             Some("codex") => &[
                 "kind",
                 "endpoint",
@@ -554,7 +555,11 @@ async fn run(
     progress:crate::communication_host::operation::Budget,
     observed_clock:Arc<Mutex<Option<std::time::Instant>>>,
 ) -> Result<()> {
-    let launch_fence = path.with_extension("agy-launch.state");
+    let launch_fence = path.with_extension(if config.adapter["kind"] == "claude-stdio" {
+        "claude-launch.state"
+    } else {
+        "agy-launch.state"
+    });
     let owner = SecureStateStore::open(&path).map_err(|_| error("HOST_STATE_ALREADY_OWNED"))?;
     let mut subscriptions = Vec::new();
     let mut listeners = tokio::task::JoinSet::new();
@@ -672,7 +677,7 @@ async fn run_owned(
         }
         if adapter.is_none() {
             let mut options = config.adapter.clone();
-            if options["kind"] == "agy-stdio" {
+            if options["kind"] == "agy-stdio" || options["kind"] == "claude-stdio" {
                 options["launch_fence"] = json!(launch_fence);
             }
             if options["kind"]=="codex" {

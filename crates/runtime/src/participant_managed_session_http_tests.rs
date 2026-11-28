@@ -171,6 +171,12 @@ async fn independent_managed_codex_and_agy_sessions() {
     independent_managed_sessions("agy").await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and real Codex and Claude Code test hosts"]
+async fn independent_managed_codex_and_claude_sessions() {
+    independent_managed_sessions("claude").await;
+}
+
 async fn independent_managed_sessions(reviewer_harness: &str) {
     use std::path::PathBuf;
     let root = crate::test_support::protected_test_dir();
@@ -279,6 +285,14 @@ async fn independent_managed_sessions(reviewer_harness: &str) {
             ["AGY-1", "AGY-2"],
             "AGY_RECEIVING_ROUTE_RETIRED",
         )
+    } else if reviewer_harness == "claude" {
+        (
+            PathBuf::from(std::env::var_os("PEERWORK_TEST_CLAUDE_PROJECT").unwrap()),
+            json!({"harness":"claude","executable":std::env::var("PEERWORK_TEST_CLAUDE_EXECUTABLE").unwrap(),
+                "conversation_id":std::env::var("PEERWORK_TEST_CLAUDE_SESSION").unwrap()}),
+            ["CLAUDE-1", "CLAUDE-2"],
+            "CLAUDE_RECEIVING_ROUTE_RETIRED",
+        )
     } else {
         (
             PathBuf::from(std::env::var_os("PEERWORK_TEST_OPENCODE_PROJECT").unwrap()),
@@ -371,11 +385,20 @@ async fn independent_managed_sessions(reviewer_harness: &str) {
                     &workspace,
                     install::Installation {
                         host: harness.into(),
-                        project,
+                        project: project.clone(),
                         executable: cli.clone(),
                     },
                 )
                 .unwrap();
+            if harness == "claude" {
+                let name = installed["server_name"].as_str().unwrap();
+                let path = project.join(".claude/settings.local.json");
+                let mut settings: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                settings["permissions"]["allow"] = json!(["inbox", "reply", "consume"].map(|tool| {
+                    format!("mcp__{name}__peerwork_{tool}")
+                }));
+                std::fs::write(&path, serde_json::to_vec(&settings).unwrap()).unwrap();
+            }
             if harness == "codex" {
                 use std::io::Write;
                 let name = installed["server_name"].as_str().unwrap();

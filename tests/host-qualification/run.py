@@ -2,6 +2,7 @@
 """Run installed Peerwork host qualification with synthetic state and no network egress."""
 
 import argparse
+from base64 import b64encode
 import contextlib
 import fcntl
 import hashlib
@@ -21,8 +22,10 @@ import tempfile
 import threading
 import time
 from urllib.parse import quote
+from urllib.request import ProxyHandler, Request, build_opener
 
 import agy
+import claude
 
 
 SUITE = Path(__file__).resolve().parent
@@ -41,6 +44,10 @@ CASES = {
     "codex-agy": (
         "independent_managed_codex_and_agy_sessions",
         ("codex", "agy"), ("HANDOFF-1", "AGY-1", "AGY-2")
+    ),
+    "codex-claude": (
+        "independent_managed_codex_and_claude_sessions",
+        ("codex", "claude"), ("HANDOFF-1", "CLAUDE-1", "CLAUDE-2")
     ),
 }
 
@@ -109,12 +116,20 @@ def model_config(args, root, env, stack, harnesses):
             '[features]\nincremental_tools = false\nincremental_tools_legacy = false\n'
             'plugins = false\nremote_plugin = false\n'
         )
-    if not {"opencode", "agy"}.intersection(harnesses):
+    if not {"opencode", "agy", "claude"}.intersection(harnesses):
         return
     spec = importlib.util.spec_from_file_location(
         "opencode_qualification", SDK / "tests/qualify-opencode-v2.py")
     fixture = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(fixture)
+    if "claude" in harnesses:
+        output = root / "claude-model"
+        output.mkdir()
+        claude_model = fixture.Model(output)
+        stack.callback(claude_model.server_close)
+        project = claude.prepare(root, env, stack, claude_model)
+        env.update(PEERWORK_TEST_CLAUDE_PROJECT=str(project), PEERWORK_TEST_CLAUDE_EXECUTABLE=str(args.claude),
+                   PEERWORK_TEST_CLAUDE_SESSION=claude.bootstrap(args.claude, project, env))
     if "agy" in harnesses:
         output = root / "agy-model"
         output.mkdir()
@@ -156,10 +171,20 @@ def model_config(args, root, env, stack, harnesses):
     child = start(stack, [args.opencode, "serve", "--service", "--hostname",
                           "127.0.0.1", "--port", str(port)], host_env,
                   root / "opencode.log", cwd=project)
+    opener = build_opener(ProxyHandler({}))
 
     def registered():
         try:
-            return json.loads(registration.read_text())["pid"] == child.pid
+            value = json.loads(registration.read_text())
+            if registration.stat().st_mode & 0o077:
+                raise RuntimeError("OpenCode service registration is not owner-private")
+            auth = b64encode(f'opencode:{value["password"]}'.encode()).decode()
+            request = Request(value["url"].rstrip("/") + "/api/info",
+                              headers={"Authorization": "Basic " + auth})
+            with opener.open(request, timeout=2) as response:
+                host = json.load(response)
+            return (value["pid"] == host["pid"] == child.pid and host["version"].startswith("2.")
+                    and value.get("version", host["version"]) == host["version"])
         except (OSError, ValueError, KeyError):
             return False
 
@@ -215,6 +240,30 @@ def run_cases(args, case_names, postgres_url):
                                   "signed_replies": list(observed), "exit_code": code}), flush=True)
                 if not passed:
                     print("\n".join(trace.splitlines()[-24:]), file=sys.stderr)
+                    for label, model_dir in (("agy", root / "agy-model"), ("claude", root / "claude-model"), ("opencode", root)):
+                        if label not in harnesses:
+                            continue
+                        calls = model_dir / "model-calls.json"
+                        error = model_dir / "model-error.txt"
+                        requests = sorted(model_dir.glob("model-request-*.json"))
+                        observations = []
+                        for request in requests[-5:]:
+                            parsed = json.loads(request.read_text())
+                            observations.append({
+                                "tool_count": len(parsed.get("tools", [])),
+                                "peerwork_tools": [tool["function"]["name"] for tool in parsed.get("tools", [])
+                                                   if "peerwork" in tool["function"]["name"]],
+                                "last_tool_result": next((str(item.get("content", ""))[:300]
+                                    for item in reversed(parsed["messages"]) if item["role"] == "tool"), None),
+                            })
+                        print(json.dumps({
+                            "fixture": label,
+                            "model_requests": len(requests),
+                            "last_observations": observations,
+                            "tools_selected": [item["tool"] for item in json.loads(calls.read_text())]
+                            if calls.exists() else [],
+                            "error": error.read_text()[:300] if error.exists() else None,
+                        }), file=sys.stderr)
                     return 1
     return 0
 
@@ -264,11 +313,12 @@ def postgres_fixture(args, command):
 
 
 def main():
+    os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("sdk", "runner", "product", "node", "postgres-bin"):
         parser.add_argument("--" + name, type=lambda path: Path(path).resolve(strict=True),
                             required=True)
-    for name in ("codex", "opencode", "agy", "postgres-library-path", "runner-loader", "runner-libraries"):
+    for name in ("codex", "opencode", "agy", "claude", "postgres-library-path", "runner-loader", "runner-libraries"):
         parser.add_argument("--" + name, type=lambda path: Path(path).resolve(strict=True))
     parser.add_argument("--postgres-user", default="nobody",
                         help="unprivileged fixture owner when the TEST launcher runs as root")

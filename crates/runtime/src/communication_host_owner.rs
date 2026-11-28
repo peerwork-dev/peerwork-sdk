@@ -78,6 +78,7 @@ impl HostOwner {
                 "agy-app",
                 config["conversation_id"]
             ]),
+            Some("claude-stdio") => json!(["peerwork.host-selection.v1", "claude-stdio", config["session_id"]]),
             _ => return Err("HOST_KIND_UNSUPPORTED"),
         };
         Ok(Some(Self {

@@ -38,9 +38,7 @@ class Completion(BaseHTTPRequestHandler):
                 self.send_error(404)
                 return
             call, text = self.server.fixture.complete(self.chat_request(request))
-            part = {"text": text} if call is None else {"functionCall": {
-                "name": call["function"]["name"], "args": json.loads(call["function"]["arguments"]),
-            }}
+            part = {"text": text} if call is None else self.function_call(request, call["function"])
             self.respond({
                 "candidates": [{"content": {"role": "model", "parts": [part]},
                                 "finishReason": "STOP", "index": 0}],
@@ -51,6 +49,18 @@ class Completion(BaseHTTPRequestHandler):
         except (AssertionError, KeyError, ValueError) as error:
             (self.server.fixture.output / "model-error.txt").write_text(str(error))
             self.send_error(500, "SYNTHETIC_MODEL_FIXTURE_ERROR")
+
+    @staticmethod
+    def function_call(request, tool):
+        name = tool["name"]
+        arguments = json.loads(tool["arguments"])
+        declarations = (entry for group in request.get("tools", [])
+                        for entry in group.get("functionDeclarations", []))
+        definition = next(entry for entry in declarations if entry["name"] == name)
+        schema = definition.get("parametersJsonSchema") or definition.get("parameters", {})
+        if "toolSummary" in schema.get("properties", {}):
+            arguments["toolSummary"] = "Handle a synthetic Peerwork notification"
+        return {"functionCall": {"name": name, "args": arguments}}
 
     @staticmethod
     def chat_request(request):
