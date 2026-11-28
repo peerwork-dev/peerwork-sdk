@@ -495,14 +495,25 @@ pub(crate) fn codex_owned_thread_idle(config: Value, executor: tokio::runtime::H
     let session = text(&config, "expected_session_id")?;
     let mut client = Codex::channel(&config, executor)?;
     let loaded = client.rpc("thread/loaded/list", json!({"limit": 2}))?;
-    if loaded["data"] != json!([thread]) || !loaded["nextCursor"].is_null() {
-        return Err("CODEX_SESSION_HOST_NOT_OWNED");
+    let ids = loaded["data"].as_array().ok_or("HOST_RESPONSE_INVALID")?;
+    if !loaded["nextCursor"].is_null() || ids.iter().any(|id| id != thread) {
+        return Err("CODEX_SESSION_HOST_HAS_OTHER_THREADS");
+    }
+    if ids.len() != 1 {
+        return Err("CODEX_SESSION_THREAD_NOT_LOADED");
     }
     let result = client.rpc("thread/read", json!({"threadId":thread,"includeTurns":false}))?;
-    let observed = codex_session_summary(&result["thread"], thread)?
-        .filter(|value| value["session_id"] == session)
-        .ok_or("CODEX_SESSION_HOST_NOT_OWNED")?;
-    Ok(observed["status"]["type"] == "idle")
+    let observed = &result["thread"];
+    if observed["id"] != thread || observed["sessionId"] != session {
+        return Err("HOST_BINDING_MISMATCH");
+    }
+    match observed["status"]["type"].as_str() {
+        Some("idle") => Ok(true),
+        Some("active") => Ok(false),
+        Some("notLoaded") => Err("CODEX_SESSION_THREAD_NOT_LOADED"),
+        Some("systemError") => Err("HOST_SESSION_ERROR"),
+        _ => Err("HOST_STATUS_UNSUPPORTED"),
+    }
 }
 
 pub(crate) fn codex_sessions(mut config: Value, executor: tokio::runtime::Handle) -> R<Value> {

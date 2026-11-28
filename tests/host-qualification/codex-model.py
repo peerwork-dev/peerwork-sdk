@@ -62,7 +62,9 @@ class Model(BaseHTTPRequestHandler):
             if not isinstance(obj.get('items'), list) or not isinstance(obj.get('scope'), str):
                 continue
             for item in obj['items']:
-                message = item['message']
+                message = item.get('message')
+                if not isinstance(message, dict):
+                    continue
                 match = re.fullmatch(r'PING (HANDOFF-[12])', message.get('text',''))
                 if not match or message.get('assurance') != 'AUTHOR_SIGNATURE_AND_AEAD' or not message.get('can_reply'):
                     continue

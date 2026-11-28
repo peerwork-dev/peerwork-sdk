@@ -193,8 +193,8 @@ def model_config(args, root, env, stack, harnesses):
     env["PEERWORK_TEST_OPENCODE_SERVICE"] = str(registration)
 
 
-def run_cases(args, case_names, postgres_url):
-    enable_loopback()
+def run_case(args, name, postgres_url):
+    rust_test, harnesses, signed_replies = CASES[name]
     with tempfile.TemporaryDirectory(prefix="peerwork-hosts-") as directory:
         root = Path(directory)
         for directory in ("home", "tmp", "bin", "state", "config", "data", "cache"):
@@ -211,61 +211,79 @@ def run_cases(args, case_names, postgres_url):
             "PEERWORK_TEST_NODE": str(args.node), "PEERWORK_PARTICIPANT_CLI": str(args.sdk),
             "PEERWORK_TEST_COMPACT_RECEIVING": "1",
         }
-        harnesses = set().union(*(CASES[name][1] for name in case_names))
-        for name in sorted(harnesses):
-            binary = getattr(args, name)
-            if binary is None:
-                raise ValueError(f"--{name} is required for this selection")
-            (root / "bin" / name).symlink_to(binary)
+        for harness in harnesses:
+            binary = getattr(args, harness)
+            (root / "bin" / harness).symlink_to(binary)
             version = subprocess.check_output(
                 [binary, "--version"], cwd=root, env=env, text=True, timeout=15)
-            print(json.dumps({"host": name, "version": version.strip(), "sha256": digest(binary)}),
+            print(json.dumps({"host": harness, "version": version.strip(), "sha256": digest(binary)}),
                   flush=True)
 
         with contextlib.ExitStack() as stack:
             model_config(args, root, env, stack, harnesses)
-            for name in case_names:
-                rust_test, _, signed_replies = CASES[name]
-                command = [args.runner]
-                if args.runner_loader:
-                    command = [args.runner_loader, "--library-path", args.runner_libraries, *command]
-                command += [rust_test, "--include-ignored", "--nocapture", "--test-threads=1"]
-                child = start(stack, command, env, root / f"{name}.log")
+            command = [args.runner]
+            if args.runner_loader:
+                command = [args.runner_loader, "--library-path", args.runner_libraries, *command]
+            command += [rust_test, "--include-ignored", "--nocapture", "--test-threads=1"]
+            child = start(stack, command, env, root / f"{name}.log")
+            try:
                 code = child.wait(timeout=240)
-                trace = (root / f"{name}.log").read_text(errors="replace")
-                observed = tuple(re.findall(r"verified signed reply for ([A-Z0-9-]+)", trace))
-                passed = (code == 0 and "test result: ok. 1 passed;" in trace
-                          and sorted(observed) == sorted(signed_replies))
-                print(json.dumps({"case": name, "state": "PASS" if passed else "FAIL",
-                                  "signed_replies": list(observed), "exit_code": code}), flush=True)
-                if not passed:
-                    print("\n".join(trace.splitlines()[-24:]), file=sys.stderr)
-                    for label, model_dir in (("agy", root / "agy-model"), ("claude", root / "claude-model"), ("opencode", root)):
-                        if label not in harnesses:
-                            continue
-                        calls = model_dir / "model-calls.json"
-                        error = model_dir / "model-error.txt"
-                        requests = sorted(model_dir.glob("model-request-*.json"))
-                        observations = []
-                        for request in requests[-5:]:
-                            parsed = json.loads(request.read_text())
-                            observations.append({
-                                "tool_count": len(parsed.get("tools", [])),
-                                "inbox_tools": [tool["function"]["name"] for tool in parsed.get("tools", [])
-                                                if tool["function"]["name"].endswith("peerwork_inbox")],
-                                "last_tool_result": next((str(item.get("content", ""))[:300]
-                                    for item in reversed(parsed["messages"]) if item["role"] == "tool"), None),
-                            })
-                        print(json.dumps({
-                            "fixture": label,
-                            "model_requests": len(requests),
-                            "last_observations": observations,
-                            "tools_selected": [item["tool"] for item in json.loads(calls.read_text())]
-                            if calls.exists() else [],
-                            "error": error.read_text()[:300] if error.exists() else None,
-                        }), file=sys.stderr)
-                    return 1
+            except subprocess.TimeoutExpired:
+                stop_group(child)
+                code = 124
+            trace = (root / f"{name}.log").read_text(errors="replace")
+            observed = tuple(re.findall(r"verified signed reply for ([A-Z0-9-]+)", trace))
+            passed = (code == 0 and "test result: ok. 1 passed;" in trace
+                      and sorted(observed) == sorted(signed_replies))
+            print(json.dumps({"case": name, "state": "PASS" if passed else "FAIL",
+                              "signed_replies": list(observed), "exit_code": code}), flush=True)
+            if not passed:
+                print("\n".join(trace.splitlines()[-24:]), file=sys.stderr)
+                if "codex" in harnesses:
+                    log = (root / "codex-model.log").read_text(errors="replace")
+                    print("\n".join(log.splitlines()[-12:]), file=sys.stderr)
+                for label, model_dir in (("agy", root / "agy-model"), ("claude", root / "claude-model"), ("opencode", root)):
+                    if label not in harnesses:
+                        continue
+                    calls = model_dir / "model-calls.json"
+                    error = model_dir / "model-error.txt"
+                    requests = sorted(model_dir.glob("model-request-*.json"))
+                    observations = []
+                    for request in requests[-5:]:
+                        parsed = json.loads(request.read_text())
+                        observations.append({
+                            "tool_count": len(parsed.get("tools", [])),
+                            "inbox_tools": [tool["function"]["name"] for tool in parsed.get("tools", [])
+                                            if tool["function"]["name"].endswith("peerwork_inbox")],
+                            "last_tool_result": next((str(item.get("content", ""))[:300]
+                                for item in reversed(parsed["messages"]) if item["role"] == "tool"), None),
+                        })
+                    print(json.dumps({
+                        "fixture": label,
+                        "model_requests": len(requests),
+                        "last_observations": observations,
+                        "tools_selected": [item["tool"] for item in json.loads(calls.read_text())]
+                        if calls.exists() else [],
+                        "error": error.read_text()[:300] if error.exists() else None,
+                    }), file=sys.stderr)
+                return 1
     return 0
+
+
+def run_cases(args, case_names, postgres_url):
+    enable_loopback()
+    failed = False
+    for case in case_names:
+        try:
+            failed |= run_case(args, case, postgres_url) != 0
+        except (RuntimeError, subprocess.SubprocessError, OSError) as error:
+            diagnostic = {"case": case, "state": "FAIL",
+                          "fixture_error": type(error).__name__}
+            if isinstance(error, RuntimeError):
+                diagnostic["reason"] = str(error)
+            print(json.dumps(diagnostic), flush=True)
+            failed = True
+    return int(failed)
 
 
 def postgres_fixture(args, command):

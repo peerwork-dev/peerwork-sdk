@@ -20,7 +20,9 @@ python3 tests/host-qualification/run.py \
 ```
 
 The default runs the offline cases. Repeat `--case` to select specific cases and omit
-unused hosts. Pass `--postgres-library-path` for a relocatable PostgreSQL
+unused hosts. Each case gets fresh harness state and its own result, even if an
+earlier offline case fails. Keep host executables in their normal trusted
+installation directories. Pass `--postgres-library-path` for a relocatable PostgreSQL
 distribution, or both `--runner-loader` and `--runner-libraries` for a test runner
 with its own compatible loader. When launched as root, PostgreSQL runs as the
 specified unprivileged `--postgres-user` (default `nobody`).

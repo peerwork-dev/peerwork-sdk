@@ -37,7 +37,12 @@ class Completion(BaseHTTPRequestHandler):
             if not path.endswith((":generateContent", ":streamGenerateContent")):
                 self.send_error(404)
                 return
-            call, text = self.server.fixture.complete(self.chat_request(request))
+            chat = self.chat_request(request)
+            if chat["tools"]:
+                call, text = self.server.fixture.complete(chat)
+            else:
+                # AGY can make auxiliary model requests without any tools.
+                call, text = None, "Synthetic qualification: no tools available."
             part = {"text": text} if call is None else self.function_call(request, call["function"])
             self.respond({
                 "candidates": [{"content": {"role": "model", "parts": [part]},
