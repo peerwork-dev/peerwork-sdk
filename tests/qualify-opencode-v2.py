@@ -40,8 +40,9 @@ def wait_for(predicate, timeout=25):
 
 
 class Model(ThreadingHTTPServer):
-    def __init__(self, output):
+    def __init__(self, output, caller=None):
         self.output, self.requests, self.calls = output, 0, []
+        self.caller = caller
         self.items = {}
         super().__init__(('127.0.0.1', 0), Completion)
 
@@ -56,6 +57,14 @@ class Model(ThreadingHTTPServer):
         text = current[0]['content']
         if isinstance(text, list):
             text = ' '.join(p.get('text', '') for p in text)
+        if self.caller is not None and self.caller.PROMPT in text:
+            action = self.caller.next_launch(
+                [m['content'] for m in current if m['role'] == 'tool'],
+                self.output / 'caller-model-complete',
+            )
+            if action is None:
+                return None, 'Synthetic qualification: launch submitted.'
+            return self.make_call(tools, *action)
         match = re.search(r'\{"batch":"([A-Za-z0-9_-]{43}|claude-activation-[A-Za-z0-9_-]{32})"\}', text)
         if not match:
             return None, 'Synthetic qualification: no notification.'
@@ -95,6 +104,9 @@ class Model(ThreadingHTTPServer):
             else:
                 assert called.endswith('peerwork_consume'), called
                 return None, 'Synthetic qualification: reply and consume completed.'
+        return self.make_call(tools, name, arguments)
+
+    def make_call(self, tools, name, arguments):
         selected = [key for key in tools if key.endswith(name)]
         assert len(selected) == 1, {'missing_tool': name, 'available': list(tools)}
         self.calls.append({'tool': name, 'arguments': arguments})

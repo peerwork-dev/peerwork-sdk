@@ -25,6 +25,8 @@ from urllib.parse import quote
 from urllib.request import ProxyHandler, Request, build_opener
 
 import agy
+import caller_driver
+import caller_model
 import channel
 import claude
 
@@ -37,6 +39,9 @@ CASES = {
     ),
     "codex-restart": (
         "codex_handoff_launch_and_same_thread_restart", ("codex",), ()
+    ),
+    "codex-owned-relaunch": (
+        "managed_codex_exact_thread_survives_relaunch_and_stops", ("codex",), ()
     ),
     "codex-opencode": (
         "independent_managed_codex_and_opencode_sessions",
@@ -51,6 +56,14 @@ CASES = {
         ("codex", "claude"), ("HANDOFF-1", "CLAUDE-1", "CLAUDE-2")
     ),
 }
+CALLER_EDGES = (
+    ("codex", "opencode"), ("opencode", "agy"), ("agy", "claude"), ("claude", "codex"),
+)
+CASES.update({
+    f"caller-{source}-{target}": (
+        "installed_caller_peer_starts_target", (source, target), ("CALLER-1",)
+    ) for source, target in CALLER_EDGES
+})
 SIGNED_CHANNEL = "claude-channel-signed"
 DEFAULT_CASES = tuple(CASES)
 CASES[SIGNED_CHANNEL] = (
@@ -108,7 +121,7 @@ def enable_loopback():
 def model_config(args, root, env, stack, harnesses):
     if "codex" in harnesses:
         port_file = root / "codex-port"
-        model = start(stack, [sys.executable, SUITE / "codex-model.py", port_file],
+        model = start(stack, [sys.executable, "-B", SUITE / "codex-model.py", port_file],
                       env, root / "codex-model.log")
         await_ready(model, lambda: port_file.exists() and port_file.stat().st_size > 0)
         codex_home = root / "codex"
@@ -131,7 +144,7 @@ def model_config(args, root, env, stack, harnesses):
     if "claude" in harnesses:
         output = root / "claude-model"
         output.mkdir()
-        claude_model = fixture.Model(output)
+        claude_model = fixture.Model(output, caller_model)
         stack.callback(claude_model.server_close)
         project = claude.prepare(root, env, stack, claude_model)
         env.update(PEERWORK_TEST_CLAUDE_PROJECT=str(project), PEERWORK_TEST_CLAUDE_EXECUTABLE=str(args.claude),
@@ -139,7 +152,7 @@ def model_config(args, root, env, stack, harnesses):
     if "agy" in harnesses:
         output = root / "agy-model"
         output.mkdir()
-        agy_model = fixture.Model(output)
+        agy_model = fixture.Model(output, caller_model)
         stack.callback(agy_model.server_close)
         agy.prepare(args.agy, root, env, stack, agy_model)
     if "opencode" not in harnesses:
@@ -147,7 +160,7 @@ def model_config(args, root, env, stack, harnesses):
     project = root / "opencode-project"
     settings = project / ".opencode/opencode.json"
     settings.parent.mkdir(parents=True)
-    model = fixture.Model(root)
+    model = fixture.Model(root, caller_model)
     stack.callback(model.server_close)
     threading.Thread(target=model.serve_forever, daemon=True).start()
     stack.callback(model.shutdown)
@@ -227,6 +240,14 @@ def run_case(args, name, postgres_url):
 
         with contextlib.ExitStack() as stack:
             model_config(args, root, env, stack, harnesses)
+            caller = name.startswith("caller-")
+            if caller:
+                source, target = harnesses
+                caller_control = root / "caller-installation.json"
+                env.update(
+                    PEERWORK_TEST_CALLER=source, PEERWORK_TEST_TARGET=target,
+                    PEERWORK_TEST_CALLER_CONTROL=str(caller_control),
+                )
             control = None
             if name == SIGNED_CHANNEL:
                 control = Path(os.environ["PEERWORK_QUALIFICATION_CLAUDE_CONTROL"])
@@ -237,7 +258,9 @@ def run_case(args, name, postgres_url):
             command += [rust_test, "--include-ignored", "--nocapture", "--test-threads=1"]
             child = start(stack, command, env, root / f"{name}.log")
             try:
-                if control is not None:
+                if caller:
+                    caller_driver.run(args, source, root, env, child, caller_control)
+                elif control is not None:
                     spec = importlib.util.spec_from_file_location(
                         "signed_channel", SUITE / "signed-channel.py")
                     driver = importlib.util.module_from_spec(spec)
@@ -253,10 +276,15 @@ def run_case(args, name, postgres_url):
             observed = tuple(re.findall(r"verified signed reply for ([A-Z0-9-]+)", trace))
             passed = (code == 0 and "test result: ok. 1 passed;" in trace
                       and sorted(observed) == sorted(signed_replies))
+            if caller:
+                passed &= "verified caller-owned managed launch" in trace
             print(json.dumps({"case": name, "state": "PASS" if passed else "FAIL",
                               "signed_replies": list(observed), "exit_code": code}), flush=True)
             if not passed:
                 print("\n".join(trace.splitlines()[-24:]), file=sys.stderr)
+                if caller and (root / "caller.log").is_file():
+                    log = (root / "caller.log").read_text(errors="replace")
+                    print("\n".join(log.splitlines()[-12:]), file=sys.stderr)
                 if "codex" in harnesses:
                     log = (root / "codex-model.log").read_text(errors="replace")
                     print("\n".join(log.splitlines()[-12:]), file=sys.stderr)

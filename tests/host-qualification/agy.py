@@ -1,5 +1,6 @@
 """Prepare a real AGY ACP session using a deterministic loopback Gemini model."""
 
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -98,9 +99,9 @@ class Completion(BaseHTTPRequestHandler):
         return {"messages": messages, "tools": tools}
 
 
-def bootstrap(executable, project, env, root):
-    """Create the fixture conversation through ACP and release its process."""
-    with (root / "agy-bootstrap.log").open("w") as log:
+@contextmanager
+def acp(executable, project, env, log_path):
+    with log_path.open("w") as log:
         process = subprocess.Popen(
             [executable, "acp", "--disable-telemetry"], cwd=project, env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True,
@@ -114,35 +115,34 @@ def bootstrap(executable, project, env, root):
 
         threading.Thread(target=read_frames, daemon=True).start()
 
-        def request(id, method, params):
-            process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": id, "method": method,
-                                            "params": params}) + "\n")
+        def write(value):
+            process.stdin.write(json.dumps({"jsonrpc": "2.0", **value}) + "\n")
             process.stdin.flush()
-            for _ in range(40):
-                frame = frames.get(timeout=20)
+
+        def request(id, method, params, permission=None):
+            write({"id": id, "method": method, "params": params})
+            for _ in range(600):
+                try:
+                    frame = frames.get(timeout=35)
+                except queue.Empty as error:
+                    raise RuntimeError("AGY_ACP_FIXTURE_RESPONSE_TIMEOUT") from error
                 if frame is None:
-                    raise RuntimeError("AGY_ACP_BOOTSTRAP_EXITED")
+                    raise RuntimeError("AGY_ACP_FIXTURE_EXITED")
                 value = json.loads(frame)
                 if value.get("id") == id and "method" not in value:
                     return value
-            raise RuntimeError("AGY_ACP_BOOTSTRAP_RESPONSE_MISSING")
+                if "id" in value and value.get("method") == "session/request_permission":
+                    option = permission(value["params"]) if permission else None
+                    outcome = {"outcome": "selected", "optionId": option} if option else {"outcome": "cancelled"}
+                    write({"id": value["id"], "result": {"outcome": outcome}})
+            raise RuntimeError("AGY_ACP_FIXTURE_RESPONSE_MISSING")
 
         try:
             initialized = request(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {},
                 "clientInfo": {"name": "peerwork-host-qualification", "version": "1"}})
             if initialized.get("result", {}).get("protocolVersion") != 1:
                 raise RuntimeError("AGY_ACP_INITIALIZATION_FAILED")
-            selection = {"cwd": str(project), "mcpServers": []}
-            selected = request(2, "session/new", selection)
-            if selected.get("error", {}).get("code") == -32000:
-                auth = request(3, "authenticate", {"methodId": "gemini-api-key"})
-                if "error" in auth:
-                    raise RuntimeError("AGY_ACP_FIXTURE_AUTHENTICATION_FAILED")
-                selected = request(4, "session/new", selection)
-            conversation = selected.get("result", {}).get("sessionId")
-            if not isinstance(conversation, str):
-                raise RuntimeError("AGY_ACP_FIXTURE_CONVERSATION_UNAVAILABLE")
-            return conversation
+            yield request
         finally:
             process.stdin.close()
             try:
@@ -150,6 +150,22 @@ def bootstrap(executable, project, env, root):
             except subprocess.TimeoutExpired:
                 process.terminate()
                 process.wait(timeout=8)
+
+
+def bootstrap(executable, project, env, root):
+    """Create the fixture conversation through ACP and release its process."""
+    with acp(executable, project, env, root / "agy-bootstrap.log") as request:
+        selection = {"cwd": str(project), "mcpServers": []}
+        selected = request(2, "session/new", selection)
+        if selected.get("error", {}).get("code") == -32000:
+            auth = request(3, "authenticate", {"methodId": "gemini-api-key"})
+            if "error" in auth:
+                raise RuntimeError("AGY_ACP_FIXTURE_AUTHENTICATION_FAILED")
+            selected = request(4, "session/new", selection)
+        conversation = selected.get("result", {}).get("sessionId")
+        if not isinstance(conversation, str):
+            raise RuntimeError("AGY_ACP_FIXTURE_CONVERSATION_UNAVAILABLE")
+        return conversation
 
 
 def prepare(executable, root, env, stack, model):

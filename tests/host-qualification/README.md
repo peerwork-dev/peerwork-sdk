@@ -7,7 +7,7 @@ CLI being qualified (`cargo test --locked -p peerwork-runtime --lib --no-run`).
 Provide exact versions of the host executables for the cases selected.
 
 ```sh
-python3 tests/host-qualification/run.py \
+python3 -B tests/host-qualification/run.py \
   --sdk /path/to/installed/peerwork \
   --runner /path/to/peerwork_runtime-test \
   --product /path/to/compiled-product \
@@ -35,13 +35,22 @@ specific replies emitted by the harnesses, and retain the same session or route 
 required by the case. The JSON output identifies the executable digests, case and
 verified signed replies. Logs and transient state are removed on exit.
 
-The cases cover compact receiver reconnect, Codex handoff and restart, and a
-common signed-message flow with managed Codex plus OpenCode V2, AGY ACP, or
+The cases cover compact receiver reconnect, Codex handoff, relaunch of a
+dedicated Codex App Server with its original thread, and a common
+signed-message flow with managed Codex plus OpenCode V2, AGY ACP, or
 Claude Code. The AGY runner provisions its own conversation through ACP and
 points the Gemini provider at a deterministic loopback endpoint. The managed
 Claude Code runner uses the supported print-mode stream and a loopback Messages
 fixture. Always select the host version being qualified explicitly. An
 installed service or live user inbox is never an input to these cases.
+
+Four default cases also qualify each harness as the caller of
+`peerwork_session`: `caller-codex-opencode`, `caller-opencode-agy`,
+`caller-agy-claude` and `caller-claude-codex`. Each case uses a fresh space
+and the caller's installed MCP entry. The test driver submits a local prompt
+to the real caller. The caller's model invokes the tool and sees its result.
+A separate Peer verifies the target's signed reply and observes consumption.
+These four cases cover every harness as a caller and as a target.
 
 The explicit `--case claude-channel-smoke` tests the real interactive Claude
 Channel with a synthetic MCP server and the loopback Messages fixture. It

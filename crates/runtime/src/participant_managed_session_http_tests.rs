@@ -156,7 +156,7 @@ async fn consumed(registry: &Path, workspace: &str, peer: &str, id: &str) {
 struct CodexCleanup(PathBuf);
 impl Drop for CodexCleanup {
     fn drop(&mut self) {
-        for id in ["implement"] {
+        for id in ["implement", "caller-launch"] {
             let socket = self
                 .0
                 .join(format!("s-{}", &sha256_hex(id.as_bytes())[..20]))
@@ -181,25 +181,117 @@ impl Drop for CodexCleanup {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL and real Codex and OpenCode V2 test hosts"]
 async fn independent_managed_codex_and_opencode_sessions() {
-    independent_managed_sessions("opencode").await;
+    independent_managed_sessions("opencode", None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL and real Codex and AGY ACP test hosts"]
 async fn independent_managed_codex_and_agy_sessions() {
-    independent_managed_sessions("agy").await;
+    independent_managed_sessions("agy", None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL and real Codex and Claude Code test hosts"]
 async fn independent_managed_codex_and_claude_sessions() {
-    independent_managed_sessions("claude").await;
+    independent_managed_sessions("claude", None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires an isolated real Claude Channel and loopback model"]
 async fn signed_claude_channel_across_restart() {
-    independent_managed_sessions("claude-channel").await;
+    independent_managed_sessions("claude-channel", None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and two installed harnesses"]
+async fn installed_caller_peer_starts_target() {
+    let caller = std::env::var("PEERWORK_TEST_CALLER").unwrap();
+    let target = std::env::var("PEERWORK_TEST_TARGET").unwrap();
+    independent_managed_sessions(&target, Some(&caller)).await;
+}
+
+fn fixture_project(harness: &str, codex: &Path) -> PathBuf {
+    match harness {
+        "codex" => codex.into(),
+        "opencode" => std::env::var_os("PEERWORK_TEST_OPENCODE_PROJECT").unwrap().into(),
+        "agy" => std::env::var_os("PEERWORK_TEST_AGY_PROJECT").unwrap().into(),
+        "claude" => std::env::var_os("PEERWORK_TEST_CLAUDE_PROJECT").unwrap().into(),
+        _ => panic!("unknown fixture harness"),
+    }
+}
+
+async fn verify_installed_caller(
+    location: &Path,
+    workspace: &str,
+    service: &Service,
+    configs: &[ParticipantConfig; 3],
+    stop_effect: &str,
+) {
+    const LAUNCH: &str = "caller-launch";
+    let controller = Lifecycle::local(
+        location.into(),
+        Some("coordinator".into()),
+        Some(workspace.into()),
+    );
+    let control = PathBuf::from(std::env::var_os("PEERWORK_TEST_CALLER_CONTROL").unwrap());
+    tokio::time::timeout(Duration::from_secs(95), async {
+        while !control.with_extension("complete").is_file() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("caller did not observe the result of the launch request");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(85);
+    loop {
+        // Read only. Following a START next action here would let the fixture
+        // accidentally take over the action under test.
+        match session(&controller, "status", LAUNCH, None).await {
+            Ok(value) if value["state"] == "READY" => {
+                assert_eq!(value["peer"], "reviewer", "{value}");
+                eprintln!("verified caller-owned managed launch");
+                break;
+            }
+            Ok(value) => {
+                assert_ne!(
+                    value["next_action"]["arguments"]["request"]["mode"],
+                    "start",
+                    "caller finished before completing the original launch: {value}"
+                );
+                assert!(tokio::time::Instant::now() < deadline, "{value}");
+            }
+            Err(error) => panic!("{error:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(350)).await;
+    }
+    let witness = Lifecycle::local(
+        location.into(),
+        Some("builder".into()),
+        Some(workspace.into()),
+    );
+    let profile = Connect::inspect(location)
+        .unwrap()
+        .profile_for_scope(Some("builder"), Some(workspace))
+        .unwrap()
+        .unwrap();
+    let receiver = RuntimeClient::connect(
+        profile.receive_endpoint_path.unwrap(),
+        &service.origin,
+        &configs[1].expected_actor,
+    )
+    .await
+    .unwrap();
+    let bindings = receiver.call(json!({"method":"bindings"})).await.unwrap();
+    let message = signed_round(
+        &witness,
+        &receiver,
+        &bindings[0],
+        &configs[2].expected_actor,
+        "CALLER-1",
+    )
+    .await;
+    consumed(location, workspace, "reviewer", &message).await;
+    let stopped = wait_state(&controller, "stop", LAUNCH, None, "STOPPED").await;
+    assert_eq!(stopped["stop_effect"], stop_effect);
 }
 
 async fn signed_claude_channel(
@@ -248,7 +340,7 @@ async fn signed_claude_channel(
     }
 }
 
-async fn independent_managed_sessions(reviewer_harness: &str) {
+async fn independent_managed_sessions(reviewer_harness: &str, caller: Option<&str>) {
     use std::path::PathBuf;
     let channel = (reviewer_harness == "claude-channel").then(|| {
         PathBuf::from(std::env::var_os("PEERWORK_TEST_CLAUDE_CHANNEL_CONTROL").unwrap())
@@ -368,6 +460,13 @@ async fn independent_managed_sessions(reviewer_harness: &str) {
             ["CLAUDE-1", "CLAUDE-2"],
             "CLAUDE_RECEIVING_ROUTE_RETIRED",
         )
+    } else if reviewer_harness == "codex" {
+        (
+            codex.clone(),
+            json!({"harness":"codex"}),
+            ["HANDOFF-1", "HANDOFF-2"],
+            "DEDICATED_CODEX_HOST_EXITED",
+        )
     } else {
         (
             PathBuf::from(std::env::var_os("PEERWORK_TEST_OPENCODE_PROJECT").unwrap()),
@@ -450,8 +549,10 @@ async fn independent_managed_sessions(reviewer_harness: &str) {
             );
             eprintln!("verified native inbox for {handle}");
         }
+        let (source, source_harness) = caller.map_or(("builder", "codex"), |h| ("coordinator", h));
+        let mut source_installation = None;
         for (handle, harness, project) in [
-            ("builder", "codex", codex.clone()),
+            (source, source_harness, fixture_project(source_harness, &codex)),
             ("reviewer", reviewer_harness, reviewer_project),
         ] {
             if channel.is_some() && harness == "codex" {
@@ -468,13 +569,22 @@ async fn independent_managed_sessions(reviewer_harness: &str) {
                     },
                 )
                 .unwrap();
+            if handle == "coordinator" && caller.is_some() {
+                source_installation = Some(json!({
+                    "project": project, "server": installed["server_name"],
+                }));
+            }
             if harness == "claude" {
                 let name = installed["server_name"].as_str().unwrap();
                 let path = project.join(".claude/settings.local.json");
                 let mut settings: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-                settings["permissions"]["allow"] = json!(["inbox", "reply", "consume"].map(|tool| {
+                let mut approved = vec!["inbox", "reply", "consume"];
+                if handle == "coordinator" && caller.is_some() {
+                    approved.push("session");
+                }
+                settings["permissions"]["allow"] = json!(approved.into_iter().map(|tool| {
                     format!("mcp__{name}__peerwork_{tool}")
-                }));
+                }).collect::<Vec<_>>());
                 if channel.is_some() {
                     settings["enabledMcpjsonServers"] = json!([name]);
                 }
@@ -508,20 +618,40 @@ async fn independent_managed_sessions(reviewer_harness: &str) {
                     .append(true)
                     .open(home.join("config.toml"))
                     .unwrap();
-                writeln!(
-                    config,
-                    "\n[mcp_servers.{name}.tools.peerwork_reply]\napproval_mode = \"approve\"\n[mcp_servers.{name}.tools.peerwork_consume]\napproval_mode = \"approve\""
-                )
-                .unwrap();
+                let mut approved = vec!["reply", "consume"];
+                if handle == "coordinator" && caller.is_some() {
+                    approved.push("session");
+                }
+                for tool in approved {
+                    writeln!(config, "\n[mcp_servers.{name}.tools.peerwork_{tool}]\napproval_mode = \"approve\"").unwrap();
+                }
             }
         }
         if channel.is_none() {
+            let peers = if caller.is_some() {
+                json!({"reviewer":reviewer_slot})
+            } else {
+                json!({"builder":{"harness":"codex"},"reviewer":reviewer_slot})
+            };
             registry.private_directory.replace_private(POLICY,None,&serde_json::to_vec(&json!({
                 "format":"peerwork.session-launch.v1","controller":"coordinator","workspace_id":workspace,
-                "peers":{"builder":{"harness":"codex"},
-                         "reviewer":reviewer_slot}
+                "peers":peers
             })).unwrap()).unwrap();
         }
+        if let Some(installation) = source_installation {
+            let control = PathBuf::from(std::env::var_os("PEERWORK_TEST_CALLER_CONTROL").unwrap());
+            std::fs::write(
+                control.with_extension("tmp"),
+                serde_json::to_vec(&installation).unwrap(),
+            )
+            .unwrap();
+            std::fs::rename(control.with_extension("tmp"), control).unwrap();
+        }
+    }
+    if caller.is_some() {
+        verify_installed_caller(&location, &workspace, &service, &configs, review_stop).await;
+        process.stop_gracefully().await;
+        return;
     }
     if let Some(control) = &channel {
         signed_claude_channel(control, &location, &workspace, &service, &configs).await;

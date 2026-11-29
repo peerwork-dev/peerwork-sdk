@@ -6,22 +6,7 @@ import re
 import sys
 import time
 
-
-def objects(value):
-    if isinstance(value, str):
-        try:
-            decoded = json.loads(value.split("\nOutput:\n", 1)[-1])
-        except ValueError:
-            return
-        if not isinstance(decoded, str):
-            yield from objects(decoded)
-    elif isinstance(value, list):
-        for item in value:
-            yield from objects(item)
-    elif isinstance(value, dict):
-        yield value
-        for item in value.values():
-            yield from objects(item)
+from caller_model import PROMPT, next_launch, objects
 
 
 class Model(BaseHTTPRequestHandler):
@@ -43,8 +28,14 @@ class Model(BaseHTTPRequestHandler):
         user_index = max((i for i, m in enumerate(history) if m.get('role') == 'user'), default=-1)
         output = history[user_index+1:]
         batch = None
+        caller_prompt = False
         if user_index >= 0:
-            message = json.dumps(history[user_index].get('content'), ensure_ascii=False).replace('\\"','"')
+            content = history[user_index].get('content')
+            if isinstance(content, list):
+                caller_prompt = any(part.get("text") == PROMPT for part in content if isinstance(part, dict))
+            else:
+                caller_prompt = content == PROMPT
+            message = json.dumps(content, ensure_ascii=False).replace('\\"','"')
             batch = re.search(r'"batch"\s*:\s*"([A-Za-z0-9_-]{43})"', message)
         seen = set()
         consume_requested = False
@@ -65,7 +56,7 @@ class Model(BaseHTTPRequestHandler):
                 message = item.get('message')
                 if not isinstance(message, dict):
                     continue
-                match = re.fullmatch(r'PING (HANDOFF-[12])', message.get('text',''))
+                match = re.fullmatch(r'PING (HANDOFF-[12]|CALLER-1)', message.get('text',''))
                 if not match or message.get('assurance') != 'AUTHOR_SIGNATURE_AND_AEAD' or not message.get('can_reply'):
                     continue
                 nonce = match[1]
@@ -80,6 +71,9 @@ class Model(BaseHTTPRequestHandler):
                 break
         if next_action is None and batch and not any(m.get('type') in ('function_call_output','mcp_call') for m in output):
             next_action = ('peerwork_inbox', {'batch': batch[1]})
+        outputs = [m.get('output') for m in output if m.get('type') in ('function_call_output','mcp_call')]
+        if caller_prompt:
+            next_action = next_launch(outputs, Path(sys.argv[1]).parent / "caller-model-complete")
         call = next_action and next((name for name in tools if name.endswith(next_action[0])), None)
         uid = str(time.time_ns())
         item = {'id':'fc_'+uid,'type':'function_call','name':call,'arguments':json.dumps(next_action[1]),'call_id':'call_'+uid,'status':'completed'} if call else {'id':'msg_'+uid,'type':'message','role':'assistant','status':'completed','content':[{'type':'output_text','text':'Fixture processed.','annotations':[]}]}
@@ -105,7 +99,6 @@ class Model(BaseHTTPRequestHandler):
             emit('response.content_part.done', item_id=item['id'], output_index=0, content_index=0, part=item['content'][0])
         emit('response.output_item.done', output_index=0, item=item)
         emit('response.completed', response={'id':'resp_'+uid,'object':'response','status':'completed','output':[item],'usage':{'input_tokens':1,'output_tokens':1,'total_tokens':2}})
-        outputs = [m.get('output') for m in output if m.get('type') in ('function_call_output','mcp_call')]
         print(json.dumps({'batch': bool(batch), 'tool': next_action[0] if call else None, 'results':results[-5:], 'output_types':[m.get('type') for m in output], 'last_output':str(outputs[-1:])[:650]}), flush=True)
 
 

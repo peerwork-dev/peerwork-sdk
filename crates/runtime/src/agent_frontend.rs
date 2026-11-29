@@ -119,6 +119,9 @@ pub fn cli(args: &[String]) -> Value {
         }
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
+            // Managed session launch can nest host rebind and journal
+            // recovery on a worker. Some MCP hosts filter RUST_MIN_STACK.
+            .thread_stack_size(8 * 1024 * 1024)
             .enable_all()
             .build()
             .map_err(|_| invalid())?;
