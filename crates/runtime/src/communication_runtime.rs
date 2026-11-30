@@ -15,6 +15,9 @@ mod hosts;
 mod resident_rebind;
 #[path = "communication_runtime_activation.rs"]
 mod activation;
+#[cfg(target_os = "linux")]
+#[path = "communication_runtime_goals.rs"]
+pub(crate) mod goal_reactor;
 use crate::{
     communication_host::{random_token, write_private},
     communication_store::{identifier, private_json},
@@ -304,6 +307,9 @@ pub enum ClientRequest {
         #[serde(default)]
         after: u64,
         limit: usize,
+    },
+    InboxMetadata {
+        options: WatchOptions,
     },
     Consume {
         options: WatchOptions,
@@ -1133,6 +1139,8 @@ pub async fn serve(
     }));
     let cleanup_job = tokio::spawn(runtime.clone().resume_revocations());
     let notification_job=tokio::spawn(runtime.notifications.clone().maintain(runtime.cancel.clone()));
+    #[cfg(target_os = "linux")]
+    let goal_job = tokio::spawn(runtime.clone().maintain_goals());
     let mut connections = JoinSet::new();
     let mut control_connections=JoinSet::new();
     let mut intent_check = tokio::time::interval(Duration::from_secs(3));
@@ -1165,6 +1173,8 @@ pub async fn serve(
     // evidence write while the owning engine remains available.
     let _ = cleanup_job.await;
     let _ = notification_job.await;
+    #[cfg(target_os = "linux")]
+    let _ = goal_job.await;
     runtime.hosts.lock().await.close().await;
     let mut close_error = None;
     for owner in runtime.owners.values() {

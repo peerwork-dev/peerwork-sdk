@@ -58,6 +58,7 @@ pub(crate) async fn call(client: &ParticipantClient, watches: &Watches, request:
                     }
                 },
                 ClientRequest::Inbox{options,after,limit}=>serde_json::to_value(client.inbox(&options,after,limit).await?).map_err(|_|local("IPC_RESPONSE_INVALID")),
+                ClientRequest::InboxMetadata{options}=>client.inbox_metadata(&options).await,
                 ClientRequest::Consume{options,items}=>{client.consume(&options,items).await?;Ok(json!({"state":"LOCAL_CONSUMPTION_RECORDED","remote_ack":"ASYNCHRONOUS","model_response":"NOT_ATTESTED"}))},
                 ClientRequest::Invoke{request,resolved_request,protocol_route,wait_ms}=>{if wait_ms>30_000{return Err(local("WAIT_BUDGET_INVALID"));}serde_json::to_value(client.invoke_resolved(request,resolved_request,protocol_route,Duration::from_millis(wait_ms)).await?).map_err(|_|local("IPC_RESPONSE_INVALID"))},
                 ClientRequest::Request{request}=>client.request(request).await,

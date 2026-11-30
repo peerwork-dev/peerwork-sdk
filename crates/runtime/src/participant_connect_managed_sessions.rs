@@ -1,7 +1,10 @@
 //! Owner-local launch policy and durable operations for independent Peers.
 use super::*;
+use crate::participant_session_goal::{
+    Checkpoint as GoalCheckpoint, Dependency, RecordMatch, Status as GoalStatus, Wait as GoalWait,
+    WaitPhase,
+};
 use crate::{onboarding_project::Directory, onboarding_store::Store};
-use crate::participant_session_goal::{Checkpoint as GoalCheckpoint, Dependency, Status as GoalStatus, Wait as GoalWait, WaitPhase};
 
 const POLICY: &str = "session-launch.json";
 const STATE: &str = "managed-sessions.state";
@@ -14,11 +17,31 @@ fn problem(code: &str) -> ParticipantError {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SessionRequest {
-    Start { operation_id: String, peer: String },
-    Status { operation_id: String },
-    Stop { operation_id: String },
-    Wait { operation_id: String, wait_id: String, dependency: Dependency, #[serde(default)] after: u64 },
-    Continue { operation_id: String, wait_id: String },
+    Start {
+        operation_id: String,
+        peer: String,
+    },
+    Status {
+        operation_id: String,
+    },
+    Stop {
+        operation_id: String,
+    },
+    Wait {
+        operation_id: String,
+        wait_id: String,
+        dependency: Dependency,
+        #[serde(default)]
+        after: u64,
+    },
+    Continue {
+        operation_id: String,
+        wait_id: String,
+    },
+    CancelWait {
+        operation_id: String,
+        wait_id: String,
+    },
 }
 
 fn tool(policy: &Policy, controller: bool) -> Value {
@@ -29,8 +52,10 @@ fn tool(policy: &Policy, controller: bool) -> Value {
         json!({"type":"object","additionalProperties":false,"required":["mode","operation_id","wait_id","dependency"],"properties":{
             "mode":{"const":"wait"},"operation_id":id,"wait_id":text,"after":{"type":"integer","minimum":0},
             "dependency":{"type":"object","additionalProperties":false,"required":["instance_id","protocol_digest","action_id","actor_id","record_id","revision"],
-                "properties":{"instance_id":text,"protocol_digest":text,"action_id":text,"actor_id":text,"record_id":text,"revision":{"type":"integer","minimum":1}}}}}),
-        json!({"type":"object","additionalProperties":false,"required":["mode","operation_id","wait_id"],"properties":{"mode":{"const":"continue"},"operation_id":id,"wait_id":text}}),
+                "properties":{"instance_id":text,"protocol_digest":text,"action_id":text,"actor_id":text,"record_id":text,"revision":{"type":"integer","minimum":1},
+                    "record_match":{"enum":["input","produced"],"description":"Use input for a known task revision the reviewer must reference. Use produced for an exact known decision record."},
+                    "after_event":{"type":"integer","minimum":0,"description":"For input matching, use the Space sequence at which the referenced task revision was created."}}}}}),
+        json!({"type":"object","additionalProperties":false,"required":["mode","operation_id","wait_id"],"properties":{"mode":{"enum":["continue","cancel_wait"]},"operation_id":id,"wait_id":text}}),
     ];
     if controller {
         modes.extend([
@@ -49,7 +74,8 @@ impl SessionRequest {
             | Self::Status { operation_id }
             | Self::Stop { operation_id }
             | Self::Wait { operation_id, .. }
-            | Self::Continue { operation_id, .. } => operation_id,
+            | Self::Continue { operation_id, .. }
+            | Self::CancelWait { operation_id, .. } => operation_id,
         }
     }
 
@@ -106,20 +132,43 @@ struct Slot {
 impl Slot {
     fn valid(&self) -> bool {
         match self.harness {
-            Harness::Codex => self.service_file.is_none()
-                && self.executable.is_none() && self.conversation_id.is_none(),
-            Harness::Opencode => self.service_file.as_ref().is_some_and(|file| file.is_absolute())
-                && self.executable.is_none() && self.conversation_id.is_none(),
-            Harness::Agy => self.service_file.is_none()
-                && self.executable.as_ref().is_some_and(|file| file.is_absolute())
-                && self.conversation_id.as_ref().is_some_and(|id| {
-                    !id.is_empty() && id.len() <= 256
-                        && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-                }),
-            Harness::Claude => self.service_file.is_none()
-                && self.executable.as_ref().is_some_and(|file| file.is_absolute())
-                && crate::communication_host::claude_stdio::destination(
-                    &json!({"session_id":self.conversation_id})).is_ok(),
+            Harness::Codex => {
+                self.service_file.is_none()
+                    && self.executable.is_none()
+                    && self.conversation_id.is_none()
+            }
+            Harness::Opencode => {
+                self.service_file
+                    .as_ref()
+                    .is_some_and(|file| file.is_absolute())
+                    && self.executable.is_none()
+                    && self.conversation_id.is_none()
+            }
+            Harness::Agy => {
+                self.service_file.is_none()
+                    && self
+                        .executable
+                        .as_ref()
+                        .is_some_and(|file| file.is_absolute())
+                    && self.conversation_id.as_ref().is_some_and(|id| {
+                        !id.is_empty()
+                            && id.len() <= 256
+                            && id.bytes().all(|byte| {
+                                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+                            })
+                    })
+            }
+            Harness::Claude => {
+                self.service_file.is_none()
+                    && self
+                        .executable
+                        .as_ref()
+                        .is_some_and(|file| file.is_absolute())
+                    && crate::communication_host::claude_stdio::destination(
+                        &json!({"session_id":self.conversation_id}),
+                    )
+                    .is_ok()
+            }
         }
     }
 }
@@ -145,9 +194,7 @@ impl Policy {
             || policy.peers.is_empty()
             || policy.peers.len() > 7
             || policy.peers.iter().any(|(peer, slot)| {
-                !identifier(peer)
-                    || peer == &policy.controller
-                    || !slot.valid()
+                !identifier(peer) || peer == &policy.controller || !slot.valid()
             })
         {
             return Err(problem("SESSION_LAUNCH_POLICY_INVALID"));
@@ -796,50 +843,239 @@ impl Connect {
             .join(format!("s-{}", &sha256_hex(id.as_bytes())[..20]))
     }
 
-    async fn native_goal(&self, id: &str, job: &Job,
+    async fn native_goal(
+        &self,
+        id: &str,
+        job: &Job,
         change: Option<(GoalCheckpoint, GoalStatus)>,
     ) -> Result<GoalCheckpoint> {
-        let adapter = job.adapter.as_ref().ok_or_else(|| problem("SESSION_WAITING_FOR_HOST"))?;
+        let adapter = job
+            .adapter
+            .as_ref()
+            .ok_or_else(|| problem("SESSION_WAITING_FOR_HOST"))?;
         let setup = self.managed_setup(&job.selection.peer, &job.selection.workspace)?;
         if self.host_of(setup) != Some(adapter) || job.stopped || job.stopping {
             return Err(problem("SESSION_RECEIVING_TARGET_CHANGED"));
         }
         match job.selection.slot.harness {
-            Harness::Codex => crate::participant_session_codex::goal(&self.session_directory(id), adapter, change).await,
-            Harness::Opencode => crate::participant_session_opencode::goal(
-                job.selection.slot.service_file.clone().ok_or_else(|| problem("SESSION_STATE_INVALID"))?,
-                PathBuf::from(adapter["directory"].as_str().ok_or_else(|| problem("SESSION_STATE_INVALID"))?),
-                job.ownership.clone(), job.selection.slot.harness.target_id(adapter)?.into(), change).await,
+            Harness::Codex => {
+                crate::participant_session_codex::goal(&self.session_directory(id), adapter, change)
+                    .await
+            }
+            Harness::Opencode => {
+                crate::participant_session_opencode::goal(
+                    job.selection
+                        .slot
+                        .service_file
+                        .clone()
+                        .ok_or_else(|| problem("SESSION_STATE_INVALID"))?,
+                    PathBuf::from(
+                        adapter["directory"]
+                            .as_str()
+                            .ok_or_else(|| problem("SESSION_STATE_INVALID"))?,
+                    ),
+                    job.ownership.clone(),
+                    job.selection.slot.harness.target_id(adapter)?.into(),
+                    change,
+                )
+                .await
+            }
             Harness::Agy | Harness::Claude => Err("SESSION_NATIVE_GOAL_CONTROL_UNAVAILABLE"),
-        }.map_err(problem)
+        }
+        .map_err(problem)
     }
 
-    async fn decision_event(&self, job: &Job, wait: &mut GoalWait) -> Result<(Option<String>, bool)> {
+    async fn decision_read(
+        &self,
+        job: &Job,
+        dependency: &Dependency,
+        action: &str,
+        body: Value,
+    ) -> Result<Value> {
+        let profile = self
+            .managed_setup(&job.selection.peer, &job.selection.workspace)?
+            .profile
+            .as_ref()
+            .ok_or_else(|| problem("SESSION_STATE_INVALID"))?;
+        let client = RuntimeClient::connect(
+            profile.endpoint_path.clone(),
+            &job.selection.origin,
+            &job.selection.actor,
+        )
+        .await?;
+        let request = crate::participant::Invoke::new(
+            "session-goal-decision-read",
+            action,
+            crate::participant::Scope {
+                workspace_id: Some(job.selection.workspace.clone()),
+                instance_id: Some(dependency.instance_id.clone()),
+                protocol_digest: Some(dependency.protocol_digest.clone()),
+            },
+            body,
+        );
+        client
+            .call(json!({"method":"request","request":request}))
+            .await
+    }
+
+    async fn signed_decision_record(
+        &self,
+        job: &Job,
+        dependency: &Dependency,
+    ) -> Result<Option<String>> {
+        let result = match self
+            .decision_read(
+                job,
+                dependency,
+                "structure.record.get",
+                json!({"record_id":dependency.record_id,"revision":dependency.revision}),
+            )
+            .await
+        {
+            Ok(value) => value,
+            Err(error) if error.code == "NOT_FOUND" => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if matches!(result["state"].as_str(), Some("ACCEPTED" | "COMPLETED")) {
+            return Ok(
+                dependency.record_command(&job.selection.workspace, &result["result"]["structure"])
+            );
+        }
+        let missing = [
+            "/code",
+            "/error/code",
+            "/outcome/code",
+            "/result/error/code",
+            "/outcome/result/structure/error/code",
+        ]
+        .iter()
+        .any(|field| {
+            result
+                .pointer(field)
+                .is_some_and(|value| value == "NOT_FOUND")
+        });
+        if result["http_status"] == 404 || result["outcome"]["http_status"] == 404 || missing {
+            return Ok(None);
+        }
+        Err(problem("SESSION_DECISION_RECORD_CHECK_UNAVAILABLE"))
+    }
+
+    async fn replay_decisions(
+        &self,
+        job: &Job,
+        wait: &mut GoalWait,
+        checkpoint: u64,
+    ) -> Result<(Option<String>, bool)> {
+        if wait
+            .reviewed_through
+            .is_some_and(|after| after >= checkpoint)
+        {
+            return Ok((None, true));
+        }
+        let result = self.decision_read(job, &wait.dependency, "structure.events.read",
+            json!({"limit":16,"after_sequence":wait.replay_after.max(wait.dependency.after_event)})).await?;
+        if result["state"] != "ACCEPTED" {
+            return Err(problem("SESSION_DECISION_REPLAY_UNAVAILABLE"));
+        }
+        let page = &result["result"]["structure"];
+        let events = page["events"]
+            .as_array()
+            .ok_or_else(|| problem("SESSION_DECISION_REPLAY_INVALID"))?;
+        if let Some(command) = events.iter().find_map(|event| {
+            wait.dependency
+                .replay_command(&job.selection.workspace, event, &page["sources"])
+        }) {
+            return Ok((Some(command), true));
+        }
+        wait.replay_after = page["checkpoint"]
+            .as_u64()
+            .filter(|next| *next >= wait.replay_after)
+            .ok_or_else(|| problem("SESSION_DECISION_REPLAY_INVALID"))?;
+        let caught_up = page["next_cursor"].is_null();
+        if caught_up {
+            wait.reviewed_through = Some(checkpoint);
+        }
+        Ok((None, caught_up))
+    }
+
+    async fn decision_event(
+        &self,
+        job: &Job,
+        wait: &mut GoalWait,
+        first: bool,
+    ) -> Result<(Option<String>, bool)> {
         let (receiver, watch) = self.managed_receiver(&job.selection).await?;
-        let watch = watch.filter(|watch| on_original_source(job, watch) && watch.host_destination.is_some())
+        let watch = watch
+            .filter(|watch| on_original_source(job, watch) && watch.host_destination.is_some())
             .ok_or_else(|| problem("SESSION_RECEIVING_TARGET_CHANGED"))?;
+        if wait.dependency.record_match == RecordMatch::Input {
+            // Mailbox progress is a nudge. Replay only the selected instance
+            // so an application's earlier consumption cannot hide evidence.
+            let metadata = receiver
+                .call(json!({"method":"inbox_metadata","options":watch}))
+                .await?;
+            let checkpoint = metadata["checkpoint"]
+                .as_u64()
+                .ok_or_else(|| problem("SESSION_DECISION_INBOX_INVALID"))?;
+            return self.replay_decisions(job, wait, checkpoint).await;
+        }
         // A bounded local inbox read. No arbitrary event body or assertion is
         // accepted from the caller. Retain forward progress across calls.
+        let previous_after = wait.after;
         for _ in 0..4 {
-            let page = receiver.call(json!({"method":"inbox","options":watch,"after":wait.after,"limit":32})).await?;
-            let items = page["items"].as_array().ok_or_else(|| problem("SESSION_DECISION_INBOX_INVALID"))?;
-            if let Some(event) = items.iter().filter(|item| wait.dependency.matches(&job.selection.workspace, item))
-                .find_map(|item| item["envelope"]["event"]["event_id"].as_str().filter(|id| token(id))) {
-                return Ok((Some(event.to_string()), true));
+            let page = receiver
+                .call(json!({"method":"inbox","options":watch,"after":wait.after,"limit":32}))
+                .await?;
+            let items = page["items"]
+                .as_array()
+                .ok_or_else(|| problem("SESSION_DECISION_INBOX_INVALID"))?;
+            for item in items {
+                let event = &item["envelope"]["event"];
+                if item["envelope"]["kind"] == "BUSINESS"
+                    && wait
+                        .dependency
+                        .matches_event(&job.selection.workspace, event)
+                    && event["record_refs"].as_array().is_some_and(|refs| {
+                        refs.iter()
+                            .any(|reference| wait.dependency.matches_ref(reference))
+                    })
+                {
+                    return Ok((
+                        event["source"]["command_id"].as_str().map(str::to_owned),
+                        true,
+                    ));
+                }
             }
             if let Some(after) = page["next_after"].as_u64() {
-                if after <= wait.after { return Err(problem("SESSION_DECISION_INBOX_INVALID")); }
+                if after <= wait.after {
+                    return Err(problem("SESSION_DECISION_INBOX_INVALID"));
+                }
                 wait.after = after;
             } else {
-                if let Some(after) = page["checkpoint"].as_u64() { wait.after = wait.after.max(after); }
+                if let Some(after) = page["checkpoint"].as_u64() {
+                    wait.after = wait.after.max(after);
+                }
+                // The event may already have been consumed, or the result may
+                // have preceded registration. Resolve only this exact record.
+                if first || wait.after > previous_after {
+                    let command = self.signed_decision_record(job, &wait.dependency).await?;
+                    return Ok((command, true));
+                }
                 return Ok((None, true));
             }
         }
         Ok((None, false))
     }
 
-    async fn goal_wait(&self, store:&Store, records:&mut Jobs, id:&str, mut job:Job,
-        wait_id:&str, dependency:Dependency, after:u64,
+    async fn goal_wait(
+        &mut self,
+        store: &Store,
+        records: &mut Jobs,
+        id: &str,
+        mut job: Job,
+        wait_id: &str,
+        dependency: Dependency,
+        after: u64,
     ) -> Result<Value> {
         dependency.validate().map_err(problem)?;
         if !identifier(wait_id) || after > 9_007_199_254_740_991 {
@@ -852,7 +1088,7 @@ impl Connect {
                 }
                 wait
             }
-            Some(wait) if !matches!(wait.phase, WaitPhase::ReadyBeforePause { .. } | WaitPhase::HostAccepted { .. }) => {
+            Some(wait) if !wait.terminal() => {
                 return Err(problem("SESSION_GOAL_ALREADY_WAITING"));
             }
             _ => {
@@ -860,54 +1096,246 @@ impl Connect {
                 if active.status != GoalStatus::Active {
                     return Err(problem("SESSION_GOAL_ALREADY_PAUSED"));
                 }
-                let wait = GoalWait { id:wait_id.into(), dependency, start_after:after, after, phase:WaitPhase::Pausing { active } };
+                let wait = GoalWait {
+                    id: wait_id.into(),
+                    dependency,
+                    start_after: after,
+                    after,
+                    reviewed_through: None,
+                    replay_after: 0,
+                    phase: WaitPhase::Checking { active },
+                };
                 persist_wait(store, records, id, &mut job, &wait)?;
                 wait
             }
         };
-        if let WaitPhase::Pausing { active } = wait.phase.clone() {
-            let (event, caught_up) = self.decision_event(&job, &mut wait).await?;
-            if let Some(event) = event {
-                wait.phase = WaitPhase::ReadyBeforePause { event };
-            } else if caught_up {
-                let paused = self.native_goal(id, &job, Some((active, GoalStatus::Paused))).await?;
-                wait.phase = WaitPhase::Waiting { paused };
-            }
+        if matches!(wait.phase, WaitPhase::Checking { .. }) {
+            let admin = self.runtime_admin(&job.selection.peer, None).await?;
+            let runtime = admin
+                .parent()
+                .ok_or_else(|| problem("SESSION_STATE_INVALID"))?;
+            crate::communication_runtime::goal_reactor::register(
+                runtime,
+                crate::communication_runtime::goal_reactor::Schedule {
+                    registry: self.directory.clone(),
+                    caller: job.selection.peer.clone(),
+                    workspace: job.selection.workspace.clone(),
+                    actor: job.selection.actor.clone(),
+                    origin: job.selection.origin.clone(),
+                    launch_id: id.into(),
+                    wait_id: wait.id.clone(),
+                },
+            )?;
+            self.advance_goal_wait(store, records, id, &mut job, &mut wait)
+                .await?;
         }
         persist_wait(store, records, id, &mut job, &wait)?;
-        Ok(outcome(id, &job, "GOAL_WAIT_REGISTERED", "CHECK_GOAL_WAIT_STATUS"))
+        Ok(outcome(
+            id,
+            &job,
+            "GOAL_WAIT_REGISTERED",
+            "CHECK_GOAL_WAIT_STATUS",
+        ))
     }
 
-    async fn goal_continue(&self, store:&Store, records:&mut Jobs, id:&str, mut job:Job, wait_id:&str) -> Result<Value> {
-        let mut wait = job.goal_wait.take().filter(|w| w.id == wait_id)
+    async fn advance_goal_wait(
+        &self,
+        store: &Store,
+        records: &mut Jobs,
+        id: &str,
+        job: &mut Job,
+        wait: &mut GoalWait,
+    ) -> Result<()> {
+        let WaitPhase::Checking { active } = wait.phase.clone() else {
+            return Ok(());
+        };
+        let (event, caught_up) = self.decision_event(job, wait, true).await?;
+        if let Some(event) = event {
+            wait.phase = WaitPhase::ReadyBeforePause { event };
+        } else if caught_up {
+            let current = self.native_goal(id, job, None).await?;
+            if current != active {
+                wait.phase = WaitPhase::Blocked {
+                    code: "SESSION_GOAL_CHANGED".into(),
+                };
+                return Ok(());
+            }
+            wait.phase = WaitPhase::Pausing {
+                active: active.clone(),
+            };
+            persist_wait(store, records, id, job, wait)?;
+            match self
+                .native_goal(id, job, Some((active, GoalStatus::Paused)))
+                .await
+            {
+                Ok(paused) => wait.phase = WaitPhase::Waiting { paused },
+                Err(error) if error.code == "SESSION_GOAL_CHANGED" => {
+                    wait.phase = WaitPhase::Blocked { code: error.code }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    async fn goal_continue(
+        &self,
+        store: &Store,
+        records: &mut Jobs,
+        id: &str,
+        mut job: Job,
+        wait_id: &str,
+    ) -> Result<Value> {
+        let mut wait = job
+            .goal_wait
+            .take()
+            .filter(|w| w.id == wait_id)
             .ok_or_else(|| problem("SESSION_GOAL_WAIT_NOT_FOUND"))?;
+        if matches!(wait.phase, WaitPhase::Checking { .. }) {
+            self.advance_goal_wait(store, records, id, &mut job, &mut wait)
+                .await?;
+            persist_wait(store, records, id, &mut job, &wait)?;
+            return Ok(outcome(
+                id,
+                &job,
+                "GOAL_CONTINUATION_CHECKED",
+                "CHECK_GOAL_WAIT_STATUS",
+            ));
+        }
+        if let WaitPhase::Waiting { paused } = wait.phase.clone() {
+            if let (Some(event), _) = self.decision_event(&job, &mut wait, false).await? {
+                wait.phase = WaitPhase::Ready { paused, event };
+                persist_wait(store, records, id, &mut job, &wait)?;
+            }
+        }
         match wait.phase.clone() {
-            WaitPhase::Waiting { paused } => {
-                let (event, _) = self.decision_event(&job, &mut wait).await?;
-                if let Some(event) = event {
-                    wait.phase = WaitPhase::Resuming { paused: paused.clone(), event: event.clone() };
+            WaitPhase::Ready { paused, event } => {
+                // Check availability and the exact pause before reserving an
+                // ambiguous native write. An offline host stays RELEASED.
+                let current = self.native_goal(id, &job, None).await?;
+                if current != paused {
+                    wait.phase = WaitPhase::Blocked {
+                        code: "SESSION_GOAL_CHANGED".into(),
+                    };
                     persist_wait(store, records, id, &mut job, &wait)?;
-                    match self.native_goal(id, &job, Some((paused.clone(), GoalStatus::Active))).await {
-                        Ok(_) => wait.phase = WaitPhase::HostAccepted { event },
-                        Err(error) if error.code == "SESSION_GOAL_WAITING_FOR_IDLE" => wait.phase = WaitPhase::Waiting { paused },
-                        Err(error) => return Err(error),
+                    return Ok(outcome(
+                        id,
+                        &job,
+                        "GOAL_CONTINUATION_CHECKED",
+                        "CHECK_GOAL_WAIT_STATUS",
+                    ));
+                }
+                wait.phase = WaitPhase::Resuming {
+                    paused: paused.clone(),
+                    event: event.clone(),
+                };
+                persist_wait(store, records, id, &mut job, &wait)?;
+                match self
+                    .native_goal(id, &job, Some((paused.clone(), GoalStatus::Active)))
+                    .await
+                {
+                    Ok(_) => wait.phase = WaitPhase::HostAccepted { event },
+                    Err(error) if error.code == "SESSION_GOAL_WAITING_FOR_IDLE" => {
+                        wait.phase = WaitPhase::Ready { paused, event }
                     }
+                    Err(error)
+                        if matches!(
+                            error.code.as_str(),
+                            "SESSION_GOAL_CHANGED"
+                                | "SESSION_GOAL_NOT_FOUND"
+                                | "SESSION_GOAL_STATUS_UNSUPPORTED"
+                        ) =>
+                    {
+                        wait.phase = WaitPhase::Blocked { code: error.code }
+                    }
+                    Err(error) => return Err(error),
                 }
             }
             WaitPhase::Resuming { paused, event } => {
-                let current=self.native_goal(id, &job, None).await?;
+                let current = self.native_goal(id, &job, None).await?;
                 // The previous call may have reached the host. Read back and
                 // never blindly replay it after a crash or a lost receipt.
                 if current.status != GoalStatus::Active || !paused.same_goal(&current) {
                     return Err(problem("SESSION_GOAL_RESUME_UNCONFIRMED"));
                 }
-                wait.phase=WaitPhase::HostAccepted { event };
+                wait.phase = WaitPhase::HostAccepted { event };
             }
             WaitPhase::Pausing { .. } => return Err(problem("SESSION_GOAL_PAUSE_UNCONFIRMED")),
-            WaitPhase::HostAccepted { .. } | WaitPhase::ReadyBeforePause { .. } => (),
+            WaitPhase::Checking { .. }
+            | WaitPhase::HostAccepted { .. }
+            | WaitPhase::ReadyBeforePause { .. }
+            | WaitPhase::Blocked { .. }
+            | WaitPhase::Cancelled
+            | WaitPhase::Waiting { .. } => (),
         }
         persist_wait(store, records, id, &mut job, &wait)?;
-        Ok(outcome(id, &job, "GOAL_CONTINUATION_CHECKED", "CHECK_GOAL_WAIT_STATUS"))
+        Ok(outcome(
+            id,
+            &job,
+            "GOAL_CONTINUATION_CHECKED",
+            "CHECK_GOAL_WAIT_STATUS",
+        ))
+    }
+
+    pub(crate) async fn scheduled_goal(
+        &mut self,
+        schedule: &crate::communication_runtime::goal_reactor::Schedule,
+        runtime: &Path,
+    ) -> Result<bool> {
+        let store = Store::anchored(self.private_directory.clone(), STATE, true)?;
+        let mut records = jobs(&store)?;
+        let Some(job) = records.get(&schedule.launch_id).cloned() else {
+            return Ok(true);
+        };
+        let selected = &job.selection;
+        if job.stopping
+            || job.stopped
+            || selected.peer != schedule.caller
+            || selected.workspace != schedule.workspace
+            || selected.actor != schedule.actor
+            || selected.origin != schedule.origin
+            || self.registry.local_runtime_admins.get(&selected.peer)
+                != Some(&runtime.join("admin.json"))
+        {
+            return Ok(true);
+        }
+        let Some(policy) = Policy::read(&self.private_directory)? else {
+            return Ok(true);
+        };
+        if policy.workspace_id != selected.workspace
+            || policy.peers.get(&selected.peer) != Some(&selected.slot)
+            || self
+                .profile_for_scope(Some(&selected.peer), Some(&selected.workspace))?
+                .is_none()
+        {
+            return Ok(true);
+        }
+        let Some(wait) = job
+            .goal_wait
+            .as_ref()
+            .filter(|wait| wait.id == schedule.wait_id)
+        else {
+            return Ok(true);
+        };
+        if wait.terminal() {
+            return Ok(true);
+        }
+        if matches!(wait.phase, WaitPhase::Pausing { .. }) {
+            return Ok(false);
+        }
+        let result = self
+            .goal_continue(
+                &store,
+                &mut records,
+                &schedule.launch_id,
+                job,
+                &schedule.wait_id,
+            )
+            .await?;
+        Ok(matches!(
+            result["goal_wait"]["state"].as_str(),
+            Some("HOST_ACCEPTED" | "BLOCKED" | "READY_BEFORE_PAUSE")
+        ))
     }
 
     pub(crate) async fn managed_session(
@@ -918,12 +1346,21 @@ impl Connect {
     ) -> Result<Value> {
         let policy = Policy::read(&self.private_directory)?
             .ok_or_else(|| problem("SESSION_LAUNCH_POLICY_REQUIRED"))?;
-        let controller = self.authorized_controller(&policy, caller, workspace).is_ok();
+        let controller = self
+            .authorized_controller(&policy, caller, workspace)
+            .is_ok();
         let own = workspace == Some(policy.workspace_id.as_str())
             && caller.is_some_and(|peer| policy.peers.contains_key(peer))
             && self.profile_for_scope(caller, workspace)?.is_some();
-        if !controller && !own { return Err(problem("SESSION_CONTROLLER_NOT_AUTHORIZED")); }
-        if !controller && matches!(&request, SessionRequest::Start { .. } | SessionRequest::Stop { .. }) {
+        if !controller && !own {
+            return Err(problem("SESSION_CONTROLLER_NOT_AUTHORIZED"));
+        }
+        if !controller
+            && matches!(
+                &request,
+                SessionRequest::Start { .. } | SessionRequest::Stop { .. }
+            )
+        {
             return Err(problem("SESSION_CONTROLLER_NOT_AUTHORIZED"));
         }
         let id = request.id();
@@ -949,10 +1386,45 @@ impl Connect {
                         .map_err(|error| {
                             recovery_problem(error, &request, "REPEAT_MANAGED_SESSION_STOP")
                         }),
-                    SessionRequest::Wait { wait_id, dependency, after, .. } =>
-                        self.goal_wait(&store, &mut records, id, job, wait_id, dependency.clone(), *after).await,
-                    SessionRequest::Continue { wait_id, .. } =>
-                        self.goal_continue(&store, &mut records, id, job, wait_id).await,
+                    SessionRequest::Wait {
+                        wait_id,
+                        dependency,
+                        after,
+                        ..
+                    } => {
+                        self.goal_wait(
+                            &store,
+                            &mut records,
+                            id,
+                            job,
+                            wait_id,
+                            dependency.clone(),
+                            *after,
+                        )
+                        .await
+                    }
+                    SessionRequest::Continue { wait_id, .. } => {
+                        self.goal_continue(&store, &mut records, id, job, wait_id)
+                            .await
+                    }
+                    SessionRequest::CancelWait { wait_id, .. } => {
+                        let mut job = job;
+                        let mut wait = job
+                            .goal_wait
+                            .take()
+                            .filter(|wait| &wait.id == wait_id)
+                            .ok_or_else(|| problem("SESSION_GOAL_WAIT_NOT_FOUND"))?;
+                        if !wait.terminal() && !matches!(wait.phase, WaitPhase::Resuming { .. }) {
+                            wait.phase = WaitPhase::Cancelled;
+                        }
+                        persist_wait(&store, &mut records, id, &mut job, &wait)?;
+                        Ok(outcome(
+                            id,
+                            &job,
+                            "GOAL_WAIT_CHECKED",
+                            "CHECK_GOAL_WAIT_STATUS",
+                        ))
+                    }
                     SessionRequest::Start { .. } => unreachable!(),
                 };
             }
@@ -983,8 +1455,17 @@ impl Connect {
 }
 
 #[cfg(target_os = "linux")]
-fn persist_wait(store: &Store, records: &mut Jobs, id: &str, job: &mut Job, wait: &GoalWait) -> Result<()> {
+fn persist_wait(
+    store: &Store,
+    records: &mut Jobs,
+    id: &str,
+    job: &mut Job,
+    wait: &GoalWait,
+) -> Result<()> {
     job.goal_wait = Some(wait.clone());
+    if records.get(id).and_then(|previous| previous.goal_wait.as_ref()) == Some(wait) {
+        return Ok(());
+    }
     records.insert(id.into(), job.clone());
     save(store, records)
 }
@@ -1019,7 +1500,7 @@ impl Connect {
 
 pub fn cli(args: &[String]) -> Value {
     if args == ["--help"] {
-        return json!({"usage":"peerwork session --local REGISTRY start --id ID --peer HANDLE | peerwork session --local REGISTRY status|stop --id ID | peerwork session --local REGISTRY wait|continue --id ID --wait-id WAIT_ID (wait reads a dependency JSON object from stdin)"});
+        return json!({"usage":"peerwork session --local REGISTRY start --id ID --peer HANDLE | peerwork session --local REGISTRY status|stop --id ID | peerwork session --local REGISTRY wait|continue|cancel_wait --id ID --wait-id WAIT_ID (wait reads a dependency JSON object from stdin)"});
     }
     let result = (|| -> Result<Value> {
         let [local, registry, mode, id_flag, id, rest @ ..] = args else {
@@ -1040,15 +1521,29 @@ pub fn cli(args: &[String]) -> Value {
                 operation_id: id.clone(),
             },
             ("continue", [flag, wait_id]) if flag == "--wait-id" => SessionRequest::Continue {
-                operation_id: id.clone(), wait_id: wait_id.clone(),
+                operation_id: id.clone(),
+                wait_id: wait_id.clone(),
+            },
+            ("cancel_wait", [flag, wait_id]) if flag == "--wait-id" => SessionRequest::CancelWait {
+                operation_id: id.clone(),
+                wait_id: wait_id.clone(),
             },
             ("wait", [flag, wait_id]) if flag == "--wait-id" => {
                 use std::io::Read;
                 let mut data = Vec::new();
-                std::io::stdin().take(8193).read_to_end(&mut data)
+                std::io::stdin()
+                    .take(8193)
+                    .read_to_end(&mut data)
                     .map_err(|_| problem("SESSION_GOAL_DEPENDENCY_INVALID"))?;
-                if data.len()>8192 { return Err(problem("SESSION_GOAL_DEPENDENCY_INVALID")); }
-                SessionRequest::Wait { operation_id:id.clone(),wait_id:wait_id.clone(),dependency:decode(&data)?,after:0 }
+                if data.len() > 8192 {
+                    return Err(problem("SESSION_GOAL_DEPENDENCY_INVALID"));
+                }
+                SessionRequest::Wait {
+                    operation_id: id.clone(),
+                    wait_id: wait_id.clone(),
+                    dependency: decode(&data)?,
+                    after: 0,
+                }
             }
             _ => return Err(problem("SESSION_ARGUMENT_INVALID")),
         };

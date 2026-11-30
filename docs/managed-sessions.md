@@ -101,3 +101,47 @@ Retirement preserves the selected conversation and stops dispatching Peerwork
 input to it. The identity, inbox, and operation journal remain available. A
 stopped ID stays stopped.
 For new work use a new launch ID with an available enrolled Peer.
+
+## Wait for a protocol decision
+
+In a managed Codex or OpenCode V2 session with an active top-level Goal, the
+selected Peer or its local coordinator can register a wait. The Peer needs
+read access to the selected protocol instance and a mailbox subscription to
+the decision action. Use the reviewer actor ID and an action whose accepted
+result represents approval. Set `record_match` to `input` to match an existing
+task revision in the reviewer's signed exact input references. Set
+`after_event` to the Space event sequence that created that task revision.
+
+```json
+{
+  "request": {
+    "mode": "wait",
+    "operation_id": "audit-builder",
+    "wait_id": "review-task-v3",
+    "dependency": {
+      "instance_id": "SELECTED_INSTANCE_ID",
+      "protocol_digest": "SELECTED_PROTOCOL_DIGEST",
+      "actor_id": "REVIEWER_ACTOR_ID",
+      "action_id": "review.accept",
+      "record_match": "input",
+      "record_id": "TASK_RECORD_ID",
+      "revision": 3,
+      "after_event": 42
+    }
+  }
+}
+```
+
+The runtime keeps the wait with the launch and rechecks it when the mailbox
+advances. A committed approval can be found even if the application already
+consumed its notification. When approval arrives before the native Goal is
+paused, the wait reports `READY_BEFORE_PAUSE`. To match an already known
+output record instead, use `record_match: "produced"`.
+
+Use the same launch ID to inspect the wait with `status`. Use the same launch
+and wait IDs with `continue` to reconcile on demand, or with `cancel_wait` to
+disarm an outstanding wait before the resume is submitted. Cancelling a wait
+leaves the native Goal under the session owner's control. A changed Goal
+blocks the original wait. An ambiguous host reply is reconciled by reading
+the same Goal's state. `HOST_ACCEPTED` confirms the native Goal is active.
+The result field `new_turn_started` records the separate attestation state.

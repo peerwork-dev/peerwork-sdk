@@ -85,6 +85,27 @@ async fn normal_alias_upgrade_routes_old_work_new_roots_and_preserves_original_i
     let mut changed=race_new.clone();changed.body["structure"]["title"]=json!("another intent");let conflict=race_new_client.call(json!({"method":"invoke","request":changed,"resolved_request":null,"protocol_route":true,"wait_ms":0})).await.unwrap_err();assert_eq!(conflict.code,"OPERATION_INPUT_CONFLICT");
     drop(race_new_client);
     let continued=mcp(&mut cr,&mut cw,call,"act",json!({"protocol":"tickets","record_id":old_record,"operation_id":"old-continuation","action":"ticket.update","structure":{"previous":old_ref,"title":"old continued"},"plaintext_contents":[{"record_index":0,"text":"continued old body"}],"exact_input_refs":[old_ref],"expected_revision":2,"wait_ms":5000})).await;call+=1;assert_eq!(continued["state"],"ACCEPTED","{continued}");
+    let source = ipc::RuntimeClient::connect(initial.endpoint_path.clone(), &service.origin, &config.expected_actor).await.unwrap();
+    let dependency = crate::participant_session_goal::Dependency {
+        instance_id: instance.clone(),
+        protocol_digest: initial.protocols["tickets"].protocol_digest.clone().unwrap(),
+        action_id: "ticket.update".into(),
+        actor_id: config.expected_actor.clone(),
+        record_id: old_record.to_owned(),
+        revision: 1,
+        record_match: crate::participant_session_goal::RecordMatch::Input,
+        after_event: 0,
+    };
+    let replay = source.call(json!({"method":"request","request":Invoke::new(
+        "goal-proof-read","structure.events.read",initial.protocols["tickets"].clone(),json!({"limit":32,"after_sequence":0})
+    )})).await.unwrap();
+    assert_eq!(replay["state"], "ACCEPTED", "{replay}");
+    let replay = &replay["result"]["structure"];
+    let proof = replay["events"].as_array().unwrap().iter().find_map(|event| {
+        dependency.replay_command(&ws, event, &replay["sources"])
+    });
+    assert_eq!(proof.as_deref(), continued["command_id"].as_str(), "{replay}");
+    assert!(proof.is_some());
     let rows=mcp(&mut cr,&mut cw,call,"read",json!({"protocol":"tickets","view":"records","limit":32})).await;call+=1;
     let records=rows["records"].as_array().unwrap();assert!(records.iter().any(|row|row["execution_context_id"]==instance));assert!(records.iter().any(|row|row["execution_context_id"]==context2));
     let bodies=rows["opened_contents"].as_array().unwrap();assert!(bodies.iter().any(|body|body["text"]=="continued old body"));assert!(bodies.iter().any(|body|body["text"]=="new generation body"));
