@@ -21,6 +21,7 @@ pub mod agent_frontend;
 mod claude_channel_launch;
 pub mod participant_connect;
 mod participant_session_codex;
+mod participant_session_goal;
 #[cfg(target_os = "linux")]
 mod participant_session_opencode;
 mod onboarding_files;

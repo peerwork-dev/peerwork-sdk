@@ -1,6 +1,7 @@
 //! Owner-local launch policy and durable operations for independent Peers.
 use super::*;
 use crate::{onboarding_project::Directory, onboarding_store::Store};
+use crate::participant_session_goal::{Checkpoint as GoalCheckpoint, Dependency, Status as GoalStatus, Wait as GoalWait, WaitPhase};
 
 const POLICY: &str = "session-launch.json";
 const STATE: &str = "managed-sessions.state";
@@ -16,15 +17,29 @@ pub enum SessionRequest {
     Start { operation_id: String, peer: String },
     Status { operation_id: String },
     Stop { operation_id: String },
+    Wait { operation_id: String, wait_id: String, dependency: Dependency, #[serde(default)] after: u64 },
+    Continue { operation_id: String, wait_id: String },
 }
 
-fn tool(policy: &Policy) -> Value {
+fn tool(policy: &Policy, controller: bool) -> Value {
     let id = json!({"type":"string","description":"Stable launch operation ID."});
-    json!({"name":"peerwork_session","description":"Start another enrolled local Peer as its authorized coordinator. Use the original launch ID for status, continuation and graceful stop. Dispatch after the selected session verifies receiving.",
-        "inputSchema":{"type":"object","additionalProperties":false,"required":["request"],"properties":{"request":{"oneOf":[
-          {"type":"object","additionalProperties":false,"required":["mode","operation_id","peer"],"properties":{"mode":{"const":"start"},"operation_id":id,"peer":{"type":"string","description":"Owner-configured local Peer handle.","enum":policy.peers.keys().collect::<Vec<_>>()}}},
-          {"type":"object","additionalProperties":false,"required":["mode","operation_id"],"properties":{"mode":{"enum":["status","stop"]},"operation_id":id}}
-        ]}}},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}})
+    let text = json!({"type":"string"});
+    let mut modes = vec![
+        json!({"type":"object","additionalProperties":false,"required":["mode","operation_id"],"properties":{"mode":{"const":"status"},"operation_id":id}}),
+        json!({"type":"object","additionalProperties":false,"required":["mode","operation_id","wait_id","dependency"],"properties":{
+            "mode":{"const":"wait"},"operation_id":id,"wait_id":text,"after":{"type":"integer","minimum":0},
+            "dependency":{"type":"object","additionalProperties":false,"required":["instance_id","protocol_digest","action_id","actor_id","record_id","revision"],
+                "properties":{"instance_id":text,"protocol_digest":text,"action_id":text,"actor_id":text,"record_id":text,"revision":{"type":"integer","minimum":1}}}}}),
+        json!({"type":"object","additionalProperties":false,"required":["mode","operation_id","wait_id"],"properties":{"mode":{"const":"continue"},"operation_id":id,"wait_id":text}}),
+    ];
+    if controller {
+        modes.extend([
+            json!({"type":"object","additionalProperties":false,"required":["mode","operation_id","peer"],"properties":{"mode":{"const":"start"},"operation_id":id,"peer":{"type":"string","description":"Owner-configured local Peer handle.","enum":policy.peers.keys().collect::<Vec<_>>()}}}),
+            json!({"type":"object","additionalProperties":false,"required":["mode","operation_id"],"properties":{"mode":{"const":"stop"},"operation_id":id}}),
+        ]);
+    }
+    json!({"name":"peerwork_session","description":"Inspect the original launch. For a managed native Goal, wait for an exact protocol decision, then continue after the authenticated result arrives. Authorized local coordinators can also launch or stop enrolled Peers.",
+        "inputSchema":{"type":"object","additionalProperties":false,"required":["request"],"properties":{"request":{"oneOf":modes}}},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}})
 }
 
 impl SessionRequest {
@@ -32,7 +47,9 @@ impl SessionRequest {
         match self {
             Self::Start { operation_id, .. }
             | Self::Status { operation_id }
-            | Self::Stop { operation_id } => operation_id,
+            | Self::Stop { operation_id }
+            | Self::Wait { operation_id, .. }
+            | Self::Continue { operation_id, .. } => operation_id,
         }
     }
 
@@ -161,6 +178,8 @@ struct Job {
     probe_after: Option<u64>,
     stopping: bool,
     stopped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    goal_wait: Option<GoalWait>,
 }
 
 type Jobs = BTreeMap<String, Job>;
@@ -196,6 +215,9 @@ fn outcome(id: &str, job: &Job, state: &str, code: &str) -> Value {
         "session":job.adapter.as_ref().map(crate::communication_host::target_summary),
         "automatic_receiving":if state=="READY"{"VERIFIED"}else{"NOT_ATTESTED"},
         "model_response":"NOT_ATTESTED"});
+    if let Some(wait) = &job.goal_wait {
+        value["goal_wait"] = wait.view();
+    }
     if state == "STOPPED" {
         value["stop_effect"] = json!(match job.selection.slot.harness {
             Harness::Codex => "DEDICATED_CODEX_HOST_EXITED",
@@ -244,9 +266,11 @@ impl Connect {
             return None;
         }
         let policy = Policy::read(&self.private_directory).ok().flatten()?;
-        self.authorized_controller(&policy, caller, workspace)
-            .ok()?;
-        Some(tool(&policy))
+        let controller = self.authorized_controller(&policy, caller, workspace).is_ok();
+        let own = workspace == Some(policy.workspace_id.as_str())
+            && caller.is_some_and(|peer| policy.peers.contains_key(peer))
+            && self.profile_for_scope(caller, workspace).ok().flatten().is_some();
+        (controller || own).then(|| tool(&policy, controller))
     }
 
     fn authorized_controller(
@@ -504,6 +528,7 @@ impl Connect {
                     probe_after: None,
                     stopping: false,
                     stopped: false,
+                    goal_wait: None,
                 };
                 records.insert(id.into(), job.clone());
                 save(store, records)?;
@@ -771,6 +796,120 @@ impl Connect {
             .join(format!("s-{}", &sha256_hex(id.as_bytes())[..20]))
     }
 
+    async fn native_goal(&self, id: &str, job: &Job,
+        change: Option<(GoalCheckpoint, GoalStatus)>,
+    ) -> Result<GoalCheckpoint> {
+        let adapter = job.adapter.as_ref().ok_or_else(|| problem("SESSION_WAITING_FOR_HOST"))?;
+        let setup = self.managed_setup(&job.selection.peer, &job.selection.workspace)?;
+        if self.host_of(setup) != Some(adapter) || job.stopped || job.stopping {
+            return Err(problem("SESSION_RECEIVING_TARGET_CHANGED"));
+        }
+        match job.selection.slot.harness {
+            Harness::Codex => crate::participant_session_codex::goal(&self.session_directory(id), adapter, change).await,
+            Harness::Opencode => crate::participant_session_opencode::goal(
+                job.selection.slot.service_file.clone().ok_or_else(|| problem("SESSION_STATE_INVALID"))?,
+                PathBuf::from(adapter["directory"].as_str().ok_or_else(|| problem("SESSION_STATE_INVALID"))?),
+                job.ownership.clone(), job.selection.slot.harness.target_id(adapter)?.into(), change).await,
+            Harness::Agy | Harness::Claude => Err("SESSION_NATIVE_GOAL_CONTROL_UNAVAILABLE"),
+        }.map_err(problem)
+    }
+
+    async fn decision_event(&self, job: &Job, wait: &mut GoalWait) -> Result<(Option<String>, bool)> {
+        let (receiver, watch) = self.managed_receiver(&job.selection).await?;
+        let watch = watch.filter(|watch| on_original_source(job, watch) && watch.host_destination.is_some())
+            .ok_or_else(|| problem("SESSION_RECEIVING_TARGET_CHANGED"))?;
+        // A bounded local inbox read. No arbitrary event body or assertion is
+        // accepted from the caller. Retain forward progress across calls.
+        for _ in 0..4 {
+            let page = receiver.call(json!({"method":"inbox","options":watch,"after":wait.after,"limit":32})).await?;
+            let items = page["items"].as_array().ok_or_else(|| problem("SESSION_DECISION_INBOX_INVALID"))?;
+            if let Some(event) = items.iter().filter(|item| wait.dependency.matches(&job.selection.workspace, item))
+                .find_map(|item| item["envelope"]["event"]["event_id"].as_str().filter(|id| token(id))) {
+                return Ok((Some(event.to_string()), true));
+            }
+            if let Some(after) = page["next_after"].as_u64() {
+                if after <= wait.after { return Err(problem("SESSION_DECISION_INBOX_INVALID")); }
+                wait.after = after;
+            } else {
+                if let Some(after) = page["checkpoint"].as_u64() { wait.after = wait.after.max(after); }
+                return Ok((None, true));
+            }
+        }
+        Ok((None, false))
+    }
+
+    async fn goal_wait(&self, store:&Store, records:&mut Jobs, id:&str, mut job:Job,
+        wait_id:&str, dependency:Dependency, after:u64,
+    ) -> Result<Value> {
+        dependency.validate().map_err(problem)?;
+        if !identifier(wait_id) || after > 9_007_199_254_740_991 {
+            return Err(problem("SESSION_GOAL_WAIT_INVALID"));
+        }
+        let mut wait = match job.goal_wait.take() {
+            Some(wait) if wait.id == wait_id => {
+                if wait.dependency != dependency || wait.start_after != after {
+                    return Err(problem("SESSION_GOAL_WAIT_ID_CONFLICT"));
+                }
+                wait
+            }
+            Some(wait) if !matches!(wait.phase, WaitPhase::ReadyBeforePause { .. } | WaitPhase::HostAccepted { .. }) => {
+                return Err(problem("SESSION_GOAL_ALREADY_WAITING"));
+            }
+            _ => {
+                let active = self.native_goal(id, &job, None).await?;
+                if active.status != GoalStatus::Active {
+                    return Err(problem("SESSION_GOAL_ALREADY_PAUSED"));
+                }
+                let wait = GoalWait { id:wait_id.into(), dependency, start_after:after, after, phase:WaitPhase::Pausing { active } };
+                persist_wait(store, records, id, &mut job, &wait)?;
+                wait
+            }
+        };
+        if let WaitPhase::Pausing { active } = wait.phase.clone() {
+            let (event, caught_up) = self.decision_event(&job, &mut wait).await?;
+            if let Some(event) = event {
+                wait.phase = WaitPhase::ReadyBeforePause { event };
+            } else if caught_up {
+                let paused = self.native_goal(id, &job, Some((active, GoalStatus::Paused))).await?;
+                wait.phase = WaitPhase::Waiting { paused };
+            }
+        }
+        persist_wait(store, records, id, &mut job, &wait)?;
+        Ok(outcome(id, &job, "GOAL_WAIT_REGISTERED", "CHECK_GOAL_WAIT_STATUS"))
+    }
+
+    async fn goal_continue(&self, store:&Store, records:&mut Jobs, id:&str, mut job:Job, wait_id:&str) -> Result<Value> {
+        let mut wait = job.goal_wait.take().filter(|w| w.id == wait_id)
+            .ok_or_else(|| problem("SESSION_GOAL_WAIT_NOT_FOUND"))?;
+        match wait.phase.clone() {
+            WaitPhase::Waiting { paused } => {
+                let (event, _) = self.decision_event(&job, &mut wait).await?;
+                if let Some(event) = event {
+                    wait.phase = WaitPhase::Resuming { paused: paused.clone(), event: event.clone() };
+                    persist_wait(store, records, id, &mut job, &wait)?;
+                    match self.native_goal(id, &job, Some((paused.clone(), GoalStatus::Active))).await {
+                        Ok(_) => wait.phase = WaitPhase::HostAccepted { event },
+                        Err(error) if error.code == "SESSION_GOAL_WAITING_FOR_IDLE" => wait.phase = WaitPhase::Waiting { paused },
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            WaitPhase::Resuming { paused, event } => {
+                let current=self.native_goal(id, &job, None).await?;
+                // The previous call may have reached the host. Read back and
+                // never blindly replay it after a crash or a lost receipt.
+                if current.status != GoalStatus::Active || !paused.same_goal(&current) {
+                    return Err(problem("SESSION_GOAL_RESUME_UNCONFIRMED"));
+                }
+                wait.phase=WaitPhase::HostAccepted { event };
+            }
+            WaitPhase::Pausing { .. } => return Err(problem("SESSION_GOAL_PAUSE_UNCONFIRMED")),
+            WaitPhase::HostAccepted { .. } | WaitPhase::ReadyBeforePause { .. } => (),
+        }
+        persist_wait(store, records, id, &mut job, &wait)?;
+        Ok(outcome(id, &job, "GOAL_CONTINUATION_CHECKED", "CHECK_GOAL_WAIT_STATUS"))
+    }
+
     pub(crate) async fn managed_session(
         &mut self,
         caller: Option<&str>,
@@ -779,7 +918,14 @@ impl Connect {
     ) -> Result<Value> {
         let policy = Policy::read(&self.private_directory)?
             .ok_or_else(|| problem("SESSION_LAUNCH_POLICY_REQUIRED"))?;
-        self.authorized_controller(&policy, caller, workspace)?;
+        let controller = self.authorized_controller(&policy, caller, workspace).is_ok();
+        let own = workspace == Some(policy.workspace_id.as_str())
+            && caller.is_some_and(|peer| policy.peers.contains_key(peer))
+            && self.profile_for_scope(caller, workspace)?.is_some();
+        if !controller && !own { return Err(problem("SESSION_CONTROLLER_NOT_AUTHORIZED")); }
+        if !controller && matches!(&request, SessionRequest::Start { .. } | SessionRequest::Stop { .. }) {
+            return Err(problem("SESSION_CONTROLLER_NOT_AUTHORIZED"));
+        }
         let id = request.id();
         if !identifier(id) {
             return Err(problem("SESSION_OPERATION_ID_INVALID"));
@@ -789,12 +935,13 @@ impl Connect {
         if let Some(job) = records.get(id) {
             if job.selection.workspace != policy.workspace_id
                 || !policy.peers.contains_key(&job.selection.peer)
+                || !controller && caller != Some(job.selection.peer.as_str())
             {
                 return Err(problem("SESSION_PEER_NOT_AUTHORIZED"));
             }
             if !matches!(request, SessionRequest::Start { .. }) {
                 let job = job.clone();
-                return match request {
+                return match &request {
                     SessionRequest::Status { .. } => self.managed_status(id, &job).await,
                     SessionRequest::Stop { .. } => self
                         .stop_managed(&store, &mut records, id, job)
@@ -802,6 +949,10 @@ impl Connect {
                         .map_err(|error| {
                             recovery_problem(error, &request, "REPEAT_MANAGED_SESSION_STOP")
                         }),
+                    SessionRequest::Wait { wait_id, dependency, after, .. } =>
+                        self.goal_wait(&store, &mut records, id, job, wait_id, dependency.clone(), *after).await,
+                    SessionRequest::Continue { wait_id, .. } =>
+                        self.goal_continue(&store, &mut records, id, job, wait_id).await,
                     SessionRequest::Start { .. } => unreachable!(),
                 };
             }
@@ -829,6 +980,13 @@ impl Connect {
             _ => Err(problem("SESSION_OPERATION_NOT_FOUND")),
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn persist_wait(store: &Store, records: &mut Jobs, id: &str, job: &mut Job, wait: &GoalWait) -> Result<()> {
+    job.goal_wait = Some(wait.clone());
+    records.insert(id.into(), job.clone());
+    save(store, records)
 }
 
 fn recovery_problem(
@@ -861,7 +1019,7 @@ impl Connect {
 
 pub fn cli(args: &[String]) -> Value {
     if args == ["--help"] {
-        return json!({"usage":"peerwork session --local REGISTRY start --id ID --peer HANDLE | peerwork session --local REGISTRY status|stop --id ID"});
+        return json!({"usage":"peerwork session --local REGISTRY start --id ID --peer HANDLE | peerwork session --local REGISTRY status|stop --id ID | peerwork session --local REGISTRY wait|continue --id ID --wait-id WAIT_ID (wait reads a dependency JSON object from stdin)"});
     }
     let result = (|| -> Result<Value> {
         let [local, registry, mode, id_flag, id, rest @ ..] = args else {
@@ -881,6 +1039,17 @@ pub fn cli(args: &[String]) -> Value {
             ("stop", []) => SessionRequest::Stop {
                 operation_id: id.clone(),
             },
+            ("continue", [flag, wait_id]) if flag == "--wait-id" => SessionRequest::Continue {
+                operation_id: id.clone(), wait_id: wait_id.clone(),
+            },
+            ("wait", [flag, wait_id]) if flag == "--wait-id" => {
+                use std::io::Read;
+                let mut data = Vec::new();
+                std::io::stdin().take(8193).read_to_end(&mut data)
+                    .map_err(|_| problem("SESSION_GOAL_DEPENDENCY_INVALID"))?;
+                if data.len()>8192 { return Err(problem("SESSION_GOAL_DEPENDENCY_INVALID")); }
+                SessionRequest::Wait { operation_id:id.clone(),wait_id:wait_id.clone(),dependency:decode(&data)?,after:0 }
+            }
             _ => return Err(problem("SESSION_ARGUMENT_INVALID")),
         };
         let registry =

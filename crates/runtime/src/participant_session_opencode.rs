@@ -163,6 +163,36 @@ pub(crate) async fn idle(
     .await
 }
 
+pub(crate) async fn goal(
+    file: PathBuf,
+    directory: PathBuf,
+    marker: String,
+    session_id: String,
+    change: Option<(crate::participant_session_goal::Checkpoint, crate::participant_session_goal::Status)>,
+) -> Result<crate::participant_session_goal::Checkpoint> {
+    use crate::participant_session_goal::{Checkpoint, Status, read_back, transition};
+    with_client(file, directory, move |client, file, directory| {
+        Target::new(file, directory, &marker)?.verify_selected(client, directory, &session_id)?;
+        let read = || {
+            let response = client.request("POST", &project_resource("/api/rpc/opencode.goal/get", directory),
+                Some(&json!({"input":{"sessionID":session_id}})))?;
+            let goal = &response["output"];
+            let id = goal.get("id").filter(|id| id.as_str().is_some_and(|id| !id.is_empty()))
+                .ok_or("SESSION_GOAL_NOT_FOUND")?;
+            Checkpoint::from_native(goal, id)
+        };
+        let current = read()?;
+        let Some((expected, next)) = change else { return Ok(current); };
+        transition(&current, &expected, next)?;
+        if next == Status::Active && !positively_idle(client, &session_id)? {
+            return Err("SESSION_GOAL_WAITING_FOR_IDLE");
+        }
+        client.request("POST", &format!("/api/session/{session_id}/command"),
+            Some(&json!({"name":"goal","text":if next==Status::Active {"resume"} else {"pause"}})))?;
+        read_back(&current, read()?, next)
+    }).await
+}
+
 fn project_resource(resource: &str, directory: &str) -> String {
     let mut url = reqwest::Url::parse("http://localhost/").expect("valid static URL");
     url.set_path(resource);

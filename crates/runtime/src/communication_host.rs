@@ -516,6 +516,38 @@ pub(crate) fn codex_owned_thread_idle(config: Value, executor: tokio::runtime::H
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn codex_owned_goal(
+    config: &Value,
+    executor: tokio::runtime::Handle,
+    change: Option<(crate::participant_session_goal::Checkpoint, crate::participant_session_goal::Status)>,
+) -> R<crate::participant_session_goal::Checkpoint> {
+    use crate::participant_session_goal::{Checkpoint, Status, read_back, transition};
+    let thread = text(config, "thread_id")?;
+    let mut client = Codex::channel(config, executor)?;
+    let execution = client.observe_exact_thread(config)?;
+    if !matches!(execution.as_str(), "idle" | "active") {
+        return Err("CODEX_SESSION_THREAD_NOT_LOADED");
+    }
+    let checkpoint = |response: Value| {
+        let goal = &response["goal"];
+        if goal["threadId"] != thread {
+            return Err("SESSION_GOAL_NOT_FOUND");
+        }
+        Checkpoint::from_native(goal, &json!([thread, goal["createdAt"], goal["createdAtMs"], goal["goalId"]]))
+    };
+    let current = checkpoint(client.rpc("thread/goal/get", json!({"threadId":thread}))?)?;
+    let Some((expected, next)) = change else {
+        return Ok(current);
+    };
+    transition(&current, &expected, next)?;
+    if next == Status::Active && execution != "idle" {
+        return Err("SESSION_GOAL_WAITING_FOR_IDLE");
+    }
+    let result = client.rpc("thread/goal/set", json!({"threadId":thread,"status":next}))?;
+    read_back(&current, checkpoint(result)?, next)
+}
+
 pub(crate) fn codex_sessions(mut config: Value, executor: tokio::runtime::Handle) -> R<Value> {
     config["thread_id"] = json!("");
     let mut client = Codex::channel(&config, executor)?;

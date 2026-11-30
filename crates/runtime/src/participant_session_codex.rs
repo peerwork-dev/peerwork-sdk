@@ -5,7 +5,7 @@ use std::path::Path;
 type Result<T> = std::result::Result<T, &'static str>;
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{launch, launch_for_handoff, mcp_overrides, running, stop};
+pub(crate) use linux::{goal, launch, launch_for_handoff, mcp_overrides, running, stop};
 
 #[cfg(not(target_os = "linux"))]
 pub(crate) async fn launch_for_handoff(
@@ -583,6 +583,31 @@ mod linux {
             endpoint.observe(owner.as_ref(), false)?,
             Server::Listening(_)
         ))
+    }
+
+    pub(crate) async fn goal(
+        directory: &Path,
+        selected: &Value,
+        change: Option<(crate::participant_session_goal::Checkpoint, crate::participant_session_goal::Status)>,
+    ) -> Result<crate::participant_session_goal::Checkpoint> {
+        let endpoint = OwnedEndpoint::at(directory, false)?.ok_or(UNAVAILABLE)?;
+        let reservation = endpoint.reserve()?.ok_or(UNAVAILABLE)?;
+        let owner = endpoint.owner(false)?;
+        if !matches!(endpoint.observe(owner.as_ref(), false)?, Server::Listening(_)) {
+            return Err(UNAVAILABLE);
+        }
+        let bytes = onboarding_files::read_optional(&endpoint.root.join("thread-creation.json"), 8192)
+            .map_err(|_| INVALID)?.ok_or(INVALID)?;
+        let ThreadCreation::Allocated { adapter } =
+            serde_json::from_slice(&bytes).map_err(|_| INVALID)? else { return Err(UNCERTAIN); };
+        if &adapter != selected || !endpoint.matches(&adapter) {
+            return Err(UNOWNED);
+        }
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            let _reservation = reservation;
+            communication_host::codex_owned_goal(&adapter, runtime, change)
+        }).await.map_err(|_| UNAVAILABLE)?
     }
 
     fn pidfd(pid: u32) -> Result<OwnedFd> {
