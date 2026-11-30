@@ -1173,7 +1173,7 @@ impl Connect {
                 Err(error) if error.code == "SESSION_GOAL_CHANGED" => {
                     wait.phase = WaitPhase::Blocked { code: error.code }
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(uncertain_goal(error, id, &wait.id)),
             }
         }
         Ok(())
@@ -1249,19 +1249,22 @@ impl Connect {
                     {
                         wait.phase = WaitPhase::Blocked { code: error.code }
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => return Err(uncertain_goal(error, id, wait_id)),
                 }
             }
             WaitPhase::Resuming { paused, event } => {
-                let current = self.native_goal(id, &job, None).await?;
+                let current = self.native_goal(id, &job, None).await
+                    .map_err(|error| uncertain_goal(error, id, wait_id))?;
                 // The previous call may have reached the host. Read back and
                 // never blindly replay it after a crash or a lost receipt.
                 if current.status != GoalStatus::Active || !paused.same_goal(&current) {
-                    return Err(problem("SESSION_GOAL_RESUME_UNCONFIRMED"));
+                    return Err(uncertain_goal(problem("SESSION_GOAL_RESUME_UNCONFIRMED"), id, wait_id));
                 }
                 wait.phase = WaitPhase::HostAccepted { event };
             }
-            WaitPhase::Pausing { .. } => return Err(problem("SESSION_GOAL_PAUSE_UNCONFIRMED")),
+            WaitPhase::Pausing { .. } => {
+                return Err(uncertain_goal(problem("SESSION_GOAL_PAUSE_UNCONFIRMED"), id, wait_id));
+            }
             WaitPhase::Checking { .. }
             | WaitPhase::HostAccepted { .. }
             | WaitPhase::ReadyBeforePause { .. }
@@ -1469,6 +1472,15 @@ fn persist_wait(
     }
     records.insert(id.into(), job.clone());
     save(store, records)
+}
+
+#[cfg(target_os = "linux")]
+fn uncertain_goal(error: ParticipantError, operation_id: &str, wait_id: &str) -> ParticipantError {
+    recovery_problem(
+        error,
+        &SessionRequest::Continue { operation_id: operation_id.into(), wait_id: wait_id.into() },
+        "CHECK_MANAGED_GOAL_WAIT_STATUS",
+    )
 }
 
 fn recovery_problem(
