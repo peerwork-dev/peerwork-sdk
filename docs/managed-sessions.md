@@ -104,8 +104,11 @@ For new work use a new launch ID with an available enrolled Peer.
 
 ## Wait for a protocol decision
 
-In a managed Codex or OpenCode V2 session with an active top-level Goal, the
-selected Peer or its local coordinator can register a wait. The Peer needs
+In a managed Codex or OpenCode V2 session, the selected Peer or its local
+coordinator can register a wait for its existing top-level Goal. This also
+authorizes resuming that exact snapshot of an already paused Goal when the
+decision arrives. Codex Goals in the native blocked state can also be
+selected. The Peer needs
 read access to the selected protocol instance and a mailbox subscription to
 the decision action. Use the reviewer actor ID and an action whose accepted
 result represents approval. Set `record_match` to `input` to match an existing

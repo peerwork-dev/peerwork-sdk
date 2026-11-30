@@ -10,6 +10,7 @@ pub(super) type Result<T> = std::result::Result<T, &'static str>;
 pub(crate) enum Status {
     Active,
     Paused,
+    Blocked,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -25,6 +26,7 @@ impl Checkpoint {
         let status = match goal["status"].as_str() {
             Some("active") => Status::Active,
             Some("paused") => Status::Paused,
+            Some("blocked") => Status::Blocked,
             _ => return Err("SESSION_GOAL_STATUS_UNSUPPORTED"),
         };
         let objective = goal["objective"]
@@ -34,7 +36,11 @@ impl Checkpoint {
         Ok(Self {
             status,
             revision: sha256_hex(goal.to_string().as_bytes()),
-            identity: sha256_hex(json!([stable, objective]).to_string().as_bytes()),
+            identity: sha256_hex(
+                json!([stable, objective, goal["tokenBudget"], goal["maxRounds"]])
+                    .to_string()
+                    .as_bytes(),
+            ),
         })
     }
 
@@ -44,10 +50,18 @@ impl Checkpoint {
 }
 
 pub(crate) fn transition(observed: &Checkpoint, expected: &Checkpoint, next: Status) -> Result<()> {
-    if observed != expected {
+    // An active Goal can account for work between registration and pause.
+    // Resume still requires the exact paused snapshot.
+    if observed.status != expected.status
+        || !observed.same_goal(expected)
+        || expected.status != Status::Active && observed != expected
+    {
         return Err("SESSION_GOAL_CHANGED");
     }
-    if observed.status == next {
+    if !matches!(
+        (observed.status, next),
+        (Status::Active, Status::Paused) | (Status::Paused | Status::Blocked, Status::Active)
+    ) {
         return Err("SESSION_GOAL_TRANSITION_INVALID");
     }
     Ok(())
@@ -195,7 +209,7 @@ impl Dependency {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "state", deny_unknown_fields)]
 pub(crate) enum WaitPhase {
-    Checking { active: Checkpoint },
+    Checking { selected: Checkpoint },
     Pausing { active: Checkpoint },
     Waiting { paused: Checkpoint },
     Ready { paused: Checkpoint, event: String },
@@ -287,6 +301,32 @@ mod tests {
         assert_eq!(
             read_back(&expected, resumed.clone(), Status::Active),
             Ok(resumed)
+        );
+    }
+
+    #[test]
+    fn active_progress_keeps_a_pause_eligible_but_cannot_change_its_goal() {
+        let registered = checkpoint("active", "first", 7);
+        let progressing = checkpoint("active", "first", 8);
+        assert_eq!(
+            transition(&progressing, &registered, Status::Paused),
+            Ok(())
+        );
+        let replacement = checkpoint("active", "replacement", 8);
+        assert_eq!(
+            transition(&replacement, &registered, Status::Paused),
+            Err("SESSION_GOAL_CHANGED")
+        );
+    }
+
+    #[test]
+    fn a_previously_blocked_goal_requires_its_exact_checkpoint() {
+        let original = checkpoint("blocked", "first", 7);
+        let changed = checkpoint("blocked", "first", 8);
+        assert_eq!(transition(&original, &original, Status::Active), Ok(()));
+        assert_eq!(
+            transition(&changed, &original, Status::Active),
+            Err("SESSION_GOAL_CHANGED")
         );
     }
 

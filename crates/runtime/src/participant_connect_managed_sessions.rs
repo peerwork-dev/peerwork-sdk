@@ -1092,10 +1092,7 @@ impl Connect {
                 return Err(problem("SESSION_GOAL_ALREADY_WAITING"));
             }
             _ => {
-                let active = self.native_goal(id, &job, None).await?;
-                if active.status != GoalStatus::Active {
-                    return Err(problem("SESSION_GOAL_ALREADY_PAUSED"));
-                }
+                let selected = self.native_goal(id, &job, None).await?;
                 let wait = GoalWait {
                     id: wait_id.into(),
                     dependency,
@@ -1103,7 +1100,7 @@ impl Connect {
                     after,
                     reviewed_through: None,
                     replay_after: 0,
-                    phase: WaitPhase::Checking { active },
+                    phase: WaitPhase::Checking { selected },
                 };
                 persist_wait(store, records, id, &mut job, &wait)?;
                 wait
@@ -1146,26 +1143,30 @@ impl Connect {
         job: &mut Job,
         wait: &mut GoalWait,
     ) -> Result<()> {
-        let WaitPhase::Checking { active } = wait.phase.clone() else {
+        let WaitPhase::Checking { selected } = wait.phase.clone() else {
             return Ok(());
         };
         let (event, caught_up) = self.decision_event(job, wait, true).await?;
-        if let Some(event) = event {
+        if selected.status != GoalStatus::Active {
+            if let Some(event) = event {
+                wait.phase = WaitPhase::Ready { paused: selected, event };
+            } else if caught_up {
+                wait.phase = WaitPhase::Waiting { paused: selected };
+            }
+        } else if let Some(event) = event {
             wait.phase = WaitPhase::ReadyBeforePause { event };
         } else if caught_up {
             let current = self.native_goal(id, job, None).await?;
-            if current != active {
+            if crate::participant_session_goal::transition(&current, &selected, GoalStatus::Paused).is_err() {
                 wait.phase = WaitPhase::Blocked {
                     code: "SESSION_GOAL_CHANGED".into(),
                 };
                 return Ok(());
             }
-            wait.phase = WaitPhase::Pausing {
-                active: active.clone(),
-            };
+            wait.phase = WaitPhase::Pausing { active: current.clone() };
             persist_wait(store, records, id, job, wait)?;
             match self
-                .native_goal(id, job, Some((active, GoalStatus::Paused)))
+                .native_goal(id, job, Some((current, GoalStatus::Paused)))
                 .await
             {
                 Ok(paused) => wait.phase = WaitPhase::Waiting { paused },
