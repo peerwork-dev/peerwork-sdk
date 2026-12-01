@@ -55,6 +55,11 @@ successful host queue write describe their own stages of delivery.
 
 ## Connect an interactive CLI
 
+The interactive terminal keeps ownership of the conversation. With a
+compatible AGY CLI, its background listener can report `REALTIME` while
+the terminal stays open. The execution state is reported separately and
+can remain `UNKNOWN`.
+
 Use this path for an original native inbox without another host destination,
 on an AGY installation that can complete a background MCP call in the same
 conversation. Use the original Peer selection and existing grants.
@@ -121,13 +126,18 @@ refresh or drain before replacement; the original inbox and pending work remain.
 
 ## Verify this conversation
 
-With a listener armed, request `peerwork_delivery` `self_test`, then let the
-background completion arrive. Read that exact batch through this conversation's
-MCP tools and rearm. Once its receiver heartbeat is current, the Workspace
-directory can report `REALTIME`. `host_channel` reports `MCP_BACKGROUND_TOOL`,
-whether a listener is armed, and this connection's observed batch read. A previously
-verified native inbox or another session's read does not qualify this connection.
-Use a real second-Peer message and reply to test the service path separately.
+1. Arm `peerwork_listen` on the current interactive MCP connection. Confirm
+   `host_channel.transport` is `MCP_BACKGROUND_TOOL` and the listener is armed.
+2. Request one `peerwork_delivery` `self_test`, then end the turn and leave
+   the session idle. When the background completion wakes the same
+   conversation, let it read the exact batch and rearm. Keep the terminal
+   free of manual input and inbox polling during the test.
+3. Once the receiver heartbeat is current, check `peerwork_reachability`.
+   The background route can report `REALTIME` after that read and rearm.
+   An `agy-app` route continues to report `QUEUED` after a verified wake.
+
+Check the installed AGY release in the session you will use. A second Peer can
+send a new message and verify its reply to test the full service path.
 
 `peerwork_delivery` status reports the loaded frontend and runtime versions.
 Once this connection has armed the background listener, it also reports whether
