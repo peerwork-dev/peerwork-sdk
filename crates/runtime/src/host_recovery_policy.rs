@@ -2,6 +2,25 @@
 use serde_json::{json, Value};
 use std::time::Duration;
 
+pub(crate) const BOUND_RECEIVER: &str = "RECEIVER_ALREADY_BOUND_TO_ANOTHER_HOST";
+const LEGACY_BOUND_RECEIVER: &str = "CLAUDE_CHANNEL_SOURCE_ALREADY_BOUND_TO_ANOTHER_HOST";
+
+pub(crate) fn bound_receiver_error(phase: &str) -> crate::participant::ParticipantError {
+    let mut error = crate::participant::ParticipantError::local(BOUND_RECEIVER, phase);
+    error.recovery = action(BOUND_RECEIVER).into();
+    let mut details = diagnostic(BOUND_RECEIVER);
+    details["required_source"] = json!("UNBOUND_NATIVE_INBOX");
+    error.details = Some(details);
+    error
+}
+
+pub(crate) fn background_receiver_error(error: crate::participant::ParticipantError) -> crate::participant::ParticipantError {
+    if error.code == LEGACY_BOUND_RECEIVER {
+        return bound_receiver_error(&error.phase);
+    }
+    error
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Policy { Retry, Observe, Change, Defer }
 pub(crate) fn policy(code: &str) -> Policy {
@@ -22,7 +41,7 @@ pub(crate) fn policy(code: &str) -> Policy {
         "CODEX_HOST_USER_MISMATCH" | "ANTIGRAVITY_SIDECAR_REQUIRED" |
         "AGY_HOST_ENVIRONMENT_INVALID" | "AGY_HOST_ENVIRONMENT_UNAVAILABLE" |
         "AGY_ACP_RESUME_UNSUPPORTED" | "AGY_ACP_ORIGINAL_SESSION_UNAVAILABLE" |
-        "CLAUDE_CHANNEL_SOURCE_ALREADY_BOUND_TO_ANOTHER_HOST" |
+        BOUND_RECEIVER | LEGACY_BOUND_RECEIVER |
         "CLAUDE_CHANNEL_LAUNCH_REQUIRED" | "CLAUDE_CHANNEL_LAUNCH_MISMATCH" |
         "CLAUDE_CHANNEL_CONFIRMATION_EXPIRED" |
         "CLAUDE_CHANNEL_SESSION_ENDED" | "CLAUDE_CHANNEL_LIFECYCLE_UNCONFIRMED" |
@@ -58,7 +77,7 @@ pub(crate) fn action(code: &str) -> &'static str {
         "AGY_ACP_ORIGINAL_SESSION_UNAVAILABLE" => "VERIFY_ORIGINAL_AGY_SESSION_AND_PROJECT",
         "AGY_STDIO_SESSION_ALREADY_OWNED" | "AGY_STDIO_PREVIOUS_PROCESS_RUNNING" => "REUSE_ORIGINAL_AGY_DISPATCHER",
         "HOST_ACCESS_DENIED" | "HOST_AUTHENTICATION_FAILED" => "REPAIR_ORIGINAL_HOST_ACCESS",
-        "CLAUDE_CHANNEL_SOURCE_ALREADY_BOUND_TO_ANOTHER_HOST" => "USE_SELECTED_HOST_OR_EXPLICIT_REBIND",
+        BOUND_RECEIVER | LEGACY_BOUND_RECEIVER => "USE_SELECTED_HOST_OR_EXPLICIT_REBIND",
         _ => match policy(code) { Policy::Retry => "WAIT_FOR_SAME_TARGET_RECOVERY", Policy::Defer => "WAIT_FOR_ORIGINAL_HOST", _ => "REPAIR_SELECTED_HOST_CONFIGURATION" },
     }
 }
@@ -155,5 +174,22 @@ pub(crate) fn rpc_error(value: &Value) -> &'static str {
         assert_eq!(delay("CLAUDE_CHANNEL_SOURCE_ALREADY_BOUND_TO_ANOTHER_HOST",1,"selected"),Duration::from_secs(60));
         assert_eq!(delay("CLAUDE_CHANNEL_SOURCE_ALREADY_BOUND_TO_ANOTHER_HOST",50,"selected"),Duration::from_secs(60));
         assert!(!diagnostic("HOST_API_UNSUPPORTED").to_string().contains("SECRET"));
+    }
+
+    #[test]
+    fn background_listener_describes_a_bound_receiver_with_or_without_legacy_runtime() {
+        use crate::participant::ParticipantError;
+        let current = bound_receiver_error("PRESENTATION");
+        let legacy = background_receiver_error(ParticipantError::local(LEGACY_BOUND_RECEIVER, "PRESENTATION"));
+        for error in [current, legacy] {
+            assert_eq!(error.code, BOUND_RECEIVER);
+            assert_eq!(error.effect_certainty, "NOT_SUBMITTED");
+            assert_eq!(error.recovery, "USE_SELECTED_HOST_OR_EXPLICIT_REBIND");
+            let details = error.details.unwrap();
+            assert_eq!(details["required_source"], "UNBOUND_NATIVE_INBOX");
+            assert_eq!(details["retry_policy"], "WAIT_FOR_CONFIGURATION_CHANGE");
+        }
+        let unrelated = ParticipantError::local("HOST_UNAVAILABLE", "PRESENTATION");
+        assert_eq!(background_receiver_error(unrelated).code, "HOST_UNAVAILABLE");
     }
 }

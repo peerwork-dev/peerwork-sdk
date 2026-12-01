@@ -545,7 +545,9 @@ impl Runtime {
                 ClientRequest::PresentationStatus{options}=>self.presentation_status(client,&options).await,
                 ClientRequest::PresentationResume{options,activation}=>self.presentation_resume(client,&options,&activation).await,
                 ClientRequest::NotificationPoll{options,wait_ms,activation,session_receiving_verified}=>{
-                    if options.host_destination.is_some(){return Err(local("CLAUDE_CHANNEL_SOURCE_ALREADY_BOUND_TO_ANOTHER_HOST"));}
+                    if options.host_destination.is_some() {
+                        return Err(crate::host_recovery_policy::bound_receiver_error("LOCAL_IPC"));
+                    }
                     let observed_at = std::time::Instant::now();
                     let admission=self.presentation_admit(client,&options,activation.as_ref()).await?;
                     // Admission already checks the authenticated watch and allows

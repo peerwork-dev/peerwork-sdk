@@ -165,8 +165,10 @@ relay is not enabled.
   still appear after the connection changes.
 - A source already bound to Codex, AGY or another native host is not mirrored
   into a new Claude session just because MCP was installed. It reports
-  `CLAUDE_CHANNEL_SOURCE_ALREADY_BOUND_TO_ANOTHER_HOST`; retain that working
-  destination or explicitly change it through the owning integration.
+  `CLAUDE_CHANNEL_SOURCE_ALREADY_BOUND_TO_ANOTHER_HOST` during Channel
+  validation. The shared receiver may report `RECEIVER_ALREADY_BOUND_TO_ANOTHER_HOST`.
+  Retain that working destination or explicitly change it through the owning
+  integration.
   Unavailable native host diagnostics report `CLAUDE_CHANNEL_SOURCE_STATUS_UNAVAILABLE`
   rather than guessing that the source is unbound. Ordinary tools remain usable.
 - Large content is announced with an exact verified-inbox read reference rather

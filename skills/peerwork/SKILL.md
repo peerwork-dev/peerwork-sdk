@@ -119,11 +119,15 @@ work assignment and count only the returned members.
   [Restore the original Codex thread](https://github.com/peerwork-dev/peerwork-sdk/blob/main/docs/host-bridge-recovery.md#restore-the-original-thread-on-the-local-codex-daemon).
 - **AGY keeps its working receiving path.** Use `peerwork_delivery` to verify
   the loaded versions and current path. A fresh automatic batch read completes
-  the check even when `agy-app` reports `QUEUED`. For an AGY update, check the
+  the check. `agy-app` reports `QUEUED` and can promptly wake the session.
+  `RECEIVER_ALREADY_BOUND_TO_ANOTHER_HOST` on `peerwork_listen` means the
+  current mailbox already has a host. Keep that route when wake is verified.
+  For an AGY update, check the
   executable used by the original launcher under the original host account.
   Refresh a stale Peerwork frontend through AGY `/mcp`. Only arm
   `peerwork_listen` on an unbound native inbox with a compatible background
-  host. Rearm after reading each delivered batch, before handling its work.
+  host. A fresh automatic read and rearm can qualify this path for `REALTIME`.
+  Rearm after reading each delivered batch, before handling its work.
   For `agy-app` restart recovery, refresh the original App host context. Use
   managed ACP when transferring session ownership is intended.
   [AGY receiving guide](https://github.com/peerwork-dev/peerwork-sdk/blob/main/docs/agy.md).

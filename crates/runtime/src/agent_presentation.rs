@@ -121,7 +121,13 @@ impl Lifecycle {
             binding["workspace_id"]==wanted.workspace_id && binding["mailbox_id"]==wanted.mailbox_id && binding["membership_id"]==wanted.membership_id)
             .cloned().ok_or_else(||error("PRESENTATION_SOURCE_CHANGED"))?;
         let options:WatchOptions=serde_json::from_value(options).map_err(|_|error("PRESENTATION_SOURCE_CHANGED"))?;
-        if options.host_destination.is_some(){return Err(error("CLAUDE_CHANNEL_SOURCE_ALREADY_BOUND_TO_ANOTHER_HOST"));}
+        if options.host_destination.is_some() {
+            return Err(if kind == "MCP_STDIO_CHANNEL" {
+                error("CLAUDE_CHANNEL_SOURCE_ALREADY_BOUND_TO_ANOTHER_HOST")
+            } else {
+                crate::host_recovery_policy::bound_receiver_error("PRESENTATION")
+            });
+        }
         let mut binding=context["receiving_binding"].clone();
         binding["format"]=json!("peerwork.local-engine-binding.v1");
         binding["actor_id"]=context["actor_id"].clone();binding["origin"]=context["origin"].clone();

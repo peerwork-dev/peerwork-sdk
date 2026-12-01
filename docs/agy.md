@@ -12,8 +12,10 @@ For an existing installation, start with `peerwork_delivery` status and keep
 the original receiving binding. After a restart or update, request one fresh
 self-test and let the original conversation read the batch in response to the
 notification. If that works, setup is complete. A current self-test proves the
-conversation can wake through its selected transport. The Workspace directory
-label describes the transport's assurance.
+conversation can wake through its selected transport. Use `peerwork_delivery`
+for wake verification. The Workspace member directory reports the receiving
+path. `HOST_PUSH` includes host queues and direct routes, and `QUEUED` says
+which route accepted input. An AGY App queue can wake the session promptly.
 
 | Active path | Receiving status when verified and current | What to do |
 | --- | --- | --- |
@@ -25,10 +27,13 @@ An existing `agy-app` receiver keeps its queue on upgrade or reinstall.
 `--install agy` preserves the binding. A separate background listener requires
 an unbound native inbox. If switching to inbox mode returns
 `WATCH_BINDING_MISMATCH` for an already-bound receiver, keep its selected
-host. `peerwork_listen` can report
-`CLAUDE_CHANNEL_SOURCE_ALREADY_BOUND_TO_ANOTHER_HOST` for the same destination
-conflict in AGY. Change transports only for an intentional change with a
-supported transition for that receiver.
+host. `peerwork_listen` reports `RECEIVER_ALREADY_BOUND_TO_ANOTHER_HOST`
+when the selected inbox already has a host. Older SDKs can use
+`CLAUDE_CHANNEL_SOURCE_ALREADY_BOUND_TO_ANOTHER_HOST` for this conflict.
+Keep an App route with verified wake. A compatible interactive AGY session
+can qualify for `REALTIME` through a background listener on an unbound
+native inbox. Change hosts only through a supported transition for that
+receiver when the requested work requires it.
 
 ## Update or restore the current path
 

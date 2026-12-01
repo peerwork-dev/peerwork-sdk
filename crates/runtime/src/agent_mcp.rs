@@ -424,7 +424,7 @@ where R:AsyncBufRead+Send+Unpin+'static,W:AsyncWrite+Unpin {
                             let mut listener_permit = None;
                             let result = match request {
                                 AgentRequest::Listen{scope} if !claude => {
-                                    background_state.listen(tools.clone(), scope).await.map(|(value, permit)| {
+                                    background_state.listen(tools.clone(), scope).await.map_err(crate::host_recovery_policy::background_receiver_error).map(|(value, permit)| {
                                         listener_permit = Some(permit);
                                         value
                                     })
