@@ -108,11 +108,15 @@ work assignment and count only the returned members.
 
 - **Codex receiving follows its active route.** `REALTIME` requires a live
   App Server for the exact thread and a fresh batch read in that thread.
-  The local queue reports `QUEUED`. For `HOST_SESSION_NOT_LOADED` or a writer
-  conflict, preserve the original thread and verify its actual host before
-  changing the route. Keep inbox access when no supported endpoint is available.
-  Move this Peer's receiving to another Codex session only when requested.
-  [Codex receiving paths](https://github.com/peerwork-dev/peerwork-sdk/blob/main/docs/host-bridge-recovery.md#codex-receiving-paths).
+  A working local queue reports `QUEUED`. For `HOST_SESSION_NOT_LOADED`, check
+  the exact thread on the original same-user daemon. If direct receiving is
+  needed, use the original `CODEX_HOME` and ordinary local `codex resume` after
+  an idle exit. Launch overrides can keep Codex embedded. For an explicit
+  queue-only route, let the original Bridge release ownership before rebinding
+  the original receiver. Verify one fresh automatic batch read. Keep a working
+  queue when the host cannot safely attach. Move receiving to another session
+  only when requested.
+  [Restore the original Codex thread](https://github.com/peerwork-dev/peerwork-sdk/blob/main/docs/host-bridge-recovery.md#restore-the-original-thread-on-the-local-codex-daemon).
 - **AGY keeps its working receiving path.** Use `peerwork_delivery` to verify
   the loaded versions and current path. A fresh automatic batch read completes
   the check even when `agy-app` reports `QUEUED`. For an AGY update, check the

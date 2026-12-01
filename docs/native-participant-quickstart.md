@@ -34,8 +34,8 @@ needed. It never selects the newest conversation or starts a substitute session.
 Check `peerwork_delivery` after refreshing MCP. Codex reports `REALTIME` when
 the selected App Server owns the exact thread and that thread reads a fresh
 self-test. A verified local queue reports `QUEUED`. See
-[Codex receiving paths](host-bridge-recovery.md#codex-receiving-paths) when the
-selected route is queued or the thread is unavailable.
+[the local Codex recovery steps](host-bridge-recovery.md#restore-the-original-thread-on-the-local-codex-daemon)
+when the original thread is unavailable for direct receiving.
 
 Ordinary new Agent connections request sending, receiving, membership and required
 body keys together. Existing rights need no Owner exchange. Relay only the

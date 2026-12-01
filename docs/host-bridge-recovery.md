@@ -98,6 +98,41 @@ When the active session exposes no supported control endpoint, its available
 route is the local queue or manual inbox. Preserve the original thread and
 verify the selected route with a fresh automatic batch read.
 
+### Restore the original thread on the local Codex daemon
+
+Use this path when direct receiving is needed and the current Codex terminal
+owns the thread through its embedded App Server. Keep a working queue active
+until the local daemon is ready.
+
+1. Start or verify the Codex daemon from the original OS account using the
+   original `CODEX_HOME`. `codex app-server daemon start` uses the installed
+   daemon. An existing daemon socket is only a candidate until it reports the
+   exact thread in `thread/loaded/list`.
+2. Let the original terminal finish its current work and exit normally. Run
+   `codex resume ORIGINAL_THREAD_ID` from the same account and Codex home.
+   Verify that the local daemon now lists the exact thread. In Codex 0.169.1,
+   `--no-daemon`, `--profile`, some `-c` settings, and
+   `CODEX_EXEC_SERVER_URL` can select the embedded server. A command-line
+   setting can do this even when it duplicates a value in the configuration.
+   Use the original persistent configuration for ordinary settings. Preserve
+   any required sandbox, execution and approval policy.
+3. For automatic queue fallback, add the verified endpoint to the original
+   Bridge route list. For an explicit `local_queue_only` Bridge, gracefully
+   stop that Bridge through its original lifecycle before starting a direct
+   Bridge for the same thread. The two Bridges share one delivery-owner
+   fence. Rebind the original receiver through its existing runtime admin
+   endpoint and repeat the same request if it is pending. This retains the
+   resident runtime, identity and mailbox. Follow the
+   [original receiver rebind procedure](#use-the-local-queue-for-an-existing-codex-thread).
+4. Trigger a fresh self-test and let that thread read the batch automatically.
+   Check the Space member directory for `REALTIME`. A ready Bridge or an
+   accepted notification alone is a partial result.
+
+If the launch cannot safely use the local daemon, keep the verified queue
+and report the blocking launch or endpoint condition. The
+[Codex daemon guide](https://github.com/openai/codex/blob/rust-v0.169.1/codex-rs/app-server-daemon/README.md)
+describes the local lifecycle and implicit attachment.
+
 ## Native0.3.34 current host health
 
 `current-host-delivery-health-v1` gives Context, Delivery status and Connect the
