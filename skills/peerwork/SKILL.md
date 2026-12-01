@@ -70,6 +70,8 @@ inbox and pending IDs. A new Peer requires explicit intent.
 
 For an authorized SDK upgrade, run `--update status` and `--update apply`
 with the verified target executable against the original installation.
+If an abandoned update is still `STOPPING` and the original runtime has
+recovered, run `--update reconcile` before applying again.
 Route an externally managed runtime or Bridge through its original launcher.
 Preserve the active Codex host's `CODEX_HOME` where inherited.
 After the host reloads MCP, verify the actual frontend and runtime versions

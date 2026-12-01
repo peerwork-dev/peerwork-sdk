@@ -1765,7 +1765,7 @@ pub fn cli(args: &[String]) -> Value {
             "peerwork connect --local ORIGINAL_REGISTRY --participant HANDLE --workspace WORKSPACE --management protocol.register,protocol.adopt,access.approve",
             "peerwork connect --local DIRECTORY --resume ORIGINAL_SETUP_ID --install claude",
             "peerwork connect --local DIRECTORY --context",
-            "peerwork connect --local ORIGINAL_DIRECTORY --participant HANDLE --update status|apply",
+            "peerwork connect --local ORIGINAL_DIRECTORY --participant HANDLE --update status|reconcile|apply",
             "peerwork connect --local ORIGINAL_DIRECTORY --participant HANDLE --update apply --runtime-config ORIGINAL_CONFIG --admin ORIGINAL_ADMIN --rollback-executable ORIGINAL_BINARY",
             "peerwork connect --local ORIGINAL_DIRECTORY --context --confirm-original",
             "peerwork connect --local DIRECTORY --participant OWNER_HANDLE --id APPROVAL_ID --approve-request -",
@@ -1789,10 +1789,10 @@ pub fn cli(args: &[String]) -> Value {
         if let Some(mode)=values.get("--update") {
             let regular = ["--local", "--participant", "--project", "--update"];
             let shared = ["--runtime-config", "--admin", "--rollback-executable"];
-            if !matches!(mode.as_str(), "status" | "apply")
+            if !matches!(mode.as_str(), "status" | "reconcile" | "apply")
                 || values.keys().any(|key| !regular.contains(&key.as_str()) && !shared.contains(&key.as_str()))
                 || shared.iter().any(|key| values.contains_key(*key)) && (
-                    !shared.iter().all(|key| values.contains_key(*key)) || mode != "apply" || !values.contains_key("--local"))
+                    !shared.iter().all(|key| values.contains_key(*key)) || mode == "status" || !values.contains_key("--local"))
             {
                 return Err(local("UPDATE_USES_SELECTED_CLIENT_AND_STATUS_OR_APPLY"));
             }
@@ -1907,7 +1907,14 @@ pub fn cli(args: &[String]) -> Value {
                 let config_path = std::path::absolute(&values["--runtime-config"]).map_err(|_| local("LOCAL_SELECTION_INVALID"))?;
                 let admin_endpoint = std::path::absolute(&values["--admin"]).map_err(|_| local("LOCAL_SELECTION_INVALID"))?;
                 let selection = RuntimeSelection { config_path: Some(config_path), admin_endpoint };
-                return runtime.block_on(connect.update_shared(participant, &selection, Path::new(&values["--rollback-executable"])));
+                let artifact = Path::new(&values["--rollback-executable"]);
+                if mode == "reconcile" {
+                    return runtime.block_on(connect.reconcile_update(participant, Some((&selection, artifact))));
+                }
+                return runtime.block_on(connect.update_shared(participant, &selection, artifact));
+            }
+            if mode == "reconcile" {
+                return runtime.block_on(connect.reconcile_update(participant, None));
             }
             return runtime.block_on(connect.update(participant,mode=="apply"));
         }

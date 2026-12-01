@@ -595,6 +595,36 @@ impl OwnedRuntime {
         if serde_json::to_value(expected).ok()!=serde_json::to_value(target).ok(){return Err(local("ORIGINAL_RUNTIME_CONFIG_CHANGED"));}
         Ok(())
     }
+    /// A recovered installation can have a different client or host inventory.
+    /// Its engine authority, storage and configuration location must still match.
+    pub(super) fn same_runtime_storage(&self, current: &Self) -> Result<()> {
+        if self.registration != current.registration || self.path() != current.path()
+            || self.config.format != current.config.format
+            || self.config.state_directory != current.config.state_directory
+            || serde_json::to_value(&self.config.engines).ok()
+                != serde_json::to_value(&current.config.engines).ok()
+        {
+            return Err(local("ORIGINAL_RUNTIME_CONFIG_CHANGED"));
+        }
+        Ok(())
+    }
+    pub(super) fn verify_recovered_owned_process(&self, current: &Self) -> Result<()> {
+        let (Some(old), Some(new)) = (&self.launch, &current.launch) else {
+            return Err(local("UPDATE_RECOVERED_RUNTIME_UNCONFIRMED"));
+        };
+        let (Some(old_pid), Some(new_pid)) = (old.pid, new.pid) else {
+            return Err(local("UPDATE_RECOVERED_RUNTIME_UNCONFIRMED"));
+        };
+        let (Some(old_token), Some(new_token)) = (&old.process_token, &new.process_token) else {
+            return Err(local("UPDATE_RECOVERED_RUNTIME_UNCONFIRMED"));
+        };
+        if old_pid == 0 || new_pid == 0 || (old_pid == new_pid && old_token == new_token)
+            || alive(old_pid, Some(old_token))? || !alive(new_pid, Some(new_token))?
+        {
+            return Err(local("UPDATE_RECOVERED_RUNTIME_UNCONFIRMED"));
+        }
+        Ok(())
+    }
     /// A free writer fence plus a dead recorded child proves stopped. An IPC
     /// error alone never grants permission to launch another writer.
     pub(crate) fn running(&self) -> Result<bool> {

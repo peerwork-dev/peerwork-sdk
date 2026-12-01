@@ -13,6 +13,7 @@ enum Phase {
     Starting,
     RuntimeReady,
     Complete,
+    Reconciled,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -50,7 +51,7 @@ pub(super) fn startup_update(connect: &Connect, participant: &str) -> Result<Opt
     if !path.exists() { return Ok(None); }
     let update: Update = serde_json::from_slice(&SecureStateStore::read_snapshot(&path, 2 * 1024 * 1024)
         .map_err(|_| local("UPDATE_STATE_UNAVAILABLE"))?).map_err(|_| local("UPDATE_STATE_INVALID"))?;
-    if update.phase == Phase::Complete { return Ok(None); }
+    if matches!(update.phase, Phase::Complete | Phase::Reconciled) { return Ok(None); }
     if !update.required_features.iter().any(|f| f == "automatic-runtime-startup-v1") {
         return Err(local("UPDATE_RUNTIME_UPGRADE_REQUIRED"));
     }
@@ -156,7 +157,7 @@ use crate::runtime_startup::{Launcher, Policy};
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-enum SharedPhase { Stopping, Starting, RollingBack, RolledBack, Complete, Reconciled }
+enum SharedPhase { Stopping, Starting, RollingBack, RolledBack, Complete, Reconciled, StoppingReconciled }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -220,6 +221,19 @@ fn release_version(version: &str) -> Option<[u64; 3]> {
     parts.next().is_none().then_some(version)
 }
 
+fn running_release(status: &Value) -> Result<(&str, [u64; 3])> {
+    status["sdk_version"].as_str().filter(|_| status["state"] == "LOCAL_READY")
+        .and_then(|version| release_version(version).map(|parsed| (version, parsed)))
+        .ok_or_else(|| local("UPDATE_RECOVERED_RUNTIME_UNCONFIRMED"))
+}
+
+fn reconciled_stopping(state: &str, version: &str) -> Value {
+    json!({"state":state,"previous_phase":"STOPPING","runtime_version":version,
+        "runtime_restarted":false,"original_operations":"PRESERVED","current_clients":"PRESERVED",
+        "current_receiving_bindings":"PRESERVED","startup_intent":"PRESERVED",
+        "next_action":"APPLY_UPDATE_FROM_CURRENT_RUNTIME","model_wake":"NOT_ATTESTED"})
+}
+
 async fn reconcile_rollback(store: &SecureStateStore, mut update: SharedUpdate,
     current_artifact: &Launcher) -> Result<Value> {
     let status = observation(&update.original).await?;
@@ -253,6 +267,68 @@ async fn reconcile_rollback(store: &SecureStateStore, mut update: SharedUpdate,
 }
 
 impl Connect {
+    /// Close only an abandoned stop. Retry never starts a new upgrade.
+    pub(super) async fn reconcile_update(&mut self, participant: Option<&str>,
+        shared: Option<(&bootstrap::RuntimeSelection, &Path)>) -> Result<Value> {
+        self.require_writer()?;
+        let handle = self.selected_handle(participant)?.ok_or_else(|| local("LOCAL_SELECTION_REQUIRED"))?;
+        if let Some((selection, artifact)) = shared {
+            let config = read_shared_config(selection)?;
+            if self.registry.local_runtime_admins.get(&handle) != Some(&selection.admin_endpoint) {
+                return Err(local("ORIGINAL_RUNTIME_CONFIG_MISMATCH"));
+            }
+            let _fence = crate::runtime_startup::recovery_fence(&config.state_directory)?;
+            let store = SecureStateStore::open(&config.state_directory.join("shared-update.state"))
+                .map_err(|_| local("UPDATE_ALREADY_OWNED_OR_UNSAFE"))?;
+            let wire = store.read_exact().map_err(|_| local("UPDATE_STATE_UNAVAILABLE"))?
+                .ok_or_else(|| local("UPDATE_STOPPING_TRANSACTION_REQUIRED"))?;
+            let mut update: SharedUpdate = serde_json::from_slice(&wire).map_err(|_| local("UPDATE_STATE_INVALID"))?;
+            if !matches!(update.phase, SharedPhase::Stopping | SharedPhase::StoppingReconciled) {
+                return Err(local("UPDATE_STOPPING_TRANSACTION_REQUIRED"));
+            }
+            let current = self.runtime_for_source(&handle, selection).await?;
+            update.original.same_runtime_storage(&current)?;
+            let status = observation(&current).await?;
+            let (version, running) = running_release(&status)?;
+            if update.phase == SharedPhase::Stopping {
+                // Historical direct launches have no recorded PID. An
+                // authenticated different build establishes a different run.
+                let previous = release_version(&update.previous_version)
+                    .ok_or_else(|| local("UPDATE_RECOVERED_RUNTIME_UNCONFIRMED"))?;
+                let current_artifact = Launcher::capture(install::persistent_executable(artifact)?)?;
+                if running == previous || rollback_version(&current_artifact).await? != version {
+                    return Err(local("UPDATE_RECOVERED_RUNTIME_UNCONFIRMED"));
+                }
+                update.phase = SharedPhase::StoppingReconciled;
+                save_shared(&store, &update)?;
+            }
+            return Ok(reconciled_stopping("SHARED_RUNTIME_UPDATE_RECONCILED", version));
+        }
+
+        let current = bootstrap::owned_runtime(self, &handle)?;
+        let _fence = crate::runtime_startup::recovery_fence(&current.config.state_directory)?;
+        let store = SecureStateStore::open(&self.directory.join(format!("update-{handle}.state")))
+            .map_err(|_| local("UPDATE_ALREADY_OWNED_OR_UNSAFE"))?;
+        let wire = store.read_exact().map_err(|_| local("UPDATE_STATE_UNAVAILABLE"))?
+            .ok_or_else(|| local("UPDATE_STOPPING_TRANSACTION_REQUIRED"))?;
+        let mut update: Update = serde_json::from_slice(&wire).map_err(|_| local("UPDATE_STATE_INVALID"))?;
+        if update.format != "peerwork.owned-update.v1" || update.participant != handle
+            || update.registration != current.registration
+            || !matches!(update.phase, Phase::Stopping | Phase::Reconciled)
+        {
+            return Err(local("UPDATE_STOPPING_TRANSACTION_REQUIRED"));
+        }
+        update.original.same_runtime_storage(&current)?;
+        let status = observation(&current).await?;
+        let (version, _) = running_release(&status)?;
+        if update.phase == Phase::Stopping {
+            update.original.verify_recovered_owned_process(&current)?;
+            update.phase = Phase::Reconciled;
+            save(&store, &update)?;
+        }
+        Ok(reconciled_stopping("OWNED_RUNTIME_UPDATE_RECONCILED", version))
+    }
+
     /// Explicit local-owner takeover for a directly launched shared runtime.
     /// Its original state directory serializes updates across all registries.
     pub(super) async fn update_shared(&mut self, participant: Option<&str>,
@@ -277,7 +353,7 @@ impl Connect {
             .map(|wire| serde_json::from_slice::<SharedUpdate>(&wire).map_err(|_| local("UPDATE_STATE_INVALID")))
             .transpose()?;
         let mut update = if let Some(saved) = persisted.filter(|saved| match saved.phase {
-            SharedPhase::Reconciled => false,
+            SharedPhase::Reconciled | SharedPhase::StoppingReconciled => false,
             SharedPhase::Complete | SharedPhase::RolledBack => saved.target == target,
             _ => true,
         }) {
@@ -431,8 +507,9 @@ impl Connect {
             .map_err(|_| local("UPDATE_STATE_UNAVAILABLE"))?
             .map(|wire| serde_json::from_slice(&wire).map_err(|_| local("UPDATE_STATE_INVALID")))
             .transpose()?;
+        let reconciled = previous.as_ref().is_some_and(|update| update.phase == Phase::Reconciled);
         let mut update = match previous {
-            Some(saved) if saved.phase != Phase::Complete => {
+            Some(saved) if !matches!(saved.phase, Phase::Complete | Phase::Reconciled) => {
                 if saved.format != "peerwork.owned-update.v1"
                     || saved.participant != handle
                     || saved.registration != owned.registration
@@ -451,10 +528,20 @@ impl Connect {
             }
             _ => {
                 let running = owned.running()?;
+                let mut phase = Phase::Prepared;
                 // Authenticate the selected live endpoint before recording an
                 // operation that can stop it. An unreachable child is not dead.
                 if running {
-                    observation(&owned).await?;
+                    let status = observation(&owned).await?;
+                    if reconciled {
+                        let (_, running) = running_release(&status)?;
+                        let target = release_version(env!("CARGO_PKG_VERSION"))
+                            .ok_or_else(|| local("UPDATE_RUNTIME_VERSION_UNCONFIRMED"))?;
+                        if running > target {
+                            return Err(local("UPDATE_RECOVERED_RUNTIME_REQUIRES_CURRENT_OR_NEWER_TARGET"));
+                        }
+                        if running < target { phase = Phase::Stopping; }
+                    }
                 }
                 let next = Update {
                     format: "peerwork.owned-update.v1".into(),
@@ -465,7 +552,7 @@ impl Connect {
                     required_features: required.clone(),
                     original: owned.clone(),
                     was_running: running,
-                    phase: Phase::Prepared,
+                    phase,
                 };
                 save(&store, &next)?;
                 next

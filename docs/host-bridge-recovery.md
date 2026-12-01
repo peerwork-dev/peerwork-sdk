@@ -439,6 +439,22 @@ place. An already stopped owned runtime stays stopped. It is not reported as
 running the new version until it is started through its original lifecycle.
 The command does not replace a running binary on disk or download a release.
 
+If an old update is still `STOPPING` after the original runtime has recovered,
+use the current updater to close that transaction before applying another
+upgrade:
+
+```sh
+peerwork connect --local ORIGINAL_REGISTRY --participant HANDLE --update reconcile
+```
+
+The updater authenticates the live original installation and checks that the
+process recorded before the old stop is gone. It can accept a changed client or
+host inventory while the registered identity, engine configuration and storage
+stay bound to the original installation. `OWNED_RUNTIME_UPDATE_RECONCILED`
+preserves the current client and receiving configuration and leaves the
+runtime running. Repeating reconcile is safe. Run `--update apply` separately
+to upgrade from the current configuration.
+
 Externally managed runtimes and original bridges remain under their existing
 launcher. `EXTERNAL_ACTION_REQUIRED` delegates the runtime change to that
 launcher or supervisor. When the Codex adapter inherits its installation
@@ -528,6 +544,15 @@ its launcher still selects the obsolete rollback artifact, reconciliation pins
 the verified running version in its place. Other current launcher choices are
 preserved. If the original runtime cannot be authenticated, the old transaction
 is retained for recovery.
+
+For a shared update abandoned in `STOPPING`, use the original runtime and
+admin selection with `--update reconcile` and set `--rollback-executable` to
+the verified binary of the running version. Historical shared updates have
+no saved process ID. The authenticated live runtime must report a different
+version from the one recorded before the abandoned stop.
+`SHARED_RUNTIME_UPDATE_RECONCILED` leaves that runtime and its current clients,
+receiving bindings and startup policy in place. Run the normal shared
+`--update apply` command separately.
 
 ## Current receiving and saved setup
 
