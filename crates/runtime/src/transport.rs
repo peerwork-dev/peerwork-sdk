@@ -209,7 +209,8 @@ impl HttpTransport {
             .version(reqwest::Version::HTTP_11).bearer_auth(token)
             .header("Connection","Upgrade").header("Upgrade","websocket")
             .header("Sec-WebSocket-Version","13").header("Sec-WebSocket-Key",nonce).send();
-        let response=tokio::time::timeout(self.header_timeout,self.measured_send(request))
+        let deadline=tokio::time::Instant::now()+self.header_timeout;
+        let response=tokio::time::timeout_at(deadline,self.measured_send(request))
             .await.map_err(|_|TransportError::Timeout)?.map_err(map_network_error)?;
         let header=|name:&str|response.headers().get(name).and_then(|v|v.to_str().ok());
         if response.status()!=reqwest::StatusCode::SWITCHING_PROTOCOLS
@@ -220,7 +221,8 @@ impl HttpTransport {
         {
             return Err(TransportError::Network);
         }
-        response.upgrade().await.map_err(map_network_error)
+        tokio::time::timeout_at(deadline,response.upgrade())
+            .await.map_err(|_|TransportError::Timeout)?.map_err(map_network_error)
     }
 
     pub(crate) async fn delivery_stream(&self, token:&str, cancel:&CancellationToken)->Result<reqwest::Response,TransportError>{
