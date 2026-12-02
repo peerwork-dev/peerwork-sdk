@@ -442,10 +442,14 @@ enum ReceivingStream {
     HttpSse,
 }
 
+const PULSE_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const STREAM_LEASE_FLOOR: Duration = Duration::from_secs(2);
+
 fn regular_pulse_delay(remaining: Duration, http_sse: bool) -> Duration {
     if http_sse {
-        // Leave room for the five-second request budget and dispatcher tick.
-        remaining.saturating_sub(Duration::from_millis(5500))
+        // Keep the stream eligible through the full renewal request budget.
+        let reserve = PULSE_REQUEST_TIMEOUT + STREAM_LEASE_FLOOR + Duration::from_millis(500);
+        remaining.saturating_sub(reserve)
             .clamp(Duration::from_secs(1), Duration::from_secs(10))
     } else {
         Duration::from_secs(6)
@@ -1271,7 +1275,7 @@ pub(crate) async fn run(
                             }
                             pulse(&access,&options.workspace_id,fence,presence.as_ref(),Some(&destination),ordered_ready,&stop).await
                         };
-                        let result=tokio::time::timeout(Duration::from_secs(5),result).await
+                        let result=tokio::time::timeout(PULSE_REQUEST_TIMEOUT,result).await
                             .unwrap_or_else(|_|Err(Failure::code("PULSE_TIMEOUT")));
                         Work::Pulse(
                             work_key,
@@ -1458,7 +1462,7 @@ pub(crate) async fn run(
                 && !s.blocked
                 && s.receive_fault.is_none()
                 && s.lease_until
-                    .is_some_and(|at| at > Instant::now() + Duration::from_secs(2))
+                    .is_some_and(|at| at > Instant::now() + STREAM_LEASE_FLOOR)
         }) {
             if let Some(p) = &s.binding.pins {
                 selected.push(p.clone());
@@ -1837,7 +1841,7 @@ mod reliability_tests {
     fn http_sse_pulse_keeps_room_for_the_request_and_presence_deadline() {
         let now = Instant::now();
         let delay = regular_pulse_delay(Duration::from_secs(15), true);
-        assert_eq!(delay, Duration::from_millis(9500));
+        assert_eq!(delay, Duration::from_millis(7500));
         assert_eq!(regular_pulse_delay(Duration::from_secs(15), false), Duration::from_secs(6));
         assert_eq!(regular_pulse_delay(Duration::from_secs(4), true), Duration::from_secs(1));
         let mut slot = selected();

@@ -265,7 +265,7 @@ async fn idle_receiving_uses_the_signed_grant_and_rechecks_keys_on_reconnect() {
     assert_eq!(idle["native_streams"],initial["native_streams"]);
     assert_eq!(idle["context"],initial["context"]);
     assert_eq!(reads(&idle),reads(&initial));
-    assert!((7..=10).contains(&(pulses(&idle)-pulses(&initial))));
+    assert!((8..=11).contains(&(pulses(&idle)-pulses(&initial))));
     let first=cohort.members[0].watch.page(0,8).await.unwrap();
     cohort.service.config(json!({"close_connections":true})).await;
     let sent=cohort.send(0,"reconnect-after-idle-grant").await;
