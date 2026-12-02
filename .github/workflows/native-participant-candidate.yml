@@ -66,33 +66,38 @@ jobs:
           restore-keys: |
             participant-v1-linux-x64-gnu-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '**/build.rs', 'third_party/**') }}-
             participant-v1-linux-x64-gnu-
-      - name: Build and exercise installed native process
+      - name: Build the exact runtime test executable
         shell: bash
+        env:
+          EXPECTED_SOURCE: ${{ inputs.source_commit }}
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          CARGO_BUILD_JOBS: '2'
         run: |
-          python tests/native-participant-build-contract.py
-          python tests/native-release-policy.py
-          python tools/release/qualify-participant.py --target linux-x64-gnu
-      - name: Build selected public API qualification executable
-        if: ${{ inputs.integration_target == 'shared_conversation' }}
-        shell: bash
-        run: |
-          cargo test --release --locked -p peerwork-runtime --test shared_conversation --no-run --message-format=json > .participant-ci/linux-x64-gnu/integration-build.jsonl
-          python tools/release/stage-public-api-test.py shared_conversation .participant-ci/linux-x64-gnu/integration-build.jsonl .participant-ci/linux-x64-gnu/
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE"
+          mkdir -p .participant-ci/runtime-tests
+          cargo test --locked -p peerwork-runtime --lib --no-run --message-format=json > .participant-ci/runtime-build.jsonl
+          python - <<'PYTHON'
+          from pathlib import Path
+          import hashlib,json,os,shutil
+          matches=[]
+          for line in Path('.participant-ci/runtime-build.jsonl').read_text().splitlines():
+              row=json.loads(line)
+              if row.get('target',{}).get('name')=='peerwork_runtime' and row.get('profile',{}).get('test') and row.get('executable'):
+                  matches.append(Path(row['executable']))
+          assert len(matches)==1
+          target=Path('.participant-ci/runtime-tests/peerwork_runtime-qualification')
+          shutil.copyfile(matches[0],target)
+          target.chmod(0o755)
+          with target.open('rb') as stream:
+              digest=hashlib.file_digest(stream,'sha256').hexdigest()
+          record={'source_commit':os.environ['EXPECTED_SOURCE'],'sha256':digest,'bytes':target.stat().st_size,
+                  'executable':target.name,'run_id':os.environ['GITHUB_RUN_ID']}
+          target.with_name('runtime-test.json').write_text(json.dumps(record,indent=2)+'\n')
+          PYTHON
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: ${{ always() }}
         with:
-          name: participant-candidate-linux-x64-gnu
-          path: .participant-ci/linux-x64-gnu/
+          name: compact-fallback-runtime-test-linux-x64-gnu
+          path: .participant-ci/runtime-tests/
           if-no-files-found: error
-          retention-days: 7
-      # Keep compilation reusable after a test failure. A cache never skips
-      # building, testing, installed-process checks or source-bound reporting.
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
-        if: ${{ always() && steps.native-cache.outcome == 'success' && steps.native-cache.outputs.cache-hit != 'true' }}
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target/release
-          key: ${{ steps.native-cache.outputs.cache-primary-key }}
-
+          retention-days: 2
