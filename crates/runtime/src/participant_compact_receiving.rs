@@ -27,6 +27,7 @@ struct Request {
 pub(crate) struct CompactChannel {
     scopes:Arc<Vec<MailboxPins>>,
     requests:mpsc::Sender<Request>,
+    connection:KernelCancellationToken,
 }
 
 pub(crate) fn observation_tag(body:&Value)->[u8;16]{
@@ -55,9 +56,18 @@ impl CompactChannel {
         wire.extend_from_slice(&tag);
         let (reply,rx)=oneshot::channel();
         self.requests.try_send(Request{wire,reply}).ok()?;
-        tokio::select! {
+        match tokio::select! {
             _=cancel.cancelled()=>None,
-            result=tokio::time::timeout(Duration::from_millis(1250),rx)=>result.ok()?.ok()?,
+            result=tokio::time::timeout(Duration::from_millis(1250),rx)=>Some(result),
+        } {
+            Some(Ok(Ok(lease)))=>lease,
+            Some(_)=>{
+                // A missing receipt is a transport failure. A received refusal
+                // instead requests a signed observation on the healthy socket.
+                self.connection.cancel();
+                None
+            }
+            None=>None,
         }
     }
 }
@@ -92,9 +102,12 @@ where
 }
 
 pub(crate) async fn connect(transport:&HttpTransport,token:&str,stream_id:&str,identity:&KernelIdentity,pins:Vec<MailboxPins>,
-    cancel:KernelCancellationToken,deadline:tokio::time::Instant)->Option<(CompactChannel,mpsc::Receiver<Bytes>)>{
+    cancel:KernelCancellationToken,deadline:tokio::time::Instant)->Result<(CompactChannel,mpsc::Receiver<Bytes>),&'static str>{
     let establish=async{
-        let upgraded=transport.mailbox_socket(token).await.ok()?;
+        let upgraded=transport.mailbox_socket(token).await.map_err(|error|match error{
+            crate::transport::TransportError::Timeout=>"COMPACT_UPGRADE_TIMEOUT",
+            _=>"COMPACT_UPGRADE_FAILED",
+        })?;
         let config=WebSocketConfig::default().max_message_size(Some(MAX_FRAME_BYTES+64))
             .max_frame_size(Some(MAX_FRAME_BYTES+64));
         let mut socket=WebSocketStream::from_raw_socket(upgraded,Role::Client,Some(config)).await;
@@ -112,16 +125,18 @@ pub(crate) async fn connect(transport:&HttpTransport,token:&str,stream_id:&str,i
             if next_handshake_frame(&mut socket).await?.as_ref()!=[ACCEPTED]{return None;}
             Some(())
         };
-        tokio::time::timeout(Duration::from_secs(2),authenticate).await.ok()??;
-        Some(socket)
+        tokio::time::timeout(Duration::from_secs(2),authenticate).await
+            .map_err(|_|"COMPACT_AUTH_TIMEOUT")?.ok_or("COMPACT_AUTH_FAILED")?;
+        Ok::<_, &'static str>(socket)
     };
     let mut socket=tokio::select! {
-        _=cancel.cancelled()=>return None,
-        _=tokio::time::sleep_until(deadline)=>return None,
+        _=cancel.cancelled()=>return Err("CANCELLED"),
+        _=tokio::time::sleep_until(deadline)=>return Err("COMPACT_GRANT_EXPIRED"),
         result=establish=>result?,
     };
     let (requests,mut rx)=mpsc::channel::<Request>(8);
     let (delivery,frames)=mpsc::channel(8);
+    let connection=cancel.clone();
     tokio::task::spawn_local(async move{
         let mut pending=HashMap::<u8,([u8;8],oneshot::Sender<Option<Value>>)>::new();
         loop{
@@ -159,7 +174,7 @@ pub(crate) async fn connect(transport:&HttpTransport,token:&str,stream_id:&str,i
             }
         }
     });
-    Some((CompactChannel{scopes:Arc::new(pins),requests},frames))
+    Ok((CompactChannel{scopes:Arc::new(pins),requests,connection},frames))
 }
 
 
@@ -185,5 +200,27 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), async {
             tokio::join!(server, client);
         }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn compact_refusal_keeps_the_socket_and_missing_receipt_closes_it() {
+        let (requests, mut rx) = mpsc::channel::<Request>(1);
+        let connection = KernelCancellationToken::new();
+        let cancel = KernelCancellationToken::new();
+        let channel = CompactChannel { scopes: Arc::new(Vec::new()), requests, connection: connection.clone() };
+        let body = json!({});
+        let (answer, ()) = tokio::join!(
+            channel.renew(0, 1, &body, [0; 16], &cancel),
+            async { rx.recv().await.unwrap().reply.send(None).unwrap(); }
+        );
+        assert!(answer.is_none());
+        assert!(!connection.is_cancelled());
+
+        let (answer, ()) = tokio::join!(
+            channel.renew(0, 2, &body, [0; 16], &cancel),
+            async { drop(rx.recv().await.unwrap()); }
+        );
+        assert!(answer.is_none());
+        assert!(connection.is_cancelled());
     }
 }

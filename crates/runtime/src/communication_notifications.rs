@@ -393,7 +393,8 @@ impl Hub {
                 let receiver = match client.inbox_metadata(options).await {
                     Ok(head) => json!({"state":head["state"],"code":head["code"],
                         "receiver_link_verified":head["receiver_link_verified"],
-                        "verification_failure":head["verification_failure"],"presence":head["presence"]}),
+                        "verification_failure":head["verification_failure"],"presence":head["presence"],
+                        "transport_diagnostics":head["transport_diagnostics"]}),
                     Err(error) => json!({"state":"UNKNOWN","code":error.code}),
                 };
                 observations.push(json!({"binding":options,"receiver":receiver,

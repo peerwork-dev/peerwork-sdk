@@ -143,7 +143,10 @@ const handle=async (request,env)=>{
  if(path.endsWith('/discovery'))counts.discovery++;
  if(path.endsWith('/context'))counts.context++;
  if(path.endsWith('/journal'))counts.journal_reads++;
- if(rejectSocket&&path.endsWith('/communication/socket'))return new Response(null,{status:503});
+ if(path.endsWith('/communication/socket')){
+  counts.socket_attempts=(counts.socket_attempts??0)+1;
+  if(rejectSocket)return new Response(null,{status:503});
+ }
  if(offline)return new Response('synthetic disconnected link',{status:503});
  let command=null,commandJws=null,wasDelayed=false;
  if(path==='/api/workspace/v1/commands'&&request.method==='POST'){

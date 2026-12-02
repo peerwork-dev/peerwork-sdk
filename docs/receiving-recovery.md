@@ -34,6 +34,30 @@ of historical process/config proofs. Actual runtime launch still requires its
 original ownership and writer checks. Stop intent, pending updates, maintenance
 barriers and notification pause remain effective in both cases.
 
+## Compact transport fallback
+
+The resident runtime selects one mailbox stream per engine. When compact
+negotiation or transport fails, it can continue over signed HTTP and SSE
+using the original verified receive cursors. In this mode, renewals leave room
+for the next request before the actual lease expires. Changed observations
+and expiring host or key observations can require an earlier signed renewal.
+On a working compact socket, a signed observation can refresh mailbox state
+without replacing that socket.
+
+After a compact failure, retries use exponential backoff and per-identity
+jitter. The runtime checks at normal stream-grant rotation so it can keep
+reading the fallback stream while the compact retry is deferred. Successfully
+renewing on compact resets the backoff.
+
+`peerwork_delivery` status reports
+`observations[].receiver.transport_diagnostics`. It shows the selected
+mailbox path, last compact failure, elapsed fallback time, remaining probe
+backoff and successful renewal counts since the receiver was loaded.
+Use `receiver_link_verified` to confirm the selected path works.
+The path describes service-to-runtime receiving. Host delivery and automatic
+wake have their own observations. An HTTP renewal alone does not identify an
+older SDK or a failed compact connection.
+
 ## Original local component failures
 
 `ONBOARDING_PATH_UNSAFE` and endpoint errors concern the selected local

@@ -265,7 +265,7 @@ async fn idle_receiving_uses_the_signed_grant_and_rechecks_keys_on_reconnect() {
     assert_eq!(idle["native_streams"],initial["native_streams"]);
     assert_eq!(idle["context"],initial["context"]);
     assert_eq!(reads(&idle),reads(&initial));
-    assert!(pulses(&idle)-pulses(&initial)>=11);
+    assert!((7..=10).contains(&(pulses(&idle)-pulses(&initial))));
     let first=cohort.members[0].watch.page(0,8).await.unwrap();
     cohort.service.config(json!({"close_connections":true})).await;
     let sent=cohort.send(0,"reconnect-after-idle-grant").await;
@@ -313,7 +313,7 @@ async fn matched_receiving_lease_bytes_and_delivery_latency() {
         assert_eq!(count,0,"steady renewals should use the socket");
     } else {
         assert_eq!(request+response,0);
-        assert!(count>=3*scopes as u64);
+        assert!(count>=2*scopes as u64);
         assert!(http>1000*count);
     }
     let mut delivery_ms=Vec::new();
@@ -338,13 +338,16 @@ async fn matched_receiving_lease_bytes_and_delivery_latency() {
 #[ignore="requires real PostgreSQL and a staged compact receiving socket"]
 async fn compact_receiving_falls_back_and_resumes_after_socket_failure() {
     assert_eq!(std::env::var("PEERWORK_TEST_COMPACT_RECEIVING").as_deref(),Ok("1"));
+    assert_eq!(std::env::var("PEERWORK_TEST_STREAM_GRANT_MS").as_deref(),Ok("10000"));
     let mut cohort=Cohort::start(2).await;
     let before=cohort.service.counts().await;
     assert!(before["compact_wire"]["opened"].as_u64().unwrap()>0);
+    let first=cohort.members[1].watch.page(0,8).await.unwrap();
     cohort.service.config(json!({"reject_socket":true,"close_connections":true})).await;
-    tokio::time::timeout(Duration::from_secs(15),async{
+    let fallback=tokio::time::timeout(Duration::from_secs(15),async{
         loop {
-            if cohort.service.counts().await["native_streams"].as_u64().unwrap()>0{break;}
+            let counts=cohort.service.counts().await;
+            if counts["native_streams"].as_u64().unwrap()>before["native_streams"].as_u64().unwrap(){break counts;}
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }).await.unwrap();
@@ -352,6 +355,47 @@ async fn compact_receiving_falls_back_and_resumes_after_socket_failure() {
     let delivered=watch_until(&mut cohort.members[1].watch,|page|page.receiver_link_verified
         &&page.items.iter().any(|item|item["envelope"]["message"]["message_id"]==sent["message_id"])).await;
     assert_eq!(delivered.items.iter().filter(|item|item["envelope"]["message"]["message_id"]==sent["message_id"]).count(),1);
+    assert!(delivered.checkpoint>=first.checkpoint);
+    let sse_opens=|v:&Value|v["native_streams"].as_u64().unwrap();
+    let attempts=|v:&Value|v["socket_attempts"].as_u64().unwrap();
+    let path=async |cohort:&Cohort|{
+        cohort.client.inbox_metadata(&cohort.members[1].options).await.unwrap()["transport_diagnostics"].clone()
+    };
+    assert_eq!(path(&cohort).await["selected_path"],"HTTP_SSE");
+    let skipped=tokio::time::timeout(Duration::from_secs(12),async {
+        loop {
+            let counts=cohort.service.counts().await;
+            if sse_opens(&counts)>sse_opens(&fallback){break counts;}
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(attempts(&skipped),attempts(&fallback),"ordinary SSE grant rotation must honor the compact backoff");
+    let rejected=tokio::time::timeout(Duration::from_secs(15),async {
+        loop {
+            let counts=cohort.service.counts().await;
+            if attempts(&counts)>attempts(&skipped)&&path(&cohort).await["compact_failure"]=="COMPACT_UPGRADE_FAILED"{break counts;}
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.unwrap();
+
+    cohort.service.config(json!({"reject_socket":false})).await;
+    let recovered=tokio::time::timeout(Duration::from_secs(50),async {
+        loop {
+            let diagnostic=path(&cohort).await;
+            if diagnostic["selected_path"]=="COMPACT"&&diagnostic["compact_failure"].is_null()
+                &&diagnostic["compact_renewals"].as_u64().unwrap()>0{break diagnostic;}
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }).await.unwrap();
+    let sent=cohort.send(1,"signed-mail-after-compact-recovery").await;
+    let resumed=watch_until(&mut cohort.members[1].watch,|page|page.receiver_link_verified
+        &&page.items.iter().any(|item|item["envelope"]["message"]["message_id"]==sent["message_id"])).await;
+    assert_eq!(resumed.items.iter().filter(|item|item["envelope"]["message"]["message_id"]==sent["message_id"]).count(),1);
+    assert!(resumed.checkpoint>delivered.checkpoint);
+    let after=cohort.service.counts().await;
+    println!("compact_fallback {}",json!({"probes_after_failure":attempts(&after)-attempts(&before),
+        "sse_grants_during_backoff":sse_opens(&after)-sse_opens(&rejected),
+        "diagnostics_after_recovery":recovered,"verified_deliveries":2}));
     cohort.client.close().await.unwrap();
 }
 

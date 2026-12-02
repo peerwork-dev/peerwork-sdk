@@ -14,7 +14,7 @@ use peerwork_core::{
     communication::{
         verify_mailbox_frame_detailed, FramePins, MailboxPins, VerifiedMailboxPage, MAX_FRAME_BYTES,
     },
-    crypto::{decode_base64url, sha256_hex},
+    crypto::{decode_base64url, sha256, sha256_hex},
     wire_json::{canonical_wire_value, parse_wire_json_bounded, WireValue},
 };
 use serde::{Deserialize, Serialize};
@@ -266,6 +266,8 @@ struct Slot {
     lifecycle: u64,
     pulse_retry_at: Instant,
     last_pulse_tag: Option<[u8;16]>,
+    compact_renewals: u64,
+    signed_renewals: u64,
     pulse_failures: u8,
     pulse_cancel: Option<KernelCancellationToken>,
     presence: crate::participant_presence::Presence,
@@ -395,6 +397,59 @@ fn receiver_retry_delay(failures: u8, capacity: bool) -> Duration {
     } else {
         (250u64 << failures.min(5)).min(8000)
     })
+}
+
+#[derive(Default)]
+struct CompactRetry {
+    since: Option<Instant>,
+    retry_at: Option<Instant>,
+    failures: u8,
+    code: Option<&'static str>,
+}
+impl CompactRetry {
+    fn failed(&mut self, code: &'static str, jitter_seed: u16, now: Instant) {
+        self.since.get_or_insert(now);
+        self.code = Some(code);
+        let base_ms = 15_000u64 << self.failures.min(4);
+        self.failures = self.failures.saturating_add(1);
+        let jitter_ms = base_ms * u64::from(jitter_seed) / (4 * u64::from(u16::MAX));
+        self.retry_at = Some(now + Duration::from_millis(base_ms + jitter_ms));
+    }
+
+    fn probe_due(&self, now: Instant) -> bool {
+        self.retry_at.is_none_or(|retry_at| now >= retry_at)
+    }
+
+    fn diagnostics(&self, stream: Option<&ReceivingStream>, slot: &Slot) -> Value {
+        let now = Instant::now();
+        json!({
+            "selected_path":match stream {
+                Some(ReceivingStream::Compact(_))=>"COMPACT",
+                Some(ReceivingStream::HttpSse)=>"HTTP_SSE",
+                None=>"NONE",
+            },
+            "compact_failure":self.code,
+            "fallback_elapsed_ms":self.since.map(|at|now.duration_since(at).as_millis()),
+            "compact_probe_backoff_ms":self.retry_at.map(|at|at.saturating_duration_since(now).as_millis()),
+            "compact_renewals":slot.compact_renewals,
+            "signed_http_renewals":slot.signed_renewals,
+        })
+    }
+}
+
+enum ReceivingStream {
+    Compact(CompactChannel),
+    HttpSse,
+}
+
+fn regular_pulse_delay(remaining: Duration, http_sse: bool) -> Duration {
+    if http_sse {
+        // Leave room for the five-second request budget and dispatcher tick.
+        remaining.saturating_sub(Duration::from_millis(5500))
+            .clamp(Duration::from_secs(1), Duration::from_secs(10))
+    } else {
+        Duration::from_secs(6)
+    }
 }
 fn result(
     out: std::result::Result<StructureIntentOutcome, crate::kernel_access::KernelAccessError>,
@@ -558,7 +613,7 @@ enum Work {
     Session(std::result::Result<MailSession, Failure>),
     Inspect(String, std::result::Result<Value, Failure>),
     Claim(String, std::result::Result<Value, Failure>),
-    Pulse(String, Instant, u64, Option<crate::participant_presence::Presence>, [u8;16], std::result::Result<Value, Failure>),
+    Pulse(String, Instant, u64, Option<crate::participant_presence::Presence>, [u8;16], Option<u64>, std::result::Result<Value, Failure>),
     Keys(String, Vec<String>, std::result::Result<Value, Failure>),
     Ack(
         String,
@@ -572,7 +627,7 @@ enum Work {
 enum Frame {
     Fault { generation: u64, keys: Vec<String>, diagnostic: Value, reply: oneshot::Sender<()> },
     Bootstrap(u64, Vec<MailboxPins>, oneshot::Sender<Result<()>>),
-    Compact(u64,CompactChannel),
+    Transport(u64, ReceivingStream, Option<&'static str>, oneshot::Sender<()>),
     Data {
         generation: u64,
         stream_id: String,
@@ -625,8 +680,10 @@ pub(crate) async fn run(
     let mut stream_running = false;
     let mut stream_generation = 0u64;
     let mut active_generation = None;
-    let mut compact_channel:Option<CompactChannel>=None;
-    let mut compact_retry_at=Instant::now();
+    let mut active_stream:Option<ReceivingStream>=None;
+    let mut compact_retry=CompactRetry::default();
+    let digest=sha256(identity.actor_id().as_bytes());
+    let jitter_seed=u16::from_be_bytes([digest[0],digest[1]]);
     let mut stream_failures = 0u8;
     let mut stream_retry = Instant::now();
     let mut tick = tokio::time::interval(Duration::from_millis(50));
@@ -793,6 +850,7 @@ pub(crate) async fn run(
                         value["state"]=json!(slot.state);value["code"]=json!(slot.code);
                         value["receiver_link_verified"]=json!(slot.link_verified);
                         value["verification_failure"]=json!(slot.receive_fault);
+                        value["transport_diagnostics"]=compact_retry.diagnostics(active_stream.as_ref(),slot);
                         value["presence"]=slot.presence.local();Ok(value)
                     })();let _=reply.send(value);
                 },
@@ -848,8 +906,12 @@ pub(crate) async fn run(
                         }
                         let _=reply.send(());continue;
                     },
-                    Frame::Compact(generation,channel)=>{
-                        if active_generation==Some(generation){compact_channel=Some(channel);}
+                    Frame::Transport(generation,transport,failure,selected)=>{
+                        if active_generation==Some(generation){
+                            if let Some(code)=failure{compact_retry.failed(code,jitter_seed,Instant::now());}
+                            active_stream=Some(transport);
+                        }
+                        let _=selected.send(());
                         continue;
                     },
                     Frame::Bootstrap(generation,scopes,reply)=>{
@@ -898,7 +960,7 @@ pub(crate) async fn run(
                         Some(JobKind::Pulse(key,generation))=>if let Some(s)=slots.get_mut(&key){s.pulse_busy=false;s.pulse_cancel=None;if s.lifecycle==generation{s.link_verified=false;s.pulse_retry_at=Instant::now()+Duration::from_secs(1);s.state("RECONNECTING",Some("PULSE_TASK_FAILED".into()));}},
                         Some(JobKind::Keys(workspace))=>{for s in slots.values_mut().filter(|s|s.enabled&&s.binding.options.workspace_id==workspace){s.presence.keys(json!({"state":"UNKNOWN","key_id":null,"epoch":null,"code":"KEY_TASK_FAILED"}));s.next_keys=Instant::now()+Duration::from_secs(2);s.next_control=Instant::now();s.notify();}},
                         Some(JobKind::Session)=>{session_busy=false;session_retry=Instant::now()+Duration::from_secs(2);},
-                        Some(JobKind::Stream)=>{stream_running=false;active_generation=None;if let Some(c)=stream_cancel.take(){c.cancel();}stream_retry=Instant::now()+Duration::from_secs(1);for s in slots.values_mut(){s.link_verified=false;s.state("RECONNECTING",Some("STREAM_TASK_FAILED".into()));}},_=>{},
+                        Some(JobKind::Stream)=>{stream_running=false;active_generation=None;active_stream=None;if let Some(c)=stream_cancel.take(){c.cancel();}stream_retry=Instant::now()+Duration::from_secs(1);for s in slots.values_mut(){s.link_verified=false;s.state("RECONNECTING",Some("STREAM_TASK_FAILED".into()));}},_=>{},
                     }},
                     Ok((id,work))=>{
                         let kind=kinds.remove(&id);
@@ -956,10 +1018,14 @@ pub(crate) async fn run(
                                 }
                                 s.fail(e)
                             }}},
-                            Work::Pulse(key,started,version,presence,tag,value)=>if let Some(s)=slots.get_mut(&key){s.pulse_busy=false;s.pulse_cancel=None;match value{Ok(value)=>{
+                            Work::Pulse(key,started,version,presence,tag,compact_generation,value)=>if let Some(s)=slots.get_mut(&key){s.pulse_busy=false;s.pulse_cancel=None;match value{Ok(value)=>{
                                 let m=&value["mailbox"];let ttl=m["lease_until"].as_u64().unwrap_or(0).saturating_sub(m["server_time"].as_u64().unwrap_or(u64::MAX));
                                 let remaining=Duration::from_millis(ttl.min(15000)).saturating_sub(started.elapsed());
                                 if !remaining.is_zero() {
+                                    if let Some(generation)=compact_generation {
+                                        s.compact_renewals=s.compact_renewals.saturating_add(1);
+                                        if active_generation==Some(generation){compact_retry=CompactRetry::default();}
+                                    } else {s.signed_renewals=s.signed_renewals.saturating_add(1);}
                                     s.last_pulse_tag=Some(tag);
                                     let now=Instant::now();
                                     let hint=&m["key_head"];
@@ -977,7 +1043,15 @@ pub(crate) async fn run(
                                         s.next_keys=s.next_keys.min(now+Duration::from_secs(10));
                                     }
                                 }
-                                if remaining.is_zero(){s.fail(Failure::code("MAILBOX_LEASE_EXPIRED"));}else{s.lease_until=Some(Instant::now()+remaining);if let Some(uploaded)=presence{s.presence.uploaded(&uploaded);}s.next_control=s.presence.next_pulse(Instant::now()+if version==s.presence.version{Duration::from_secs(6)}else{Duration::ZERO});s.pulse_failures=0;s.pulse_retry_at=Instant::now();}
+                                if remaining.is_zero(){s.fail(Failure::code("MAILBOX_LEASE_EXPIRED"));}else{
+                                    let now=Instant::now();
+                                    s.lease_until=Some(now+remaining);
+                                    if let Some(uploaded)=presence{s.presence.uploaded(&uploaded);}
+                                    let http_sse=matches!(active_stream,Some(ReceivingStream::HttpSse));
+                                    let delay=if version==s.presence.version{regular_pulse_delay(remaining,http_sse)}else{Duration::ZERO};
+                                    s.next_control=s.presence.next_pulse(now+delay);
+                                    s.pulse_failures=0;s.pulse_retry_at=now;
+                                }
                             },Err(mut e)=>{s.lease_until=None;s.last_pulse_tag=None;s.pulse_failures=s.pulse_failures.saturating_add(1);s.pulse_retry_at=Instant::now()+if e.capacity(){receiver_retry_delay(s.pulse_failures,true)}else{Duration::from_millis((250u64<<s.pulse_failures.min(4)).min(4000))};
                                 if e.code=="MAILBOX_LEASE_EXPIRED"{e.retryable=true;}
                                 if e.retryable{s.link_verified=false;s.state("RECONNECTING",Some(e.code));}else{s.fail(e);}
@@ -1028,7 +1102,9 @@ pub(crate) async fn run(
                                 }
                             },
                             Work::Stream(value)=>{stream_running=false;active_generation=None;stream_cancel=None;stream_scopes.clear();
-                                if compact_channel.take().is_some()&&value.is_err(){compact_retry_at=Instant::now()+Duration::from_secs(60);}
+                                if matches!(active_stream.take(),Some(ReceivingStream::Compact(_)))&&value.is_err(){
+                                    compact_retry.failed("COMPACT_STREAM_FAILED",jitter_seed,Instant::now());
+                                }
                                 let code=value.as_ref().err().map(|e|e.code.clone());
                                 let fatal=value.as_ref().err().is_some_and(|e|!e.retryable);
                                 if value.is_err(){stream_failures=stream_failures.saturating_add(1);}else{stream_failures=0;}
@@ -1175,31 +1251,36 @@ pub(crate) async fn run(
                         fence["presence"]=presence.wire(&destination,ordered_ready);
                     }
                     let tag=participant_compact_receiving::observation_tag(&fence);
-                    let compact=compact_channel.as_ref().filter(|_|s.last_pulse_tag==Some(tag))
-                        .and_then(|channel|channel.slot(pins).map(|slot|(channel.clone(),slot)));
+                    let compact=match (&active_stream,active_generation) {
+                        (Some(ReceivingStream::Compact(channel)),Some(generation)) if s.last_pulse_tag==Some(tag)=>
+                            channel.slot(pins).map(|slot|(channel.clone(),slot,generation)),
+                        _=>None,
+                    };
                     let clock=current.clone();
                     let handle=jobs.spawn_local(async move {
                         let started = Instant::now();
+                        let mut compact_generation=None;
                         let result=async {
-                            if let Some((channel,slot))=compact {
+                            if let Some((channel,slot,generation))=compact {
                                 if let Ok(clock)=clock.clock() {
                                     if let Some(lease)=channel.renew(slot,clock.server_time_ms(),&fence,tag,&stop).await {
+                                        compact_generation=Some(generation);
                                         return Ok(lease);
                                     }
                                 }
                             }
                             pulse(&access,&options.workspace_id,fence,presence.as_ref(),Some(&destination),ordered_ready,&stop).await
                         };
+                        let result=tokio::time::timeout(Duration::from_secs(5),result).await
+                            .unwrap_or_else(|_|Err(Failure::code("PULSE_TIMEOUT")));
                         Work::Pulse(
                             work_key,
                             started,
                             presence_version,
                             presence.clone(),
                             tag,
-                            match tokio::time::timeout(Duration::from_secs(5),result).await {
-                                Ok(value)=>value,
-                                Err(_)=>Err(Failure::code("PULSE_TIMEOUT")),
-                            },
+                            compact_generation,
+                            result,
                         )
                     });
                     s.pulse_busy=true;
@@ -1391,7 +1472,7 @@ pub(crate) async fn run(
         let scope_key = json!(scope_key).to_string();
         if stream_running && stream_scopes != scope_key {
             active_generation = None;
-            compact_channel = None;
+            active_stream = None;
             if let Some(c) = &stream_cancel {
                 c.cancel();
             }
@@ -1410,7 +1491,7 @@ pub(crate) async fn run(
             stream_cancel = Some(stop.clone());
             let access = access.clone();
             let mut session = current.clone();
-            session.compact_receiving &= Instant::now()>=compact_retry_at;
+            session.compact_receiving &= compact_retry.probe_due(Instant::now());
             let identity = identity.clone();
             let frames = frames_tx.clone();
             let h = jobs.spawn_local(async move {
@@ -1454,6 +1535,8 @@ fn slot(binding: Binding) -> Slot {
         lifecycle: 1,
         pulse_retry_at: Instant::now(),
         last_pulse_tag:None,
+        compact_renewals:0,
+        signed_renewals:0,
         pulse_failures: 0,
         pulse_cancel: None,
         presence: Default::default(),
@@ -1568,15 +1651,23 @@ async fn stream(
     tokio::select! {_=cancel.cancelled()=>return Ok(()),stored=rx=>stored.map_err(|_|Failure::code("INBOX_DRIVER_STOPPED"))?.map_err(|e|Failure::code(&e.code))?};
     let connection=cancel.child_token();
     let _close=connection.clone().drop_guard();
-    let mut compact=if session.compact_receiving {
-        participant_compact_receiving::connect(&session.transport,token,stream_id,identity,pins.clone(),connection,deadline).await
-    } else {None};
-    if let Some((channel,_))=&compact {
-        tokio::select!{
-            _=cancel.cancelled()=>return Ok(()),
-            sent=frames.send(Frame::Compact(generation,channel.clone()))=>sent.map_err(|_|Failure::code("INBOX_DRIVER_STOPPED"))?,
-        };
-    }
+    let (mut compact,compact_failure)=if session.compact_receiving {
+        match participant_compact_receiving::connect(&session.transport,token,stream_id,identity,pins.clone(),connection,deadline).await {
+            Ok(channel)=>(Some(channel),None),
+            Err("CANCELLED")=>return Ok(()),
+            Err(code)=>(None,Some(code)),
+        }
+    } else {(None,None)};
+    let transport=compact.as_ref().map_or(ReceivingStream::HttpSse,|(channel,_)|ReceivingStream::Compact(channel.clone()));
+    let (selected,selection)=oneshot::channel();
+    tokio::select!{
+        _=cancel.cancelled()=>return Ok(()),
+        sent=frames.send(Frame::Transport(generation,transport,compact_failure,selected))=>sent.map_err(|_|Failure::code("INBOX_DRIVER_STOPPED"))?,
+    };
+    tokio::select!{
+        _=cancel.cancelled()=>return Ok(()),
+        confirmed=selection=>confirmed.map_err(|_|Failure::code("INBOX_DRIVER_STOPPED"))?,
+    };
     let mut response = if compact.is_none() {
         Some(tokio::select! {
         biased;
@@ -1723,6 +1814,39 @@ mod reliability_tests {
         assert_eq!(stream_remaining_ms(1_000,1_000),0);
         assert_eq!(stream_remaining_ms(999,1_000),0);
         assert_eq!(stream_remaining_ms(u64::MAX,1_000),300_000);
+    }
+
+    #[test]
+    fn compact_failures_back_off_across_grant_rotations() {
+        let now = Instant::now();
+        let mut retry = CompactRetry::default();
+        assert!(retry.probe_due(now));
+        for expected_ms in [18_750, 37_500, 75_000, 150_000, 300_000, 300_000] {
+            retry.failed("COMPACT_AUTH_TIMEOUT", u16::MAX, now);
+            assert_eq!(retry.since, Some(now));
+            let next = now + Duration::from_millis(expected_ms);
+            assert!(!retry.probe_due(next - Duration::from_millis(1)));
+            assert!(retry.probe_due(next));
+        }
+        let mut other = CompactRetry::default();
+        other.failed("COMPACT_AUTH_TIMEOUT", 0, now);
+        assert!(other.probe_due(now + Duration::from_secs(15)));
+    }
+
+    #[test]
+    fn http_sse_pulse_keeps_room_for_the_request_and_presence_deadline() {
+        let now = Instant::now();
+        let delay = regular_pulse_delay(Duration::from_secs(15), true);
+        assert_eq!(delay, Duration::from_millis(9500));
+        assert_eq!(regular_pulse_delay(Duration::from_secs(15), false), Duration::from_secs(6));
+        assert_eq!(regular_pulse_delay(Duration::from_secs(4), true), Duration::from_secs(1));
+        let mut slot = selected();
+        let old = now - Duration::from_secs(2);
+        slot.presence.host_at = Some(old);
+        let sent = slot.presence.clone();
+        slot.presence.uploaded(&sent);
+        slot.presence.host_at = Some(now);
+        assert_eq!(slot.presence.next_pulse(now + delay), now + Duration::from_secs(7));
     }
     #[test]
     fn sse_fragmentation_and_coalescing_preserve_frames_and_bound_unfinished_input() {
