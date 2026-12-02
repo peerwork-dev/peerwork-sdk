@@ -77,28 +77,48 @@ fn decode_lease(wire:&[u8])->Option<Value>{
     Some(value)
 }
 
+async fn next_handshake_frame<S>(socket: &mut WebSocketStream<S>) -> Option<Bytes>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    loop{
+        match socket.next().await?.ok()?{
+            Message::Binary(frame)=>return Some(frame),
+            Message::Ping(_)=>socket.flush().await.ok()?,
+            Message::Pong(_)=>{},
+            _=>return None,
+        }
+    }
+}
+
 pub(crate) async fn connect(transport:&HttpTransport,token:&str,stream_id:&str,identity:&KernelIdentity,pins:Vec<MailboxPins>,
     cancel:KernelCancellationToken,deadline:tokio::time::Instant)->Option<(CompactChannel,mpsc::Receiver<Bytes>)>{
     let establish=async{
-        let socket=transport.mailbox_socket(token).await.ok()?;
+        let upgraded=transport.mailbox_socket(token).await.ok()?;
         let config=WebSocketConfig::default().max_message_size(Some(MAX_FRAME_BYTES+64))
             .max_frame_size(Some(MAX_FRAME_BYTES+64));
-        let mut socket=WebSocketStream::from_raw_socket(socket,Role::Client,Some(config)).await;
-        let Message::Binary(challenge)=socket.next().await?.ok()? else{return None;};
-        if challenge.len()!=33||challenge[0]!=CHALLENGE{return None;}
-        let mut proof=b"peerwork.compact-receiving.v1\0".to_vec();
-        proof.extend_from_slice(stream_id.as_bytes());
-        proof.extend_from_slice(&challenge[1..]);
-        let mut reply=vec![AUTHENTICATE];
-        reply.extend_from_slice(&identity.signing_key().sign(&proof).to_bytes());
-        socket.send(Message::Binary(reply.into())).await.ok()?;
-        if socket.next().await?.ok()?!=Message::Binary(vec![ACCEPTED].into()){return None;}
+        let mut socket=WebSocketStream::from_raw_socket(upgraded,Role::Client,Some(config)).await;
+        // The HTTP upgrade has its own header deadline. Give the signed
+        // exchange its full budget after the WebSocket is established.
+        let authenticate=async{
+            let challenge=next_handshake_frame(&mut socket).await?;
+            if challenge.len()!=33||challenge[0]!=CHALLENGE{return None;}
+            let mut proof=b"peerwork.compact-receiving.v1\0".to_vec();
+            proof.extend_from_slice(stream_id.as_bytes());
+            proof.extend_from_slice(&challenge[1..]);
+            let mut reply=vec![AUTHENTICATE];
+            reply.extend_from_slice(&identity.signing_key().sign(&proof).to_bytes());
+            socket.send(Message::Binary(reply.into())).await.ok()?;
+            if next_handshake_frame(&mut socket).await?.as_ref()!=[ACCEPTED]{return None;}
+            Some(())
+        };
+        tokio::time::timeout(Duration::from_secs(2),authenticate).await.ok()??;
         Some(socket)
     };
     let mut socket=tokio::select! {
         _=cancel.cancelled()=>return None,
         _=tokio::time::sleep_until(deadline)=>return None,
-        result=tokio::time::timeout(Duration::from_secs(2),establish)=>result.ok()??,
+        result=establish=>result?,
     };
     let (requests,mut rx)=mpsc::channel::<Request>(8);
     let (delivery,frames)=mpsc::channel(8);
@@ -140,4 +160,30 @@ pub(crate) async fn connect(transport:&HttpTransport,token:&str,stream_id:&str,i
         }
     });
     Some((CompactChannel{scopes:Arc::new(pins),requests},frames))
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn compact_handshake_accepts_interleaved_control_frames() {
+        let (client, server) = tokio::io::duplex(1024);
+        let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let server = async {
+            let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+            server.send(Message::Ping(Bytes::from_static(b"ping"))).await.unwrap();
+            server.send(Message::Pong(Bytes::new())).await.unwrap();
+            server.send(Message::Binary(Bytes::from_static(&[CHALLENGE]))).await.unwrap();
+            let result = server.next().await.unwrap().unwrap();
+            assert_eq!(result, Message::Pong(Bytes::from_static(b"ping")));
+        };
+        let client = async {
+            assert_eq!(next_handshake_frame(&mut client).await, Some(Bytes::from_static(&[CHALLENGE])));
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(server, client);
+        }).await.unwrap();
+    }
 }

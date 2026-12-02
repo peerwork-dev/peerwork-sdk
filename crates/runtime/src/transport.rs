@@ -205,11 +205,12 @@ impl HttpTransport {
         let url=self.endpoint("/api/workspace/v1/structure/communication/socket")?;
         let nonce=tungstenite::handshake::client::generate_key();
         let accept=tungstenite::handshake::derive_accept_key(nonce.as_bytes());
-        let response=self.measured_send(self.mailbox_stream_client.get(url)
+        let request=self.mailbox_stream_client.get(url)
             .version(reqwest::Version::HTTP_11).bearer_auth(token)
             .header("Connection","Upgrade").header("Upgrade","websocket")
-            .header("Sec-WebSocket-Version","13").header("Sec-WebSocket-Key",nonce).send())
-            .await.map_err(map_network_error)?;
+            .header("Sec-WebSocket-Version","13").header("Sec-WebSocket-Key",nonce).send();
+        let response=tokio::time::timeout(self.header_timeout,self.measured_send(request))
+            .await.map_err(|_|TransportError::Timeout)?.map_err(map_network_error)?;
         let header=|name:&str|response.headers().get(name).and_then(|v|v.to_str().ok());
         if response.status()!=reqwest::StatusCode::SWITCHING_PROTOCOLS
             || !header("connection").is_some_and(|v|v.split(',').any(|part|part.trim().eq_ignore_ascii_case("upgrade")))
