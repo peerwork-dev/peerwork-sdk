@@ -40,7 +40,7 @@ impl AgentTools {
                 }
                 if !matches!(request, AgentRequest::Act { .. }) {return Err(invalid("OPERATION_NOT_FOUND"));}
             }
-            let observed = self.read_client(self.directory_client(&workspace), "structure.instance.resolve", Scope { workspace_id: Some(workspace.clone()), ..Default::default() }, serde_json::json!({"instance_id":instance})).await?;
+            let observed = self.read_client(self.directory_client(&workspace), "structure.instance.resolve", Scope { workspace_id: Some(workspace.clone()), ..Default::default() }, serde_json::json!({"instance_id":instance,"view":"ROUTING"})).await?;
             let digest = observed["default_binding"]["protocol_digest"].as_str()
                 .or_else(|| observed["instance"]["protocol_digest"].as_str())
                 .ok_or_else(|| invalid("PROTOCOL_RESOLUTION_FAILED"))?;

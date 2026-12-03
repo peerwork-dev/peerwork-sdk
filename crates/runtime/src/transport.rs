@@ -533,12 +533,17 @@ impl HttpTransport {
     /// A typed, non-mutating structure read cannot leave an uncertain business
     /// submission. Preserve timeout/network/cancellation causes instead of
     /// classifying every failed HTTP POST as SubmittedUncertain.
-    pub(crate) async fn post_structure_read(&self,signed:&peerwork_core::prepared_command::SignedPreparedCommand,cancel:&CancellationToken)->Result<ExactHttpResponse,TransportError> {
+    pub(crate) async fn post_structure_read(&self,signed:&peerwork_core::prepared_command::SignedPreparedCommand,cancel:&CancellationToken,prefer_minimal:bool)->Result<ExactHttpResponse,TransportError> {
         if peerwork_core::structure_execution::operation_kind(signed.proof().action_id())!=Some(peerwork_core::structure_execution::StructureOperationKind::Read)
             || !valid_command_path(signed.proof().path()) || signed.http_body().is_empty() || signed.http_body().len()>262_144 {
             return Err(TransportError::InvalidOrigin);
         }
-        let send=self.measured_send(self.client.post(self.endpoint(signed.proof().path())?).header("content-type","application/json").header("X-Peerwork-Diagnostics","authorization-v1").body(signed.http_body().to_vec()).send());
+        let mut request=self.client.post(self.endpoint(signed.proof().path())?)
+            .header("content-type","application/json").header("X-Peerwork-Diagnostics","authorization-v1");
+        if prefer_minimal&&signed.proof().action_id()=="structure.instance.resolve" {
+            request=request.header("prefer","return=minimal");
+        }
+        let send=self.measured_send(request.body(signed.http_body().to_vec()).send());
         let response=tokio::select!{_=cancel.cancelled()=>return Err(TransportError::Cancelled),result=send=>result.map_err(map_network_error)?};
         let response=read_bounded(response,MAX_COMMAND_RESPONSE_BYTES,cancel).await?;
         #[cfg(test)]

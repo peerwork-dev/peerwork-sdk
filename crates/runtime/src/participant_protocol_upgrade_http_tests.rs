@@ -19,6 +19,8 @@ async fn normal_alias_upgrade_routes_old_work_new_roots_and_preserves_original_i
     let mut bootstrap=fixture["writer1"].clone();bootstrap.as_object_mut().unwrap().remove("expires_at");
     let adopted=mutate(&owner,"adopt-v1","structure.adopt",&scope,json!({"package_digest":registered["package_digest"],"bootstrap_grant":bootstrap})).await;
     let instance=adopted["instance_id"].as_str().unwrap().to_owned();
+    let unaliased=mutate(&owner,"adopt-unaliased-v1","structure.adopt",&scope,json!({"package_digest":registered["package_digest"],"bootstrap_grant":bootstrap})).await;
+    let unaliased=unaliased["instance_id"].as_str().unwrap().to_owned();
     let key=install_synthetic_key(&config,&ws,&[83;32],None);mutate(&owner,"upgrade-key-head","structure.content-key.set",&scope,json!({"key_id":key,"expected_epoch":0,"expected_head_revision":null})).await;
     let peer_root=crate::test_support::protected_test_dir();let peer_config=configuration(peer_root.path(),&service.origin);let peer=ParticipantClient::open(peer_config.clone()).await.unwrap();
     let current=selected(&owner,"structure.workspace.get",&scope,json!({})).await;let mut join=Invoke::new("upgrade-second-member","structure.member.set",scope.clone(),json!({"actor_id":peer_config.expected_actor,"state":"ACTIVE","expected_membership_id":null}));join.expected_workspace_revision=current["workspace_revision"].as_u64();let joined=owner.invoke(join,Duration::from_secs(5)).await.unwrap();assert_eq!(joined.state,"ACCEPTED");peer.close().await.unwrap();
@@ -72,6 +74,40 @@ async fn normal_alias_upgrade_routes_old_work_new_roots_and_preserves_original_i
     let routing_requests=after_resolve["routing"]["requests"].as_u64().unwrap()-before_resolve["routing"]["requests"].as_u64().unwrap();
     let full_requests=after_resolve["full"]["requests"].as_u64().unwrap()-before_resolve["full"]["requests"].as_u64().unwrap();
     assert_eq!((routing_requests,full_requests),if supports_routing{(1,0)}else{(0,1)});
+
+    // The literal instance has no configured alias. Its directory lookup
+    // and subsequent default selection both carry the safe read preference.
+    let before=service.counts().await["instance_resolve"].clone();
+    let by_id=mcp(&mut cr,&mut cw,call,"read",json!({"protocol":unaliased})).await;call+=1;
+    assert_eq!(by_id["instance_id"],unaliased);
+    let after=service.counts().await["instance_resolve"].clone();
+    let count=|view:&str|after[view]["requests"].as_u64().unwrap()-before[view]["requests"].as_u64().unwrap();
+    assert_eq!((count("routing"),count("full")),if supports_routing{(2,0)}else{(0,2)});
+    assert_eq!(after["preferred"].as_u64().unwrap()-before["preferred"].as_u64().unwrap(),2);
+    eprintln!("Literal instance ID resolve requests: routing={} full={}",count("routing"),count("full"));
+
+    if supports_routing&&std::env::var_os("PEERWORK_TEST_ROLLBACK_STRUCTURE_REFERENCE_ROOT").is_some(){
+        let before=service.counts().await;
+        service.config(json!({"rollback_control":true})).await;
+        let old=mcp(&mut cr,&mut cw,call,"read",json!({"protocol":"tickets"})).await;call+=1;
+        assert_eq!(old["execution_context_id"],context2);
+        let rolled_back=service.counts().await;
+        assert_eq!(rolled_back["discovery"],before["discovery"]);
+        assert_eq!(rolled_back["instance_resolve"]["full"]["requests"].as_u64().unwrap(),
+            before["instance_resolve"]["full"]["requests"].as_u64().unwrap()+1);
+        assert_eq!(rolled_back["instance_resolve"]["preferred"].as_u64().unwrap(),
+            before["instance_resolve"]["preferred"].as_u64().unwrap()+1);
+
+        service.config(json!({"rollback_control":false})).await;
+        let restored=mcp(&mut cr,&mut cw,call,"read",json!({"protocol":"tickets"})).await;call+=1;
+        assert_eq!(restored["execution_context_id"],context2);
+        let recovered=service.counts().await;
+        assert_eq!(recovered["discovery"],before["discovery"]);
+        assert_eq!(recovered["instance_resolve"]["routing"]["requests"].as_u64().unwrap(),
+            rolled_back["instance_resolve"]["routing"]["requests"].as_u64().unwrap()+1);
+        assert_eq!(original_client.call(json!({"method":"binding"})).await.unwrap(),original_binding);
+        eprintln!("Warm Control rollback: one preferred read returned a verified full response and the same resident returned to routing");
+    }
     let created=mcp(&mut cr,&mut cw,call,"act",json!({"protocol":"tickets","operation_id":"new-root","action":"ticket.create","structure":{"headline":"new work"},"plaintext_contents":[{"record_index":0,"text":"new generation body"}],"expected_revision":1,"wait_ms":5000})).await;call+=1;assert_eq!(created["state"],"ACCEPTED","{created}");
     assert!(created["recovery_arguments"]["protocol_view"].is_string()||created["recovery_arguments"]["protocol"]=="tickets");
     // Two independent native frontends finished preparation on opposite sides

@@ -4,7 +4,6 @@
 use super::*;
 use serde_json::{json,Value};
 use std::{collections::BTreeMap,sync::{Mutex,OnceLock}};
-const ROUTING_VIEW_FEATURE: &str = "instance-routing-view-v1";
 fn invalid()->KernelClientError{KernelClientError::InvalidCommand}
 fn encode(value:&Value)->Result<Vec<u8>,KernelClientError>{serde_json::to_vec(value).map_err(|_|invalid())}
 fn cache()->&'static Mutex<BTreeMap<String,(String,String)>>{static CACHE:OnceLock<Mutex<BTreeMap<String,(String,String)>>>=OnceLock::new();CACHE.get_or_init(||Mutex::new(BTreeMap::new()))}
@@ -58,13 +57,12 @@ impl KernelClient {
     }
     async fn execution_instance(&mut self,identity:&KernelIdentity,authority:&str,workspace:&str,instance:&str,mut body:Value,routing:bool,cancel:&CancellationToken)->Result<Value,KernelClientError>{
         body["instance_id"]=json!(instance);
-        let projected=routing&&self.discovery.supports_action_feature(ROUTING_VIEW_FEATURE);
-        if projected{body["view"]=json!("ROUTING");}
+        if routing{body["view"]=json!("ROUTING");}
         let request=json!({"action":"structure.instance.resolve","workspace_id":workspace,"body":body});
         let out=self.execute_structure_intent_prepared(identity,authority,&encode(&request)?,cancel).await?;
         let StructureIntentOutcome::Accepted(out)=out else{return Err(KernelClientError::InvalidResult);};
         let data=structure_access_client::data(&out)?;
-        if projected&&(data["view"]!="ROUTING"||data["instance"]["instance_id"]!=instance){return Err(KernelClientError::InvalidResult);}
+        if routing&&data["instance"]["instance_id"]!=instance{return Err(KernelClientError::InvalidResult);}
         Ok(data)
     }
     async fn record_execution(&mut self,identity:&KernelIdentity,authority:&str,workspace:&str,instance:&str,record:&str,cancel:&CancellationToken)->Result<(String,String),KernelClientError>{

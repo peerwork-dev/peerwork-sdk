@@ -77,6 +77,8 @@ function socketTraffic(){
 const pulseTraffic={request_bytes:0,response_bytes:0};
 const encryptedTraffic={request_bytes:0,response_bytes:0};
 const app=createPostgresControlApp(f.kernel,{source:()=> '127.0.0.1',compactReceiving});
+let activeControl=app;
+let rollbackControl=null;
 let offline=false,dropAction=null,delayName=null,delayAction=null,release=null,streamDurationOnce=0;
 let rejectNextRebindMailbox=null,corruptFrame=null,keyDelayWorkspace=null,delayMailbox=null;
 let keyDelayMs=0,earlyEofCount=0,timeoutAction=null;const timeoutReleases=new Set();
@@ -86,7 +88,7 @@ let advertiseActionFeatures=true;
 let rejectSocket=false;
 const leaseReplies={preferred:0,compact:0,full:0};
 const counts={commands:0,discovery:0,context:0,journal_reads:0,dropped:0,native_streams:0,corrupted_frames:0,delayed_keys:0,delayed:0,delayed_completed:0,members_batches:0,grant_batches:0,claim_commands:[],actions:{},ack_batches:{RECEIVER_STORED:{requests:0,items:0,max:0},APPLICATION_CONSUMED:{requests:0,items:0,max:0}},command_request_bytes:0,command_response_bytes:0,sse_bytes:0};
-const instanceResolve={full:{requests:0,response_bytes:0},routing:{requests:0,response_bytes:0}};
+const instanceResolve={preferred:0,full:{requests:0,response_bytes:0},routing:{requests:0,response_bytes:0}};
 const commandIds=new Set();
 // Explicit maintainer measurement only. Buffer closed metadata in memory and
 // write once after the fixture stops; never log packets, IDs or request bodies.
@@ -104,6 +106,17 @@ const handle=async (request,env)=>{
  if(path==='/__test/config'){
   const options=await request.json();
   if(options.advertise_action_features!==undefined)advertiseActionFeatures=options.advertise_action_features===true;
+  if(options.rollback_control===true){
+   const rollbackRoot=process.env.PEERWORK_TEST_ROLLBACK_STRUCTURE_REFERENCE_ROOT;
+   if(!rollbackRoot)throw Error('explicit previous Control fixture required');
+   if(!rollbackControl){
+    const {PostgresKernel}=await import(pathToFileURL(join(rollbackRoot,'dist-workspace/src/workspace-postgres-kernel.js')));
+    const {createPostgresControlApp}=await import(pathToFileURL(join(rollbackRoot,'dist-workspace/src/workspace-postgres-http.js')));
+    const previous=new PostgresKernel(f.store,f.kernel.audience,Buffer.alloc(32,7),()=>f.clock.now);
+    rollbackControl=createPostgresControlApp(previous,{source:()=> '127.0.0.1'});
+   }
+   activeControl=rollbackControl;
+  }else if(options.rollback_control===false)activeControl=app;
   if(options.ignore_lease_preference!==undefined)ignoreLeasePreference=options.ignore_lease_preference===true;
   if(options.resource_refusal!==undefined){
    const value=options.resource_refusal;
@@ -210,8 +223,9 @@ const handle=async (request,env)=>{
    request=new Request(request,{headers});
   }
  }
- const measured=queryObserver?await queryObserver.measure(()=>app.fetch(request,env)):null;
- const response=measured?measured.value:await app.fetch(request,env);
+ const selectedControl=activeControl;
+ const measured=queryObserver?await queryObserver.measure(()=>selectedControl.fetch(request,env)):null;
+ const response=measured?measured.value:await selectedControl.fetch(request,env);
  if(shortGrant&&command?.action_id==='structure.communication.stream.get'&&response.ok){
   const {result}=await response.json();
   if(result.stream){
@@ -235,7 +249,8 @@ const handle=async (request,env)=>{
   const bytes=(await response.clone().arrayBuffer()).byteLength;
   counts.command_response_bytes+=bytes;
   if(command.action_id==='structure.instance.resolve'){
-   const view=instanceResolve[command.body.view==='ROUTING'?'routing':'full'];
+   if(request.headers.get('Prefer')==='return=minimal')instanceResolve.preferred++;
+   const view=instanceResolve[response.headers.get('Preference-Applied')==='return=minimal'?'routing':'full'];
    view.requests++;
    view.response_bytes+=bytes;
   }

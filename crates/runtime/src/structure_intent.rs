@@ -30,6 +30,10 @@ pub enum StructureIntentOutcome {
 }
 
 fn string(value: &str) -> WireValue { WireValue::String(value.encode_utf16().collect()) }
+fn prefers_instance_routing(request: &WireValue) -> bool {
+    request.get("action").and_then(WireValue::as_string).as_deref()==Some("structure.instance.resolve")
+        && request.get("body").and_then(|body|body.get("view")).and_then(WireValue::as_string).as_deref()==Some("ROUTING")
+}
 fn set(value: &mut WireValue, key: &str, field: WireValue) {
     let WireValue::Object(fields) = value else { unreachable!("constructed object"); };
     let name: Vec<u16> = key.encode_utf16().collect();
@@ -245,10 +249,11 @@ impl KernelClient {
         let prepared = if request.get("plaintext_message").is_some(){self.prepare_plaintext_message(identity,&request,&mut command,message_keys,cancel)?}
             else{self.prepare_plaintext_contents(identity,intent_wire,&mut command,cancel)?};
         let mut persisted=prepared.is_some();
+        let prefer_minimal=observed_wire_at.is_some()||prefers_instance_routing(&request);
         drop(preparing);
         let mut phase="SUBMISSION";
         let result = tokio::time::timeout(Duration::from_secs(30),async {
-            let outcome=self.drive_structure_intent(identity,command.clone(),durable,&mut persisted,prepared,cancel,observed_wire_at).await?;
+            let outcome=self.drive_structure_intent(identity,command.clone(),durable,&mut persisted,prepared,cancel,observed_wire_at,prefer_minimal).await?;
             match outcome {
                 StructureIntentOutcome::Accepted(result) if command.get("action_id").and_then(WireValue::as_string).as_deref()==Some("structure.workspace.delete")=>{
                     let initial=parse_wire_json_bounded(result.structure_result_json.as_ref().ok_or(KernelClientError::InvalidResult)?.as_bytes(),32,1024*1024).map_err(|_|KernelClientError::InvalidResult)?;
@@ -489,6 +494,13 @@ impl KernelClient {
         }
         let mut body = request.get("body").cloned().ok_or_else(invalid)?;
         if !matches!(body, WireValue::Object(_)) { return Err(invalid()); }
+        // Routing is a read response preference. Keep the signed selector
+        // readable by servers that have never supported that projection.
+        if prefers_instance_routing(&request) {
+            if request.get("command_id").is_some()||request.get("idempotency_key").is_some(){return Err(invalid());}
+            let WireValue::Object(fields)=&mut body else{return Err(invalid());};
+            fields.retain(|(key,_)|!key.iter().copied().eq("view".encode_utf16()));
+        }
         if body.get("profile").is_some_and(|v| v.as_string().as_deref() != Some(PROFILE)) { return Err(invalid()); }
         if matches!(body.get("contents"),Some(WireValue::Array(items)) if items.iter().any(|item|item.get("body").is_some_and(|b|b.get("ciphertext_chunks").is_some())))
             &&!self.discovery.protocol_features().contains(&"chunked-content-bodies-v1".encode_utf16().collect::<Vec<_>>()){return Err(KernelClientError::UnsupportedStructureProfile);}
@@ -682,7 +694,7 @@ impl KernelClient {
     /// caller IDs/keys retain the durable historical-query behavior.
     pub(super) async fn submit_structure_read(&self,signed:&SignedPreparedCommand,cancel:&CancellationToken,prefer_minimal:bool)->Result<KernelAcceptedResult,KernelClientError>{
         let response=if peerwork_core::structure_execution::operation_kind(signed.proof().action_id())==Some(peerwork_core::structure_execution::StructureOperationKind::Read){
-            self.transport.post_structure_read(signed,cancel).await?
+            self.transport.post_structure_read(signed,cancel,prefer_minimal).await?
         }else{
             let prefer_lease_only=prefer_minimal&&signed.proof().action_id()=="structure.mailbox.pulse";
             self.transport.post_exact_with_preference(signed.proof().path(),signed.http_body().to_vec(),cancel,prefer_lease_only).await?
@@ -706,6 +718,7 @@ impl KernelClient {
         prepared: Option<SignedPreparedCommand>,
         cancel: &CancellationToken,
         observed_wire_at: Option<Instant>,
+        prefer_minimal: bool,
     ) -> Result<StructureIntentOutcome, KernelClientError> {
         let preparing=self.transport.phase(crate::transport::ClientPhase::PacketPrepare);
         // The intent constructor already selected the original ID. Do not
@@ -772,7 +785,7 @@ impl KernelClient {
         }
         drop(preparing);
         for attempt in 0..2 {
-            let result=if durable{self.submit_saved(&command_id,identity.key_id(),cancel).await}else{self.submit_structure_read(&signed,cancel,observed_wire_at.is_some()).await};
+            let result=if durable{self.submit_saved(&command_id,identity.key_id(),cancel).await}else{self.submit_structure_read(&signed,cancel,prefer_minimal).await};
             match result {
                 Ok(result)=>return Ok(StructureIntentOutcome::Accepted(result)),
                 Err(error)=>{

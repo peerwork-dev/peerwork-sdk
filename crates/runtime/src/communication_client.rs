@@ -4,6 +4,11 @@ use super::*;
 use peerwork_core::crypto::sha256_hex;
 use tokio::sync::Mutex;
 
+pub(crate) const INSTANCE_ROUTING_PREFERENCE: &str = "instance-routing-preference-v1";
+fn supports_instance_routing(caps: &Value) -> bool {
+    caps["features"].as_array().is_some_and(|features|features.iter().any(|value|value==INSTANCE_ROUTING_PREFERENCE))
+}
+
 pub(crate) fn validate_binding(value:&Value,origin:&str,actor:&str)->Result<()> {
     if value["format"]!="peerwork.local-engine-binding.v1" || value["actor_id"]!=actor || value["origin"]!=origin
         || !["engine_digest","state_binding"].iter().all(|field|value[*field].as_str().is_some_and(crate::participant_migration::digest))
@@ -22,7 +27,7 @@ pub struct RuntimeClient {
     endpoint_path: PathBuf,
     expected_actor: String,
     expected_origin: String,
-    verified: Mutex<Option<String>>,
+    verified: Mutex<Option<(String, bool)>>,
     binding: Option<Value>,
     compact_notifications:std::sync::atomic::AtomicBool,
 }
@@ -90,7 +95,7 @@ impl RuntimeClient {
             }
         }
         self.compact_notifications.store(caps["features"].as_array().is_some_and(|features|features.iter().any(|v|v=="compact-notifications-v1")),std::sync::atomic::Ordering::Release);
-        *self.verified.lock().await = Some(fingerprint.into());
+        *self.verified.lock().await = Some((fingerprint.into(), supports_instance_routing(&caps)));
         Ok(caps)
     }
     /// A cached lifecycle guard checks the protected descriptor locally and
@@ -101,13 +106,13 @@ impl RuntimeClient {
         if endpoint.access!="CLIENT" {return Err(local("CLIENT_ADMIN_ENDPOINT_FORBIDDEN"));}
         let fingerprint=sha256_hex(serde_json::to_string(&endpoint).map_err(|_|local("ENDPOINT_INVALID"))?.as_bytes());
         let verified={self.verified.lock().await.clone()};
-        if verified.as_deref()!=Some(fingerprint.as_str()){self.verify(&endpoint,&fingerprint).await?;}
+        if verified.as_ref().is_none_or(|(known,_)|known!=&fingerprint){self.verify(&endpoint,&fingerprint).await?;}
         Ok(())
     }
     /// Each exchange uses one protected descriptor snapshot. If the owner
     /// restarts/replaces it, verify its exact new capability before private work;
     /// never check one file version then send through a subsequently reread one.
-    pub async fn call(&self, request: Value) -> Result<Value> {
+    pub async fn call(&self, mut request: Value) -> Result<Value> {
         ClientRequest::parse(request.clone())?;
         let endpoint = load_endpoint(&self.endpoint_path)?;
         if endpoint.access != "CLIENT" {
@@ -122,8 +127,13 @@ impl RuntimeClient {
             return self.verify(&endpoint, &fingerprint).await;
         }
         let verified = { self.verified.lock().await.clone() };
-        if verified.as_deref() != Some(fingerprint.as_str()) {
-            self.verify(&endpoint, &fingerprint).await?;
+        let routing_supported=match verified {
+            Some((known,routing)) if known==fingerprint=>routing,
+            _=>supports_instance_routing(&self.verify(&endpoint,&fingerprint).await?),
+        };
+        if !routing_supported&&request["method"]=="request"
+            &&request["request"]["action"]=="structure.instance.resolve"&&request["request"]["body"]["view"]=="ROUTING"{
+            if let Some(body)=request["request"]["body"].as_object_mut(){body.remove("view");}
         }
         if request["method"].as_str().is_some_and(|method|method=="delivery"||method.starts_with("notification_"))&&!self.compact_notifications.load(std::sync::atomic::Ordering::Acquire){
             let mut problem=local("NOTIFICATION_RUNTIME_UPGRADE_REQUIRED");problem.details=Some(serde_json::json!({"required_feature":"compact-notifications-v1","component":"ORIGINAL_RESIDENT_RUNTIME","identity_replacement_required":false}));return Err(problem);
