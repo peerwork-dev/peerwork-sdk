@@ -66,7 +66,7 @@ fn runtime_features() -> Vec<&'static str> {
     CONNECT_FEATURES.into_iter().chain([
         "host-observation-upload-deadline-v1", "current-delivery-observation-v1", "current-host-delivery-health-v1", "opencode-v2-host-v1", "harness-connection-context-v1", "presentation-activation-v1", "claude-session-activation-v1", "claude-native-auto-attach-v1", "receiving-lifecycle-recovery-v1","compact-handshake-recovery-v1","compact-fallback-backoff-v1",
         crate::delivery_health::PRESENTATION_PRESENCE_FEATURE,
-        crate::communication_client::INSTANCE_ROUTING_PREFERENCE,
+        client::INSTANCE_ROUTING_PREFERENCE,
     ]).collect()
 }
 const REQUEST_FORMAT: &str = "peerwork.participant-request.v1";
