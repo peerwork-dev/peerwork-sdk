@@ -86,6 +86,7 @@ let advertiseActionFeatures=true;
 let rejectSocket=false;
 const leaseReplies={preferred:0,compact:0,full:0};
 const counts={commands:0,discovery:0,context:0,journal_reads:0,dropped:0,native_streams:0,corrupted_frames:0,delayed_keys:0,delayed:0,delayed_completed:0,members_batches:0,grant_batches:0,claim_commands:[],actions:{},ack_batches:{RECEIVER_STORED:{requests:0,items:0,max:0},APPLICATION_CONSUMED:{requests:0,items:0,max:0}},command_request_bytes:0,command_response_bytes:0,sse_bytes:0};
+const instanceResolve={full:{requests:0,response_bytes:0},routing:{requests:0,response_bytes:0}};
 const commandIds=new Set();
 // Explicit maintainer measurement only. Buffer closed metadata in memory and
 // write once after the fixture stops; never log packets, IDs or request bodies.
@@ -135,7 +136,7 @@ const handle=async (request,env)=>{
   if(options.release){release?.();release=null;delayName=null;timeoutAction=null;for(const fn of timeoutReleases)fn();timeoutReleases.clear();}
   return Response.json({ok:true});
  }
- if(path==='/__test/counts')return Response.json({...counts,lease_replies:leaseReplies,compact_wire:socketTraffic(),pulse_wire:pulseTraffic,encrypted_wire:encryptedTraffic,...(captureDisclosure?{last_disclosure:lastDisclosure}:{}),unique_commands:commandIds.size,resident_worker_running:residentWorker!==null&&residentWorker.exitCode===null,
+ if(path==='/__test/counts')return Response.json({...counts,instance_resolve:instanceResolve,lease_replies:leaseReplies,compact_wire:socketTraffic(),pulse_wire:pulseTraffic,encrypted_wire:encryptedTraffic,...(captureDisclosure?{last_disclosure:lastDisclosure}:{}),unique_commands:commandIds.size,resident_worker_running:residentWorker!==null&&residentWorker.exitCode===null,
   workspaces:Number((await f.store.pool.query(`SELECT count(*) n FROM "${f.schema}".workspaces`)).rows[0].n),
   key_epochs:Number((await f.store.pool.query(`SELECT count(*) n FROM "${f.schema}".structure_content_key_epochs`)).rows[0].n),
   events:Number((await f.store.pool.query(`SELECT count(*) n FROM "${f.schema}".events`)).rows[0].n),
@@ -230,7 +231,15 @@ const handle=async (request,env)=>{
  if(pulse&&response.ok)leaseReplies[response.headers.get('Preference-Applied')==='return=minimal'?'compact':'full']++;
  if(captureDisclosure&&command?.action_id==='structure.conversation.messages.read'&&response.ok){const value=await response.clone().json();lastDisclosure=value.result?.messages?.[0]??lastDisclosure;}
  if(wasDelayed)counts.delayed_completed++;
- if(command)counts.command_response_bytes+=(await response.clone().arrayBuffer()).byteLength;
+ if(command){
+  const bytes=(await response.clone().arrayBuffer()).byteLength;
+  counts.command_response_bytes+=bytes;
+  if(command.action_id==='structure.instance.resolve'){
+   const view=instanceResolve[command.body.view==='ROUTING'?'routing':'full'];
+   view.requests++;
+   view.response_bytes+=bytes;
+  }
+ }
  if(timingOutput&&command){
   const elapsed=performance.now()-requestStarted;
   let errorCode=null;

@@ -64,7 +64,14 @@ async fn normal_alias_upgrade_routes_old_work_new_roots_and_preserves_original_i
     let counts=service.counts().await;let again=mcp(&mut cr,&mut cw,call,"act",frozen_args).await;call+=1;assert_eq!(again["state"],"REJECTED_NO_EFFECT");assert_eq!(service.counts().await["actions"]["structure.action"],counts["actions"]["structure.action"]);
     let schema=mcp(&mut cr,&mut cw,call,"protocol",json!({"protocol":"tickets","record_id":old_record,"role":"WORKER"})).await;call+=1;
     assert!(schema["runtime"]["tools"].as_array().unwrap().iter().any(|tool|tool["action"]=="ticket.update"));assert!(!schema["runtime"]["tools"].as_array().unwrap().iter().any(|tool|tool["action"]=="ticket.revise"));
+    let discovery:Value=serde_json::from_str(&reqwest::get(format!("{}/api/workspace/v1/discovery",service.origin)).await.unwrap().text().await.unwrap()).unwrap();
+    let supports_routing=discovery["extensions"]["action_features"].as_array().is_some_and(|features|features.iter().any(|feature|feature=="instance-routing-view-v1"));
+    let before_resolve=service.counts().await["instance_resolve"].clone();
     let current=mcp(&mut cr,&mut cw,call,"read",json!({"protocol":"tickets"})).await;call+=1;assert_eq!(current["execution_context_id"],context2);assert_eq!(current["revision"],1);
+    let after_resolve=service.counts().await["instance_resolve"].clone();
+    let routing_requests=after_resolve["routing"]["requests"].as_u64().unwrap()-before_resolve["routing"]["requests"].as_u64().unwrap();
+    let full_requests=after_resolve["full"]["requests"].as_u64().unwrap()-before_resolve["full"]["requests"].as_u64().unwrap();
+    assert_eq!((routing_requests,full_requests),if supports_routing{(1,0)}else{(0,1)});
     let created=mcp(&mut cr,&mut cw,call,"act",json!({"protocol":"tickets","operation_id":"new-root","action":"ticket.create","structure":{"headline":"new work"},"plaintext_contents":[{"record_index":0,"text":"new generation body"}],"expected_revision":1,"wait_ms":5000})).await;call+=1;assert_eq!(created["state"],"ACCEPTED","{created}");
     assert!(created["recovery_arguments"]["protocol_view"].is_string()||created["recovery_arguments"]["protocol"]=="tickets");
     // Two independent native frontends finished preparation on opposite sides
@@ -101,6 +108,32 @@ async fn normal_alias_upgrade_routes_old_work_new_roots_and_preserves_original_i
     // Full Rust/native API: a previously verified v2 default fence is still
     // valid after an unrelated nondefault v1 instruction edit.
     let native=ipc::RuntimeClient::connect(ready.client_endpoints["owner"].clone(),&service.origin,&config.expected_actor).await.unwrap();
+    if supports_routing {
+        let read=|body|json!({"method":"request","request":Invoke::new("observe-instance-routing","structure.instance.resolve",scope.clone(),body)});
+        let before=service.counts().await["instance_resolve"].clone();
+        let full=native.call(read(json!({"instance_id":instance,"record_id":old_record}))).await.unwrap();
+        let routing=native.call(read(json!({"instance_id":instance,"record_id":old_record,"view":"ROUTING"}))).await.unwrap();
+        let after=service.counts().await["instance_resolve"].clone();
+        assert_eq!(full["state"],"ACCEPTED");
+        assert_eq!(routing["state"],"ACCEPTED");
+        let full=&full["result"]["structure"];
+        let routing=&routing["result"]["structure"];
+        assert_eq!(routing["view"],"ROUTING");
+        for field in ["instance_id","execution_context_id","protocol_digest"]{
+            assert_eq!(routing["instance"][field],full["instance"][field]);
+        }
+        assert_eq!(routing["instance"]["execution_context_id"],instance);
+        assert_eq!(routing["default_binding"],full["instance"]["default_binding"]);
+        assert_eq!(routing["default_binding"]["execution_context_id"],context2);
+        assert_eq!(routing["default_binding"]["default_revision"],default_revision);
+        assert!(full["instance"].get("manifest").is_some());
+        assert!(routing["instance"].get("manifest").is_none()&&routing["instance"].get("state").is_none());
+        let bytes=|view|after[view]["response_bytes"].as_u64().unwrap()-before[view]["response_bytes"].as_u64().unwrap();
+        let full_bytes=bytes("full");
+        let routing_bytes=bytes("routing");
+        assert!(routing_bytes>0&&routing_bytes<full_bytes,"full={full_bytes} routing={routing_bytes}");
+        eprintln!("Matched signed instance resolve response bytes: full={full_bytes} routing={routing_bytes}");
+    }
     // A v2-only local management credential cannot use an explicit old
     // context to cross its digest ceiling during native preparation.
     let mut bounded=Capability::owner();bounded.allow_root=false;bounded.workspace_ids=Some([ws.clone()].into());bounded.instance_ids=Some([instance.clone()].into());bounded.protocol_digests=Some([protocol2.clone()].into());bounded.operations.retain(|operation|matches!(operation.as_str(),"structure.grant.set"|"participant.publication.publish"));

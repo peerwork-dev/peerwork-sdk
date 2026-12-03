@@ -4,6 +4,7 @@
 use super::*;
 use serde_json::{json,Value};
 use std::{collections::BTreeMap,sync::{Mutex,OnceLock}};
+const ROUTING_VIEW_FEATURE: &str = "instance-routing-view-v1";
 fn invalid()->KernelClientError{KernelClientError::InvalidCommand}
 fn encode(value:&Value)->Result<Vec<u8>,KernelClientError>{serde_json::to_vec(value).map_err(|_|invalid())}
 fn cache()->&'static Mutex<BTreeMap<String,(String,String)>>{static CACHE:OnceLock<Mutex<BTreeMap<String,(String,String)>>>=OnceLock::new();CACHE.get_or_init(||Mutex::new(BTreeMap::new()))}
@@ -55,22 +56,22 @@ impl KernelClient {
         self.bind_structure_parent(identity,authority,&child,"EXECUTION_RESOLUTION",workspace.as_deref(),&resolved)?;
         Ok(resolved.into_bytes())
     }
-    async fn execution_instance(&mut self,identity:&KernelIdentity,authority:&str,workspace:&str,instance:&str,record:Option<&str>,context:Option<&str>,cancel:&CancellationToken)->Result<Value,KernelClientError>{
-        let mut body=json!({"instance_id":instance});if let Some(record)=record{body["record_id"]=json!(record);}if let Some(context)=context{body["execution_context_id"]=json!(context);}
+    async fn execution_instance(&mut self,identity:&KernelIdentity,authority:&str,workspace:&str,instance:&str,mut body:Value,routing:bool,cancel:&CancellationToken)->Result<Value,KernelClientError>{
+        body["instance_id"]=json!(instance);
+        let projected=routing&&self.discovery.supports_action_feature(ROUTING_VIEW_FEATURE);
+        if projected{body["view"]=json!("ROUTING");}
         let request=json!({"action":"structure.instance.resolve","workspace_id":workspace,"body":body});
         let out=self.execute_structure_intent_prepared(identity,authority,&encode(&request)?,cancel).await?;
-        let StructureIntentOutcome::Accepted(out)=out else{return Err(KernelClientError::InvalidResult);};structure_access_client::data(&out)
-    }
-    async fn execution_protocol_instance(&mut self,identity:&KernelIdentity,authority:&str,workspace:&str,instance:&str,protocol:&str,cancel:&CancellationToken)->Result<Value,KernelClientError>{
-        let request=json!({"action":"structure.instance.resolve","workspace_id":workspace,"body":{"instance_id":instance,"protocol_digest":protocol}});
-        let out=self.execute_structure_intent_prepared(identity,authority,&encode(&request)?,cancel).await?;
-        let StructureIntentOutcome::Accepted(out)=out else{return Err(KernelClientError::InvalidResult);};structure_access_client::data(&out)
+        let StructureIntentOutcome::Accepted(out)=out else{return Err(KernelClientError::InvalidResult);};
+        let data=structure_access_client::data(&out)?;
+        if projected&&(data["view"]!="ROUTING"||data["instance"]["instance_id"]!=instance){return Err(KernelClientError::InvalidResult);}
+        Ok(data)
     }
     async fn record_execution(&mut self,identity:&KernelIdentity,authority:&str,workspace:&str,instance:&str,record:&str,cancel:&CancellationToken)->Result<(String,String),KernelClientError>{
         if !crate::workspace_urls::token(record){return Err(invalid());}
         let key=json!([self.origin(),self.discovery.receipt_public_key(),identity.actor_id(),workspace,instance,record]).to_string();
         if let Some(found)=cache().lock().map_err(|_|invalid())?.get(&key).cloned(){return Ok(found);}
-        let data=self.execution_instance(identity,authority,workspace,instance,Some(record),None,cancel).await?;
+        let data=self.execution_instance(identity,authority,workspace,instance,json!({"record_id":record}),true,cancel).await?;
         let selected=&data["instance"];
         let context=selected["execution_context_id"].as_str().filter(|s|crate::workspace_urls::token(s)).ok_or(KernelClientError::InvalidResult)?.to_owned();
         let protocol=selected["protocol_digest"].as_str().filter(|s|crate::participant_migration::digest(s)).ok_or(KernelClientError::InvalidResult)?.to_owned();
@@ -84,7 +85,7 @@ impl KernelClient {
         if let Some(context)=request["body"]["execution_context_id"].as_str().map(str::to_owned){
             let key=json!([self.origin(),self.discovery.receipt_public_key(),identity.actor_id(),workspace,instance,format!("ctx:{context}")]).to_string();
             let found=cache().lock().map_err(|_|invalid())?.get(&key).cloned();
-            let protocol=if let Some((_,protocol))=found{protocol}else{let data=self.execution_instance(identity,authority,&workspace,&instance,None,Some(&context),cancel).await?;let protocol=data["instance"]["protocol_digest"].as_str().ok_or(KernelClientError::InvalidResult)?.to_owned();let mut saved=cache().lock().map_err(|_|invalid())?;if saved.len()>=128{if let Some(first)=saved.keys().next().cloned(){saved.remove(&first);}}saved.insert(key,(context,protocol.clone()));protocol};
+            let protocol=if let Some((_,protocol))=found{protocol}else{let data=self.execution_instance(identity,authority,&workspace,&instance,json!({"execution_context_id":context}),true,cancel).await?;let protocol=data["instance"]["protocol_digest"].as_str().ok_or(KernelClientError::InvalidResult)?.to_owned();let mut saved=cache().lock().map_err(|_|invalid())?;if saved.len()>=128{if let Some(first)=saved.keys().next().cloned(){saved.remove(&first);}}saved.insert(key,(context,protocol.clone()));protocol};
             if !peerwork_core::structure_execution::has_body_instance_selector(&action){request["protocol_digest"]=json!(protocol);}return encode(&request);
         }
         let mut records=Vec::new();
@@ -103,17 +104,18 @@ impl KernelClient {
             selected=Some(context);
         }
         if selected.is_none()&&peerwork_core::structure_execution::has_body_instance_selector(&action) {
-            if let Some(protocol)=request["body"]["protocol_digest"].as_str(){let data=self.execution_protocol_instance(identity,authority,&workspace,&instance,protocol,cancel).await?;selected=Some((data["instance"]["execution_context_id"].as_str().ok_or(KernelClientError::InvalidResult)?.to_owned(),data["instance"]["protocol_digest"].as_str().ok_or(KernelClientError::InvalidResult)?.to_owned()));}
+            if let Some(protocol)=request["body"]["protocol_digest"].as_str(){let data=self.execution_instance(identity,authority,&workspace,&instance,json!({"protocol_digest":protocol}),true,cancel).await?;selected=Some((data["instance"]["execution_context_id"].as_str().ok_or(KernelClientError::InvalidResult)?.to_owned(),data["instance"]["protocol_digest"].as_str().ok_or(KernelClientError::InvalidResult)?.to_owned()));}
         }
         if selected.is_none()&&(request["default_execution"]==true||matches!(action.as_str(),"structure.protocol.resolve"|"structure.protocol.resource.get")) {
-            let current=self.execution_instance(identity,authority,&workspace,&instance,None,None,cancel).await?;
+            let current=self.execution_instance(identity,authority,&workspace,&instance,json!({}),true,cancel).await?;
             selected=Some((current["default_binding"]["execution_context_id"].as_str().ok_or(KernelClientError::InvalidResult)?.to_owned(),current["default_binding"]["protocol_digest"].as_str().ok_or(KernelClientError::InvalidResult)?.to_owned()));
         }
         if selected.is_none()&&action!="structure.action" {
-            if let Some(protocol)=request["protocol_digest"].as_str(){let data=self.execution_protocol_instance(identity,authority,&workspace,&instance,protocol,cancel).await?;selected=Some((data["instance"]["execution_context_id"].as_str().ok_or(KernelClientError::InvalidResult)?.to_owned(),protocol.to_owned()));}
+            if let Some(protocol)=request["protocol_digest"].as_str(){let data=self.execution_instance(identity,authority,&workspace,&instance,json!({"protocol_digest":protocol}),true,cancel).await?;selected=Some((data["instance"]["execution_context_id"].as_str().ok_or(KernelClientError::InvalidResult)?.to_owned(),protocol.to_owned()));}
         }
         if selected.is_none()&&action=="structure.action" {
-            let legacy=if let Some(protocol)=request["protocol_digest"].as_str(){self.execution_protocol_instance(identity,authority,&workspace,&instance,protocol,cancel).await?}else{self.execution_instance(identity,authority,&workspace,&instance,None,None,cancel).await?};
+            let selector=request["protocol_digest"].as_str().map(|protocol|json!({"protocol_digest":protocol})).unwrap_or_else(||json!({}));
+            let legacy=self.execution_instance(identity,authority,&workspace,&instance,selector,false,cancel).await?;
             let action_id=request["body"]["action_id"].as_str().ok_or_else(invalid)?;
             let mut declaration=legacy["instance"]["manifest"]["execution_contexts"]["actions"][action_id].clone();
             // A newly added CREATE action may not exist in the alias's old
@@ -121,7 +123,7 @@ impl KernelClient {
             // the action declaration; exact old-work selectors already won.
             if declaration.is_null()&&legacy["default_binding"]["execution_context_id"]!=legacy["instance"]["execution_context_id"] {
                 let context=legacy["default_binding"]["execution_context_id"].as_str().ok_or(KernelClientError::InvalidResult)?;
-                let current=self.execution_instance(identity,authority,&workspace,&instance,None,Some(context),cancel).await?;
+                let current=self.execution_instance(identity,authority,&workspace,&instance,json!({"execution_context_id":context}),false,cancel).await?;
                 declaration=current["instance"]["manifest"]["execution_contexts"]["actions"][action_id].clone();
             }
             match declaration["kind"].as_str(){
