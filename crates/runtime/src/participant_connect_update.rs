@@ -849,7 +849,10 @@ mod process_tests {
             panic!("synthetic original runtime did not start");
         }
         fn cli(&self, mode: &str) -> Value {
-            let result = Command::new(&self.binary)
+            self.cli_using(&self.binary, mode)
+        }
+        fn cli_using(&self, binary: &Path, mode: &str) -> Value {
+            let result = Command::new(binary)
                 .arg("connect")
                 .arg("--local")
                 .arg(self.root.path().join("registry"))
@@ -1292,6 +1295,19 @@ mod process_tests {
             let launch_before = SecureStateStore::read_snapshot(&launch_path, 65536).unwrap();
             let before = observation(&original).await.unwrap();
             let apply = || if shared { fixture.cli_shared(&fixture.previous) } else { fixture.cli("apply") };
+            if let Some(path) = std::env::var_os("PEERWORK_UPDATE_STARTING_BASELINE_BINARY") {
+                let baseline = PathBuf::from(path);
+                let invoke = |mode| if shared {
+                    fixture.cli_shared_command(&baseline, mode, &fixture.previous)
+                } else {
+                    fixture.cli_using(&baseline, mode)
+                };
+                let blocked = invoke("apply");
+                assert_eq!(blocked["error"]["code"], "UPDATE_RESUME_ORIGINAL_ARTIFACT_AND_SELECTION", "{blocked}");
+                let rejected = invoke("reconcile");
+                assert_eq!(rejected["error"]["code"], "UPDATE_STOPPING_TRANSACTION_REQUIRED", "{rejected}");
+                assert_eq!(read_update(), before_update);
+            }
             let blocked = apply();
             assert_eq!(blocked["error"]["code"], "UPDATE_RESUME_ORIGINAL_ARTIFACT_AND_SELECTION", "{blocked}");
             assert_eq!(blocked["error"]["details"]["phase"], "STARTING");
