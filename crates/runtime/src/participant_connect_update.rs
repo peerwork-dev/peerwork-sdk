@@ -14,12 +14,6 @@ enum Phase {
     RuntimeReady,
     Complete,
     Reconciled,
-    StartingReconciled,
-}
-impl Phase {
-    fn reconciled(&self) -> bool {
-        matches!(self, Self::Reconciled | Self::StartingReconciled)
-    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,7 +51,7 @@ pub(super) fn startup_update(connect: &Connect, participant: &str) -> Result<Opt
     if !path.exists() { return Ok(None); }
     let update: Update = serde_json::from_slice(&SecureStateStore::read_snapshot(&path, 2 * 1024 * 1024)
         .map_err(|_| local("UPDATE_STATE_UNAVAILABLE"))?).map_err(|_| local("UPDATE_STATE_INVALID"))?;
-    if update.phase == Phase::Complete || update.phase.reconciled() { return Ok(None); }
+    if matches!(update.phase, Phase::Complete | Phase::Reconciled) { return Ok(None); }
     if !update.required_features.iter().any(|f| f == "automatic-runtime-startup-v1") {
         return Err(local("UPDATE_RUNTIME_UPGRADE_REQUIRED"));
     }
@@ -163,7 +157,7 @@ use crate::runtime_startup::{Launcher, Policy};
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-enum SharedPhase { Stopping, Starting, RollingBack, RolledBack, Complete, Reconciled, StoppingReconciled, StartingReconciled }
+enum SharedPhase { Stopping, Starting, RollingBack, RolledBack, Complete, Reconciled, StoppingReconciled }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -233,7 +227,7 @@ fn running_release(status: &Value) -> Result<(&str, [u64; 3])> {
         .ok_or_else(|| local("UPDATE_RECOVERED_RUNTIME_UNCONFIRMED"))
 }
 
-fn reconciled_update(state: &str, phase: &str, version: &str) -> Value {
+fn reconciled_update(state: &str, phase: Option<&str>, version: &str) -> Value {
     json!({"state":state,"previous_phase":phase,"runtime_version":version,
         "runtime_restarted":false,"original_operations":"PRESERVED","current_clients":"PRESERVED",
         "current_receiving_bindings":"PRESERVED","startup_intent":"PRESERVED",
@@ -299,16 +293,17 @@ impl Connect {
             let wire = store.read_exact().map_err(|_| local("UPDATE_STATE_UNAVAILABLE"))?
                 .ok_or_else(|| local("UPDATE_INTERRUPTED_TRANSACTION_REQUIRED"))?;
             let mut update: SharedUpdate = serde_json::from_slice(&wire).map_err(|_| local("UPDATE_STATE_INVALID"))?;
-            let (previous_phase, settled) = match update.phase {
-                SharedPhase::Stopping | SharedPhase::StoppingReconciled => ("STOPPING", SharedPhase::StoppingReconciled),
-                SharedPhase::Starting | SharedPhase::StartingReconciled => ("STARTING", SharedPhase::StartingReconciled),
+            let previous_phase = match update.phase {
+                SharedPhase::Stopping => Some("STOPPING"),
+                SharedPhase::Starting => Some("STARTING"),
+                SharedPhase::StoppingReconciled => None,
                 _ => return Err(local("UPDATE_INTERRUPTED_TRANSACTION_REQUIRED")),
             };
             let current = self.runtime_for_source(&handle, selection).await?;
             update.original.same_runtime_storage(&current)?;
             let status = observation(&current).await?;
             let (version, running) = running_release(&status)?;
-            if update.phase != settled {
+            if previous_phase.is_some() {
                 // Historical direct launches have no recorded PID. Before
                 // STARTING, a different version is evidence that stop completed.
                 // STARTING is itself written only after the old writer released.
@@ -321,7 +316,8 @@ impl Connect {
                 {
                     return Err(local("UPDATE_RECOVERED_RUNTIME_UNCONFIRMED"));
                 }
-                update.phase = settled;
+                // Reuse the terminal checkpoint understood by older frontends.
+                update.phase = SharedPhase::StoppingReconciled;
                 save_shared(&store, &update)?;
             }
             return Ok(reconciled_update("SHARED_RUNTIME_UPDATE_RECONCILED", previous_phase, version));
@@ -339,17 +335,18 @@ impl Connect {
         {
             return Err(local("UPDATE_INTERRUPTED_TRANSACTION_REQUIRED"));
         }
-        let (previous_phase, settled) = match update.phase {
-            Phase::Stopping | Phase::Reconciled => ("STOPPING", Phase::Reconciled),
-            Phase::Starting | Phase::StartingReconciled => ("STARTING", Phase::StartingReconciled),
+        let previous_phase = match update.phase {
+            Phase::Stopping => Some("STOPPING"),
+            Phase::Starting => Some("STARTING"),
+            Phase::Reconciled => None,
             _ => return Err(local("UPDATE_INTERRUPTED_TRANSACTION_REQUIRED")),
         };
         update.original.same_runtime_storage(&current)?;
         let status = observation(&current).await?;
         let (version, _) = running_release(&status)?;
-        if update.phase != settled {
+        if previous_phase.is_some() {
             update.original.verify_recovered_owned_process(&current)?;
-            update.phase = settled;
+            update.phase = Phase::Reconciled;
             save(&store, &update)?;
         }
         Ok(reconciled_update("OWNED_RUNTIME_UPDATE_RECONCILED", previous_phase, version))
@@ -379,7 +376,7 @@ impl Connect {
             .map(|wire| serde_json::from_slice::<SharedUpdate>(&wire).map_err(|_| local("UPDATE_STATE_INVALID")))
             .transpose()?;
         let mut update = if let Some(saved) = persisted.filter(|saved| match saved.phase {
-            SharedPhase::Reconciled | SharedPhase::StoppingReconciled | SharedPhase::StartingReconciled => false,
+            SharedPhase::Reconciled | SharedPhase::StoppingReconciled => false,
             SharedPhase::Complete | SharedPhase::RolledBack => saved.target == target,
             _ => true,
         }) {
@@ -533,9 +530,9 @@ impl Connect {
             .map_err(|_| local("UPDATE_STATE_UNAVAILABLE"))?
             .map(|wire| serde_json::from_slice(&wire).map_err(|_| local("UPDATE_STATE_INVALID")))
             .transpose()?;
-        let reconciled = previous.as_ref().is_some_and(|update| update.phase.reconciled());
+        let reconciled = previous.as_ref().is_some_and(|update| update.phase == Phase::Reconciled);
         let mut update = match previous {
-            Some(saved) if saved.phase != Phase::Complete && !saved.phase.reconciled() => {
+            Some(saved) if !matches!(saved.phase, Phase::Complete | Phase::Reconciled) => {
                 if saved.format != "peerwork.owned-update.v1"
                     || saved.participant != handle
                     || saved.registration != owned.registration
@@ -1238,6 +1235,7 @@ mod process_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires the native CLI and a previous resident binary"]
     async fn starting_update_reconciles_recovered_runtime_before_new_apply() {
+        let baseline = std::env::var_os("PEERWORK_UPDATE_STARTING_BASELINE_BINARY").map(PathBuf::from);
         for shared in [false, true] {
             let fixture = Fixture::with_host_inventory(true).await;
             let directory = &fixture.config.state_directory;
@@ -1295,12 +1293,11 @@ mod process_tests {
             let launch_before = SecureStateStore::read_snapshot(&launch_path, 65536).unwrap();
             let before = observation(&original).await.unwrap();
             let apply = || if shared { fixture.cli_shared(&fixture.previous) } else { fixture.cli("apply") };
-            if let Some(path) = std::env::var_os("PEERWORK_UPDATE_STARTING_BASELINE_BINARY") {
-                let baseline = PathBuf::from(path);
+            if let Some(baseline) = baseline.as_deref() {
                 let invoke = |mode| if shared {
-                    fixture.cli_shared_command(&baseline, mode, &fixture.previous)
+                    fixture.cli_shared_command(baseline, mode, &fixture.previous)
                 } else {
-                    fixture.cli_using(&baseline, mode)
+                    fixture.cli_using(baseline, mode)
                 };
                 let blocked = invoke("apply");
                 assert_eq!(blocked["error"]["code"], "UPDATE_RESUME_ORIGINAL_ARTIFACT_AND_SELECTION", "{blocked}");
@@ -1319,7 +1316,16 @@ mod process_tests {
             assert_eq!(reconciled["runtime_version"], current_version);
             assert_eq!(reconciled["runtime_restarted"], false);
             let settled = read_update();
-            assert_eq!(reconcile(), reconciled);
+            if let Some(baseline) = baseline.as_deref().filter(|_| !shared) {
+                let inventory = fixture.cli_using(baseline, "status");
+                assert_eq!(inventory["operation"]["phase"], "RECONCILED", "{inventory}");
+                assert_eq!(inventory["runtime"]["loaded_version"], current_version);
+            }
+            let repeated = reconcile();
+            assert_eq!(repeated["state"], expected, "{repeated}");
+            assert_eq!(repeated["runtime_version"], current_version);
+            assert_eq!(repeated["runtime_restarted"], false);
+            assert!(repeated["previous_phase"].is_null());
             assert_eq!(read_update(), settled);
             assert_eq!(SecureStateStore::read_snapshot(&launch_path, 65536).unwrap(), launch_before);
             let after = observation(&original).await.unwrap();
