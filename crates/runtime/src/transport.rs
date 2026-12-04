@@ -543,6 +543,9 @@ impl HttpTransport {
         if prefer_minimal&&signed.proof().action_id()=="structure.instance.resolve" {
             request=request.header("prefer","return=minimal");
         }
+        if matches!(signed.proof().action_id(),"structure.instance.records.read"|"structure.records.read") {
+            request=request.header("accept", format!("{}, application/json", peerwork_core::structure_execution::RECORD_CONTENT_MEDIA_TYPE));
+        }
         let send=self.measured_send(request.body(signed.http_body().to_vec()).send());
         let response=tokio::select!{_=cancel.cancelled()=>return Err(TransportError::Cancelled),result=send=>result.map_err(map_network_error)?};
         let response=read_bounded(response,MAX_COMMAND_RESPONSE_BYTES,cancel).await?;

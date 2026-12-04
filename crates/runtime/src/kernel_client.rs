@@ -371,7 +371,7 @@ impl KernelAcceptedResult {
         let structure_result_json = if structured {
             require_equal(&required_text(&result, "profile")?, peerwork_core::structure_execution::PROFILE)?;
             require_equal(&required_text(&result, "assurance")?, "BACKEND_CURRENT_STATE")?;
-            Some(proof.result_canonical_json().to_owned())
+            Some(proof.read_result_canonical_json().to_owned())
         } else { None };
         Ok(Self {
             command_id: proof.command_id().to_owned(),

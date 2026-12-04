@@ -11,6 +11,7 @@ use ed25519_dalek::{Signature, Verifier};
 use thiserror::Error;
 
 const RECEIPT_TYPE: &str = "peerwork.kernel-receipt.v1+jws";
+const SIGNED_AUTHOR_CONTENT: &str = "SIGNED_AUTHOR_CONTENT_V1";
 
 #[derive(Debug, Clone)]
 pub struct WireReceiptExpectation<'a> {
@@ -34,6 +35,7 @@ pub struct VerifiedCommandResponse {
     protocol_digest: Option<String>,
     result_digest: String,
     result_canonical_json: String,
+    expanded_record_page_json: Option<String>,
     event_sequence: Option<u64>,
     instance_revision: Option<u64>,
     author_proofs: Option<AuthorProofContext>,
@@ -70,6 +72,11 @@ impl VerifiedCommandResponse {
     /// JSON until mapping an audited response DTO.
     pub fn result_canonical_json(&self) -> &str {
         &self.result_canonical_json
+    }
+    /// Verified read view with author-sourced bodies restored for the caller.
+    /// The result digest always describes the original wire representation.
+    pub fn read_result_canonical_json(&self) -> &str {
+        self.expanded_record_page_json.as_deref().unwrap_or(&self.result_canonical_json)
     }
     pub fn event_sequence(&self) -> Option<u64> {
         self.event_sequence
@@ -197,6 +204,7 @@ fn verify_command_response_with_path(
         protocol_digest: expected.protocol_digest.map(str::to_owned),
         result_digest: digest,
         result_canonical_json: canonical,
+        expanded_record_page_json: None,
         event_sequence: sequence,
         instance_revision: revision,
         author_proofs:if ascii_field(&result,"profile").as_deref()==Some(crate::structure_execution::PROFILE){AuthorProofContext::from_container(&result).map_err(|_|VerifyWireReceiptError::Invalid)?}else{None},
@@ -281,7 +289,7 @@ pub fn verify_http_response_for_prepared(
         }).transpose()?
     } else { None };
     let receipt_intent_digest = original.as_ref().map(|author|author.intent_digest()).unwrap_or_else(||prepared.intent_digest());
-    let verified = verify_http_response_with_path(
+    let mut verified = verify_http_response_with_path(
         response_wire,
         &WireReceiptExpectation {
             audience_utf16: prepared.audience_utf16(),
@@ -298,7 +306,24 @@ pub fn verify_http_response_for_prepared(
     if structured && !terminal && command.get("action_id").and_then(WireValue::as_string).as_deref() == Some("structure.operation.get") {
         verify_structure_lookup(result, &command, prepared, receipt_key_id,proofs)?;
     }
-    if structured && !terminal { verify_structure_read_authors(result, &command, prepared,receipt_key_id,proofs)?; crate::communication::verify_read_with_proofs(result,&command,prepared,receipt_key_id,proofs).map_err(|_| VerifyWireReceiptError::Mismatch)?; }
+    if structured && !terminal {
+        let mut record_bodies = Vec::new();
+        verify_structure_read_authors(result, &command, prepared, receipt_key_id, proofs, &mut record_bodies)?;
+        crate::communication::verify_read_with_proofs(result,&command,prepared,receipt_key_id,proofs).map_err(|_| VerifyWireReceiptError::Mismatch)?;
+        if !record_bodies.is_empty() {
+            let mut expanded = result.clone();
+            let WireValue::Object(fields) = &mut expanded else { return Err(VerifyWireReceiptError::Invalid); };
+            let Some((_, WireValue::Array(records))) = fields.iter_mut().find(|(name, _)| name.iter().copied().eq("records".encode_utf16())) else {
+                return Err(VerifyWireReceiptError::Invalid);
+            };
+            for (index, body) in record_bodies {
+                let Some(WireValue::Object(fields)) = records.get_mut(index) else { return Err(VerifyWireReceiptError::Invalid); };
+                let (_, sealed) = fields.iter_mut().find(|(name, _)| name.iter().copied().eq("sealed_content".encode_utf16())).ok_or(VerifyWireReceiptError::Invalid)?;
+                *sealed = body;
+            }
+            verified.expanded_record_page_json = Some(canonical_wire_value(&expanded, result_path).map_err(|_| VerifyWireReceiptError::Invalid)?);
+        }
+    }
     Ok(verified)
 }
 
@@ -392,7 +417,7 @@ fn source_author(source:&WireValue,prepared:&VerifiedPreparedCommand,proofs:Opti
         || author.workspace_id().is_none()&&author.action_id()!="structure.workspace.create" {return Err(VerifyWireReceiptError::Mismatch);}
     Ok(author)
 }
-fn record_author(record:&WireValue,author:&VerifiedStructureAuthorIntent,command:&WireValue,prepared:&VerifiedPreparedCommand)->Result<(),VerifyWireReceiptError>{
+fn record_author(record:&WireValue,author:&VerifiedStructureAuthorIntent,command:&WireValue,prepared:&VerifiedPreparedCommand)->Result<Option<WireValue>,VerifyWireReceiptError>{
     let invalid=||VerifyWireReceiptError::Mismatch;
     let source=record.get("source").ok_or_else(invalid)?;
     let query=command.get("body").ok_or_else(invalid)?;
@@ -437,10 +462,17 @@ fn record_author(record:&WireValue,author:&VerifiedStructureAuthorIntent,command
         }
     }
     let actual=record.get("sealed_content").ok_or_else(invalid)?;
+    if actual.as_utf16().is_some_and(|value| value.iter().copied().eq(SIGNED_AUTHOR_CONTENT.encode_utf16())) {
+        if !matches!(prepared.action_id(), "structure.instance.records.read" | "structure.records.read") {
+            return Err(invalid());
+        }
+        let body = expected.filter(|value| matches!(value, WireValue::Object(_))).ok_or_else(invalid)?;
+        return Ok(Some(body.clone()));
+    }
     if let Some(expected)=expected {
         if canonical_wire_value(expected,Path::KERNEL).map_err(|_|invalid())?!=canonical_wire_value(actual,Path::KERNEL).map_err(|_|invalid())? {return Err(invalid());}
     }else if !matches!(actual,WireValue::Null){return Err(invalid());}
-    Ok(())
+    Ok(None)
 }
 fn execution_context(value:Option<&WireValue>,instance:&WireValue)->Result<String,VerifyWireReceiptError>{
     let selected=value.unwrap_or(instance).as_string().filter(|s|valid_token(s)).ok_or(VerifyWireReceiptError::Mismatch)?;Ok(selected)
@@ -674,7 +706,7 @@ fn verify_presence_reset(result: &WireValue, command: &WireValue, prepared: &Ver
     Ok(())
 }
 
-fn verify_structure_read_authors(result:&WireValue,command:&WireValue,prepared:&VerifiedPreparedCommand,key:&str,proofs:Option<&AuthorProofContext>)->Result<(),VerifyWireReceiptError>{
+fn verify_structure_read_authors(result:&WireValue,command:&WireValue,prepared:&VerifiedPreparedCommand,key:&str,proofs:Option<&AuthorProofContext>,record_bodies:&mut Vec<(usize,WireValue)>)->Result<(),VerifyWireReceiptError>{
     let invalid=||VerifyWireReceiptError::Mismatch;
     match prepared.action_id(){
         "structure.record.relations.read"=>{
@@ -724,7 +756,7 @@ fn verify_structure_read_authors(result:&WireValue,command:&WireValue,prepared:&
             let metadata=result.get("source").ok_or_else(invalid)?;
             let mut source=Vec::new();for field in ["actor_id","command_id","intent_digest"]{source.push((field.encode_utf16().collect(),metadata.get(field).cloned().ok_or_else(invalid)?));}
             source.push(("author_intent".encode_utf16().collect(),result.get("author_intent").cloned().ok_or_else(invalid)?));
-            record_author(result,&source_author(&WireValue::Object(source),prepared,proofs)?,command,prepared)
+            record_author(result,&source_author(&WireValue::Object(source),prepared,proofs)?,command,prepared).map(|_|())
         }
         "structure.grant.get"=>verify_structure_grant(result,command,prepared,proofs),
         action @ ("structure.records.read"|"structure.instance.records.read"|"structure.events.read")=>{
@@ -756,11 +788,13 @@ fn verify_structure_read_authors(result:&WireValue,command:&WireValue,prepared:&
                 authors.insert(name,author);
             }
             let mut used=std::collections::BTreeSet::new();
-            for item in items{
+            for (index,item) in items.iter().enumerate(){
                 let source_key=ascii_field(item,"source_key").ok_or_else(invalid)?;
                 used.insert(source_key.clone());
                 if let Some(author)=authors.get(&source_key){
-                    if action!="structure.events.read" {record_author(item,author,command,prepared)?;}else{event_author(item,author,command)?;}
+                    if action!="structure.events.read" {
+                        if let Some(body)=record_author(item,author,command,prepared)? {record_bodies.push((index,body));}
+                    }else{event_author(item,author,command)?;}
                 }else{
                     let event=observations.get(&source_key).ok_or_else(invalid)?;
                     for field in ["actor_id","kind","instance_id","execution_context_id","protocol_digest"]{if item.get(field)!=event.get(field){return Err(invalid())}}
