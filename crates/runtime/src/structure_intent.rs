@@ -34,6 +34,20 @@ fn prefers_instance_routing(request: &WireValue) -> bool {
     request.get("action").and_then(WireValue::as_string).as_deref()==Some("structure.instance.resolve")
         && request.get("body").and_then(|body|body.get("view")).and_then(WireValue::as_string).as_deref()==Some("ROUTING")
 }
+fn record_page_key(signed: &SignedPreparedCommand, receipt_key: &str) -> Option<[u8; 32]> {
+    if !peerwork_core::structure_execution::is_record_page_read(signed.proof().action_id()) {
+        return None;
+    }
+    let mut command = parse_wire_json_bounded(signed.proof().command_canonical_json().as_bytes(),40,180_000).ok()?;
+    if command.get("body")?.get("cursor").is_some_and(|cursor| !matches!(cursor, WireValue::Null)) {
+        return None;
+    }
+    let WireValue::Object(fields) = &mut command else { return None; };
+    fields.retain(|(key, _)| !["command_id", "issued_at", "expires_at"].iter()
+        .any(|name| key.iter().copied().eq(name.encode_utf16())));
+    let key = canonical_wire_value(&command, CanonicalPath::STRUCTURED).ok()?;
+    Some(sha256(format!("{receipt_key}:{key}").as_bytes()))
+}
 fn set(value: &mut WireValue, key: &str, field: WireValue) {
     let WireValue::Object(fields) = value else { unreachable!("constructed object"); };
     let name: Vec<u16> = key.encode_utf16().collect();
@@ -693,20 +707,31 @@ impl KernelClient {
     /// growing archive of pages/events in the local mutation outbox. Explicit
     /// caller IDs/keys retain the durable historical-query behavior.
     pub(super) async fn submit_structure_read(&self,signed:&SignedPreparedCommand,cancel:&CancellationToken,prefer_minimal:bool)->Result<KernelAcceptedResult,KernelClientError>{
+        let receipt_key=self.discovery.receipt_public_key();
+        let page_key=record_page_key(signed,receipt_key);
+        let page=page_key.and_then(|key| self.transport.verified_record_page(key));
         let response=if peerwork_core::structure_execution::operation_kind(signed.proof().action_id())==Some(peerwork_core::structure_execution::StructureOperationKind::Read){
-            self.transport.post_structure_read(signed,cancel,prefer_minimal).await?
+            self.transport.post_structure_read(signed,cancel,prefer_minimal,page.as_ref().map(|page|page.validator.as_str())).await?
         }else{
             let prefer_lease_only=prefer_minimal&&signed.proof().action_id()=="structure.mailbox.pulse";
             self.transport.post_exact_with_preference(signed.proof().path(),signed.http_body().to_vec(),cancel,prefer_lease_only).await?
         };
-        let proof=verify_http_response_for_prepared(&response.wire,signed.proof(),self.discovery.receipt_public_key());
+        let proof=peerwork_core::receipt_wire::verify_http_response_with_record_page(
+            &response.wire,signed.proof(),receipt_key,
+            page.as_ref().filter(|_|response.status==200).map(|page|page.result.as_ref()));
         if !(200..300).contains(&response.status)&&proof.is_err(){
             let has_receipt=parse_wire_json_bounded(&response.wire,33,1024*1024).is_ok_and(|v|v.get("receipt").is_some());
             if has_receipt{return Err(JournalError::InvalidReceipt.into());}
             return Err(classify_http_rejection(response.status,&response.wire));
         }
         let proof=proof.map_err(|_|KernelClientError::Store(JournalError::InvalidReceipt))?;
-        KernelAcceptedResult::from_verified(proof,signed.proof(),None)
+        let raw=page_key.filter(|_| response.status==200 && page.as_ref().is_none_or(|page| page.result.as_ref()!=proof.result_canonical_json()))
+            .map(|key|(key,proof.result_canonical_json().to_owned()));
+        let result=KernelAcceptedResult::from_verified(proof,signed.proof(),None)?;
+        if let Some((key,raw))=raw.filter(|_|result.outcome_state()=="ACCEPTED"){
+            self.transport.remember_record_page(key,&raw);
+        }
+        Ok(result)
     }
 
     async fn drive_structure_intent(

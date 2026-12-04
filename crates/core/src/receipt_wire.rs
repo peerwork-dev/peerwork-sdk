@@ -228,18 +228,25 @@ pub(crate) fn verify_http_response_with_path(
 ) -> Result<VerifiedCommandResponse, VerifyWireReceiptError> {
     let response = parse_wire_json_bounded(response_wire, result_path.kernel_bounds().unwrap().0 + 1, 32 * 1024 * 1024)
         .map_err(|_| VerifyWireReceiptError::Invalid)?;
+    let result = response.get("result").ok_or(VerifyWireReceiptError::Invalid)?;
+    verify_parsed_http_response(&response, result, expected, result_path)
+}
+
+fn verify_parsed_http_response(
+    response: &WireValue,
+    result: &WireValue,
+    expected: &WireReceiptExpectation<'_>,
+    result_path: Path,
+) -> Result<VerifiedCommandResponse, VerifyWireReceiptError> {
     if response.object_len() != Some(3)
         || !["command_id", "receipt", "result"]
             .iter()
             .all(|field| response.get(field).is_some())
-        || ascii_field(&response, "command_id").as_deref() != Some(expected.command_id)
+        || ascii_field(response, "command_id").as_deref() != Some(expected.command_id)
     {
         return Err(VerifyWireReceiptError::Invalid);
     }
-    let jws = ascii_field(&response, "receipt").ok_or(VerifyWireReceiptError::Invalid)?;
-    let result = response
-        .get("result")
-        .ok_or(VerifyWireReceiptError::Invalid)?;
+    let jws = ascii_field(response, "receipt").ok_or(VerifyWireReceiptError::Invalid)?;
     let result_wire =
         canonical_wire_value(result, result_path).map_err(|_| VerifyWireReceiptError::Invalid)?;
     verify_command_response_with_path(&jws, result_wire.as_bytes(), expected, result_path)
@@ -251,6 +258,17 @@ pub fn verify_http_response_for_prepared(
     response_wire: &[u8],
     prepared: &VerifiedPreparedCommand,
     receipt_key_id: &str,
+) -> Result<VerifiedCommandResponse, VerifyWireReceiptError> {
+    verify_http_response_with_record_page(response_wire, prepared, receipt_key_id, None)
+}
+
+/// Verify a freshly signed record response, with its exact cached result bytes
+/// when the service omits a result already held by this client.
+pub fn verify_http_response_with_record_page(
+    response_wire: &[u8],
+    prepared: &VerifiedPreparedCommand,
+    receipt_key_id: &str,
+    cached_page: Option<&str>,
 ) -> Result<VerifiedCommandResponse, VerifyWireReceiptError> {
     let command = parse_wire_json_bounded(prepared.command_canonical_json().as_bytes(), 40, 180_000)
         .map_err(|_| VerifyWireReceiptError::Invalid)?;
@@ -264,6 +282,20 @@ pub fn verify_http_response_for_prepared(
     let result = response
         .get("result")
         .ok_or(VerifyWireReceiptError::Invalid)?;
+    let restored;
+    let result = if matches!(result, WireValue::Null)
+        && crate::structure_execution::is_record_page_read(prepared.action_id())
+    {
+        let page = cached_page.ok_or(VerifyWireReceiptError::Invalid)?;
+        if page.len() > 1024 * 1024 {
+            return Err(VerifyWireReceiptError::Invalid);
+        }
+        restored = parse_wire_json_bounded(page.as_bytes(), result_path.kernel_bounds().unwrap().0, 32 * 1024 * 1024)
+            .map_err(|_| VerifyWireReceiptError::Invalid)?;
+        &restored
+    } else {
+        result
+    };
     if structured && (result.get("profile").and_then(WireValue::as_string).as_deref() != Some(crate::structure_execution::PROFILE)
         || result.get("assurance").and_then(WireValue::as_string).as_deref() != Some("BACKEND_CURRENT_STATE")) {
         return Err(VerifyWireReceiptError::Mismatch);
@@ -289,8 +321,9 @@ pub fn verify_http_response_for_prepared(
         }).transpose()?
     } else { None };
     let receipt_intent_digest = original.as_ref().map(|author|author.intent_digest()).unwrap_or_else(||prepared.intent_digest());
-    let mut verified = verify_http_response_with_path(
-        response_wire,
+    let mut verified = verify_parsed_http_response(
+        &response,
+        result,
         &WireReceiptExpectation {
             audience_utf16: prepared.audience_utf16(),
             receipt_key_id,

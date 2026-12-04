@@ -3,6 +3,10 @@
 
 pub const PROFILE: &str = "backend-structure-v1";
 pub const RECORD_CONTENT_MEDIA_TYPE: &str = "application/vnd.peerwork.record-content-source.v1+json";
+pub const RECORD_PAGE_VALIDATOR: &str = "application/json; pw-page=";
+pub fn is_record_page_read(action: &str) -> bool {
+    matches!(action, "structure.instance.records.read" | "structure.records.read")
+}
 pub const PROTOCOL_UPGRADE_FEATURE: &str = "protocol-instance-upgrade-v1";
 pub const ACTION_REVISION_DIAGNOSTICS_FEATURE: &str = "action-revision-diagnostics-v1";
 pub const ACTION_RECORD_CONCURRENCY_FEATURE: &str = "action-record-concurrency-v1";

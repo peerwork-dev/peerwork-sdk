@@ -233,6 +233,19 @@ fn cross_generation_pages_events_and_upgrade_grants_verify_original_signed_sourc
     let page=json!({"profile":PROFILE,"assurance":"BACKEND_CURRENT_STATE","workspace_id":query["workspace_id"],"protocol_digest":null,"records":[record],"sources":{(source_key.clone()):source},"next_cursor":null});
     let check=|value:&Value|verify_http_response_for_prepared(&receipt(&service,&query,selected.proof().intent_digest(),value),selected.proof(),&kid);
     check(&page).unwrap();
+    let mut refresh=query.clone();
+    refresh["command_id"]=json!(key_id(&[71;32]));
+    let fresh=prepare(&refresh,&reader);
+    let mut conditional:Value=serde_json::from_slice(&receipt(&service,&refresh,fresh.proof().intent_digest(),&page)).unwrap();
+    conditional["result"]=Value::Null;
+    let wire=serde_json::to_vec(&conditional).unwrap();
+    let cached=canonical(&page,Path::STRUCTURED).unwrap();
+    let verify_cached=peerwork_core::receipt_wire::verify_http_response_with_record_page;
+    assert_eq!(verify_cached(&wire,fresh.proof(),&kid,Some(&cached)).unwrap().command_id(),fresh.proof().command_id());
+    assert!(verify_cached(&wire,selected.proof(),&kid,Some(&cached)).is_err());
+    assert!(verify_cached(&wire,fresh.proof(),&kid,None).is_err());
+    let mut wrong=page.clone();wrong["records"][0]["structure"]=json!({"value":"different"});
+    assert!(verify_cached(&wire,fresh.proof(),&kid,Some(&canonical(&wrong,Path::STRUCTURED).unwrap())).is_err());
     for(field,value)in[("execution_context_id",json!(instance)),("protocol_digest",json!("a".repeat(64))),("sealed_content",json!({"ciphertext":"invented"}))]{let mut changed=page.clone();changed["records"][0][field]=value;assert!(check(&changed).is_err(),"cross-generation row {field}");}
     let mut events=command(&reader,"structure.events.read");events["body"]=json!({"profile":PROFILE,"execution_context_id":context});let event_query=prepare(&events,&reader);let event_key=sha256_hex(serde_json::to_string(&json!([business["actor_id"],business["workspace_id"],business["command_id"]])).unwrap().as_bytes());
     let event_page=json!({"profile":PROFILE,"assurance":"BACKEND_CURRENT_STATE","workspace_id":events["workspace_id"],"protocol_digest":events["protocol_digest"],"events":[{"actor_id":business["actor_id"],"instance_id":instance,"protocol_digest":business["protocol_digest"],"execution_context_id":context,"summary":{"action_id":"structure.action"},"source_key":event_key}],"sources":{(event_key.clone()):source}});

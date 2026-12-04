@@ -7,6 +7,11 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use std::sync::{Arc,atomic::{AtomicU64,Ordering}};
 
+pub(crate) struct VerifiedRecordPage {
+    pub(crate) validator: String,
+    pub(crate) result: Arc<str>,
+}
+
 #[derive(Default)]
 struct TransportMetrics{requests:AtomicU64,discovery:AtomicU64,context:AtomicU64,elapsed_us:AtomicU64,phases:[PhaseMetric;12],send_phases:[PhaseMetric;12]}
 
@@ -170,6 +175,7 @@ pub struct HttpTransport {
     header_timeout: Duration,
     metrics:Arc<TransportMetrics>,
     context_cache:Arc<std::sync::Mutex<Option<(String,peerwork_core::structure_context::VerifiedStructureContext,Instant,Instant)>>>,
+    record_page: Arc<std::sync::Mutex<Option<([u8; 32], Arc<VerifiedRecordPage>)>>>,
     pub(crate) context_refresh: Arc<tokio::sync::Mutex<()>>,
     migration_source_clock:std::sync::Arc<std::sync::Mutex<Option<(u64,Instant)>>>,
     #[cfg(test)]
@@ -326,6 +332,7 @@ impl HttpTransport {
             header_timeout: config.timeout,
             metrics:Default::default(),
             context_cache:Default::default(),
+            record_page:Default::default(),
             context_refresh: Default::default(),
             migration_source_clock:Default::default(),
             #[cfg(test)]
@@ -533,7 +540,7 @@ impl HttpTransport {
     /// A typed, non-mutating structure read cannot leave an uncertain business
     /// submission. Preserve timeout/network/cancellation causes instead of
     /// classifying every failed HTTP POST as SubmittedUncertain.
-    pub(crate) async fn post_structure_read(&self,signed:&peerwork_core::prepared_command::SignedPreparedCommand,cancel:&CancellationToken,prefer_minimal:bool)->Result<ExactHttpResponse,TransportError> {
+    pub(crate) async fn post_structure_read(&self,signed:&peerwork_core::prepared_command::SignedPreparedCommand,cancel:&CancellationToken,prefer_minimal:bool, page_validator:Option<&str>)->Result<ExactHttpResponse,TransportError> {
         if peerwork_core::structure_execution::operation_kind(signed.proof().action_id())!=Some(peerwork_core::structure_execution::StructureOperationKind::Read)
             || !valid_command_path(signed.proof().path()) || signed.http_body().is_empty() || signed.http_body().len()>262_144 {
             return Err(TransportError::InvalidOrigin);
@@ -543,8 +550,13 @@ impl HttpTransport {
         if prefer_minimal&&signed.proof().action_id()=="structure.instance.resolve" {
             request=request.header("prefer","return=minimal");
         }
-        if matches!(signed.proof().action_id(),"structure.instance.records.read"|"structure.records.read") {
-            request=request.header("accept", format!("{}, application/json", peerwork_core::structure_execution::RECORD_CONTENT_MEDIA_TYPE));
+        if peerwork_core::structure_execution::is_record_page_read(signed.proof().action_id()) {
+            use peerwork_core::structure_execution::{RECORD_CONTENT_MEDIA_TYPE, RECORD_PAGE_VALIDATOR};
+            let accept=match page_validator {
+                Some(validator)=>format!("{RECORD_CONTENT_MEDIA_TYPE}, {RECORD_PAGE_VALIDATOR}{validator}"),
+                None=>format!("{RECORD_CONTENT_MEDIA_TYPE}, application/json"),
+            };
+            request=request.header("accept", accept);
         }
         let send=self.measured_send(request.body(signed.http_body().to_vec()).send());
         let response=tokio::select!{_=cancel.cancelled()=>return Err(TransportError::Cancelled),result=send=>result.map_err(map_network_error)?};
@@ -552,6 +564,20 @@ impl HttpTransport {
         #[cfg(test)]
         if TEST_DROP_NEXT_SECURE_POST_RESPONSE.swap(false,std::sync::atomic::Ordering::SeqCst){return Err(TransportError::Network);}
         Ok(response)
+    }
+
+    pub(crate) fn verified_record_page(&self, key: [u8; 32]) -> Option<Arc<VerifiedRecordPage>> {
+        self.record_page.lock().ok()?.as_ref().filter(|(saved, _)| *saved == key).map(|(_, page)| page.clone())
+    }
+
+    pub(crate) fn remember_record_page(&self, key: [u8; 32], result: &str) {
+        if result.len() > 1024 * 1024 {
+            return;
+        }
+        if let Ok(mut slot) = self.record_page.lock() {
+            let validator = peerwork_core::crypto::base64url(&peerwork_core::crypto::sha256(result.as_bytes()));
+            *slot = Some((key, Arc::new(VerifiedRecordPage { validator, result: Arc::from(result) })));
+        }
     }
 
     /// Internal primitive only. The caller must first bind a core-authenticated
