@@ -311,7 +311,10 @@ impl HttpTransport {
             roots.push(Certificate::from_pem(&pem).map_err(|_| TransportError::InvalidTrust)?);
         }
         let builder = || {
-            let mut builder = Client::builder().redirect(Policy::none()).no_proxy();
+            let mut builder = Client::builder()
+                .user_agent(concat!("peerwork-sdk/", env!("CARGO_PKG_VERSION")))
+                .redirect(Policy::none())
+                .no_proxy();
             if let Some(proxy) = &proxy {
                 builder = builder.proxy(proxy.clone());
             }
