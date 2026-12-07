@@ -1,11 +1,23 @@
 //! Exact-byte HTTP transport. Sending a command requires a separate verified
 //! prepared-command proof and durable journal binding before this is exposed.
 
+use std::collections::VecDeque;
 use reqwest::{redirect::Policy, Certificate, Client, Proxy, Url};
 use std::time::{Duration,Instant};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use std::sync::{Arc,atomic::{AtomicU64,Ordering}};
+
+const MAX_VERIFIED_RECORD_PAGES: usize = 8;
+const MAX_VERIFIED_RECORD_AUTHORS: usize = 24;
+const MAX_RECORD_CACHE_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Default)]
+struct RecordReadCache {
+    pages: VecDeque<([u8; 32], Arc<VerifiedRecordPage>)>,
+    author_scope: Option<[u8; 32]>,
+    authors: VecDeque<(String, Arc<str>)>,
+}
 
 pub(crate) struct VerifiedRecordPage {
     pub(crate) validator: String,
@@ -175,7 +187,7 @@ pub struct HttpTransport {
     header_timeout: Duration,
     metrics:Arc<TransportMetrics>,
     context_cache:Arc<std::sync::Mutex<Option<(String,peerwork_core::structure_context::VerifiedStructureContext,Instant,Instant)>>>,
-    record_page: Arc<std::sync::Mutex<Option<([u8; 32], Arc<VerifiedRecordPage>)>>>,
+    record_page: Arc<std::sync::Mutex<RecordReadCache>>,
     pub(crate) context_refresh: Arc<tokio::sync::Mutex<()>>,
     migration_source_clock:std::sync::Arc<std::sync::Mutex<Option<(u64,Instant)>>>,
     #[cfg(test)]
@@ -543,7 +555,7 @@ impl HttpTransport {
     /// A typed, non-mutating structure read cannot leave an uncertain business
     /// submission. Preserve timeout/network/cancellation causes instead of
     /// classifying every failed HTTP POST as SubmittedUncertain.
-    pub(crate) async fn post_structure_read(&self,signed:&peerwork_core::prepared_command::SignedPreparedCommand,cancel:&CancellationToken,prefer_minimal:bool, page_validator:Option<&str>)->Result<ExactHttpResponse,TransportError> {
+    pub(crate) async fn post_structure_read(&self,signed:&peerwork_core::prepared_command::SignedPreparedCommand,cancel:&CancellationToken,prefer_minimal:bool, page_validator:Option<&str>,known_authors:&[(String, Arc<str>)])->Result<ExactHttpResponse,TransportError> {
         if peerwork_core::structure_execution::operation_kind(signed.proof().action_id())!=Some(peerwork_core::structure_execution::StructureOperationKind::Read)
             || !valid_command_path(signed.proof().path()) || signed.http_body().is_empty() || signed.http_body().len()>262_144 {
             return Err(TransportError::InvalidOrigin);
@@ -555,10 +567,15 @@ impl HttpTransport {
         }
         if peerwork_core::structure_execution::is_record_page_read(signed.proof().action_id()) {
             use peerwork_core::structure_execution::{RECORD_CONTENT_MEDIA_TYPE, RECORD_PAGE_VALIDATOR};
-            let accept=match page_validator {
+            let mut accept=match page_validator {
                 Some(validator)=>format!("{RECORD_CONTENT_MEDIA_TYPE}, {RECORD_PAGE_VALIDATOR}{validator}"),
                 None=>format!("{RECORD_CONTENT_MEDIA_TYPE}, application/json"),
             };
+            if !known_authors.is_empty() {
+                let inventory=known_authors.iter().map(|(id,_)| id.as_str()).collect::<Vec<_>>().join(".");
+                accept.push_str(", application/json; pw-record-authors=");
+                accept.push_str(&inventory);
+            }
             request=request.header("accept", accept);
         }
         let send=self.measured_send(request.body(signed.http_body().to_vec()).send());
@@ -570,16 +587,47 @@ impl HttpTransport {
     }
 
     pub(crate) fn verified_record_page(&self, key: [u8; 32]) -> Option<Arc<VerifiedRecordPage>> {
-        self.record_page.lock().ok()?.as_ref().filter(|(saved, _)| *saved == key).map(|(_, page)| page.clone())
+        let mut cache = self.record_page.lock().ok()?;
+        let index = cache.pages.iter().position(|(saved, _)| *saved == key)?;
+        let entry = cache.pages.remove(index)?;
+        let page = entry.1.clone();
+        cache.pages.push_back(entry);
+        Some(page)
     }
 
-    pub(crate) fn remember_record_page(&self, key: [u8; 32], result: &str) {
-        if result.len() > 1024 * 1024 {
-            return;
-        }
-        if let Ok(mut slot) = self.record_page.lock() {
+    pub(crate) fn verified_record_authors(&self, scope: [u8; 32]) -> Vec<(String, Arc<str>)> {
+        self.record_page.lock().ok().filter(|cache| cache.author_scope == Some(scope))
+            .map(|cache| cache.authors.iter().cloned().collect()).unwrap_or_default()
+    }
+
+    pub(crate) fn remember_record_page(&self, key: [u8; 32], scope: [u8; 32], result: &str) {
+        if result.len() > 1024 * 1024 { return; }
+        let value = peerwork_core::wire_json::parse_wire_json_bounded(result.as_bytes(), 40, 1024 * 1024);
+        if let Ok(mut cache) = self.record_page.lock() {
             let validator = peerwork_core::crypto::base64url(&peerwork_core::crypto::sha256(result.as_bytes()));
-            *slot = Some((key, Arc::new(VerifiedRecordPage { validator, result: Arc::from(result) })));
+            cache.pages.retain(|(saved, _)| saved != &key);
+            cache.pages.push_back((key, Arc::new(VerifiedRecordPage { validator, result: Arc::from(result) })));
+            while cache.pages.len() > MAX_VERIFIED_RECORD_PAGES
+                || cache.pages.iter().map(|(_,page)| page.result.len()).sum::<usize>() > MAX_RECORD_CACHE_BYTES {
+                cache.pages.pop_front();
+            }
+            if cache.author_scope != Some(scope) {
+                cache.author_scope = Some(scope);
+                cache.authors.clear();
+            }
+            let Ok(value) = value else { return; };
+            let Some(peerwork_core::wire_json::WireValue::Object(sources)) = value.get("sources") else { return; };
+            for (_, source) in sources {
+                let (Some(digest), Some(wire)) = (source.get("intent_digest").and_then(|v| v.as_string()),
+                    source.get("author_intent").and_then(|v| v.as_string())) else { continue; };
+                if wire.len() < 1024 || digest != peerwork_core::crypto::sha256_hex(wire.as_bytes()) { continue; }
+                cache.authors.retain(|(saved, _)| saved != &digest);
+                cache.authors.push_back((digest, Arc::from(wire)));
+                while cache.authors.len() > MAX_VERIFIED_RECORD_AUTHORS
+                    || cache.authors.iter().map(|(_,wire)| wire.len()).sum::<usize>() > MAX_RECORD_CACHE_BYTES {
+                    cache.authors.pop_front();
+                }
+            }
         }
     }
 

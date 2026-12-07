@@ -270,6 +270,16 @@ pub fn verify_http_response_with_record_page(
     receipt_key_id: &str,
     cached_page: Option<&str>,
 ) -> Result<VerifiedCommandResponse, VerifyWireReceiptError> {
+    verify_http_response_with_record_objects(response_wire, prepared, receipt_key_id, cached_page, &[])
+}
+
+pub fn verify_http_response_with_record_objects(
+    response_wire: &[u8],
+    prepared: &VerifiedPreparedCommand,
+    receipt_key_id: &str,
+    cached_page: Option<&str>,
+    known_authors: &[(String, std::sync::Arc<str>)],
+) -> Result<VerifiedCommandResponse, VerifyWireReceiptError> {
     let command = parse_wire_json_bounded(prepared.command_canonical_json().as_bytes(), 40, 180_000)
         .map_err(|_| VerifyWireReceiptError::Invalid)?;
     let structured = command.get("action_id").and_then(WireValue::as_string)
@@ -292,6 +302,11 @@ pub fn verify_http_response_with_record_page(
         }
         restored = parse_wire_json_bounded(page.as_bytes(), result_path.kernel_bounds().unwrap().0, 32 * 1024 * 1024)
             .map_err(|_| VerifyWireReceiptError::Invalid)?;
+        &restored
+    } else if !known_authors.is_empty() && crate::structure_execution::is_record_page_read(prepared.action_id())
+        && matches!(result.get("sources"), Some(WireValue::Object(sources))
+            if sources.iter().any(|(_,source)| matches!(source.get("author_intent"),Some(WireValue::Null)))) {
+        restored=restore_record_authors(result, known_authors)?;
         &restored
     } else {
         result
@@ -358,6 +373,43 @@ pub fn verify_http_response_with_record_page(
         }
     }
     Ok(verified)
+}
+
+fn restore_record_authors(
+    result: &WireValue, known_authors: &[(String, std::sync::Arc<str>)],
+) -> Result<WireValue, VerifyWireReceiptError> {
+    let mut result = result.clone();
+    let WireValue::Object(fields) = &mut result else { return Ok(result); };
+    if let Some((_, WireValue::Object(sources))) =
+        fields.iter_mut().find(|(key, _)| key.iter().copied().eq("sources".encode_utf16()))
+    {
+        for (_, source) in sources {
+            let Some(digest) = source.get("intent_digest").and_then(WireValue::as_string) else { continue; };
+            let WireValue::Object(fields) = source else { continue; };
+            if let Some((_, author)) = fields.iter_mut()
+                .find(|(key, _)| key.iter().copied().eq("author_intent".encode_utf16()))
+            {
+                if matches!(author, WireValue::Null) {
+                    let (_, wire) = known_authors.iter().find(|(key, _)| key == &digest)
+                        .ok_or(VerifyWireReceiptError::Invalid)?;
+                    *author = WireValue::String(wire.encode_utf16().collect());
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+#[test]
+fn record_author_references_require_retained_objects() {
+    let omitted = parse_wire_json_bounded(
+        br#"{"sources":{"source":{"intent_digest":"digest","author_intent":null}}}"#, 8, 1024,
+    ).unwrap();
+    assert!(restore_record_authors(&omitted, &[]).is_err());
+    let restored = restore_record_authors(&omitted, &[("digest".into(),"signed-wire".into())]).unwrap();
+    assert_eq!(restored.get("sources").unwrap().get("source").unwrap().get("author_intent")
+        .and_then(WireValue::as_string).as_deref(), Some("signed-wire"));
 }
 
 /// Terminal observations have a deliberately small schema. They cannot carry

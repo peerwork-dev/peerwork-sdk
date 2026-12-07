@@ -39,9 +39,6 @@ fn record_page_key(signed: &SignedPreparedCommand, receipt_key: &str) -> Option<
         return None;
     }
     let mut command = parse_wire_json_bounded(signed.proof().command_canonical_json().as_bytes(),40,180_000).ok()?;
-    if command.get("body")?.get("cursor").is_some_and(|cursor| !matches!(cursor, WireValue::Null)) {
-        return None;
-    }
     let WireValue::Object(fields) = &mut command else { return None; };
     fields.retain(|(key, _)| !["command_id", "issued_at", "expires_at"].iter()
         .any(|name| key.iter().copied().eq(name.encode_utf16())));
@@ -710,15 +707,18 @@ impl KernelClient {
         let receipt_key=self.discovery.receipt_public_key();
         let page_key=record_page_key(signed,receipt_key);
         let page=page_key.and_then(|key| self.transport.verified_record_page(key));
+        let author_scope=page_key.and_then(|_|signed.proof().workspace_id())
+            .map(|workspace|sha256(format!("{receipt_key}:{}:{workspace}",signed.proof().actor_id()).as_bytes()));
+        let known_authors=author_scope.map(|scope|self.transport.verified_record_authors(scope)).unwrap_or_default();
         let response=if peerwork_core::structure_execution::operation_kind(signed.proof().action_id())==Some(peerwork_core::structure_execution::StructureOperationKind::Read){
-            self.transport.post_structure_read(signed,cancel,prefer_minimal,page.as_ref().map(|page|page.validator.as_str())).await?
+            self.transport.post_structure_read(signed,cancel,prefer_minimal,page.as_ref().map(|page|page.validator.as_str()),&known_authors).await?
         }else{
             let prefer_lease_only=prefer_minimal&&signed.proof().action_id()=="structure.mailbox.pulse";
             self.transport.post_exact_with_preference(signed.proof().path(),signed.http_body().to_vec(),cancel,prefer_lease_only).await?
         };
-        let proof=peerwork_core::receipt_wire::verify_http_response_with_record_page(
+        let proof=peerwork_core::receipt_wire::verify_http_response_with_record_objects(
             &response.wire,signed.proof(),receipt_key,
-            page.as_ref().filter(|_|response.status==200).map(|page|page.result.as_ref()));
+            page.as_ref().filter(|_|response.status==200).map(|page|page.result.as_ref()),&known_authors);
         if !(200..300).contains(&response.status)&&proof.is_err(){
             let has_receipt=parse_wire_json_bounded(&response.wire,33,1024*1024).is_ok_and(|v|v.get("receipt").is_some());
             if has_receipt{return Err(JournalError::InvalidReceipt.into());}
@@ -728,8 +728,8 @@ impl KernelClient {
         let raw=page_key.filter(|_| response.status==200 && page.as_ref().is_none_or(|page| page.result.as_ref()!=proof.result_canonical_json()))
             .map(|key|(key,proof.result_canonical_json().to_owned()));
         let result=KernelAcceptedResult::from_verified(proof,signed.proof(),None)?;
-        if let Some((key,raw))=raw.filter(|_|result.outcome_state()=="ACCEPTED"){
-            self.transport.remember_record_page(key,&raw);
+        if let (Some(scope),Some((key,raw)))=(author_scope,raw.filter(|_|result.outcome_state()=="ACCEPTED")){
+            self.transport.remember_record_page(key,scope,&raw);
         }
         Ok(result)
     }
