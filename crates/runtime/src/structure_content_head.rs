@@ -88,7 +88,7 @@ impl KernelClient {
         }
         let current=self.observe_head(identity,&metadata,workspace)?;
         if projected && current.is_some(){self.transport.remember_mailbox_key_proof(scope,metadata.clone());}
-        if current.is_none()&&needed.is_empty(){return Ok(json!({"state":"NOT_REQUIRED","key_id":null,"epoch":null,"missing_key_ids":[]}));}
+        if current.is_none()&&needed.is_empty(){return Ok(json!({"state":"NOT_REQUIRED","key_id":null,"epoch":null,"intent_digest":null,"missing_key_ids":[]}));}
         let head=&metadata["content_key_head"];
         let mut selected=needed.to_vec();if let Some(id)=&current{if !selected.contains(id){selected.push(id.clone());}}
         let keys=StructureContentKeys::open(&self.content_key_store_path(),self.content_config())?;
@@ -104,7 +104,7 @@ impl KernelClient {
             let previous=match keys.selected(identity.key_id(),workspace){Ok(v)=>Some(v.key_id),Err(ContentKeyError::Missing)=>None,Err(e)=>return Err(e.into())};
             keys.select_retained(identity.key_id(),workspace,id,previous.as_deref())?;
         }
-        Ok(json!({"state":if current.is_some()&&head["usable"]!=true{"STALE"}else if !unavailable.is_empty(){"MISSING"}else if current.is_none(){"NOT_REQUIRED"}else{"READY"},"key_id":current,"epoch":head["epoch"],"missing_key_ids":unavailable}))
+        Ok(json!({"state":if current.is_some()&&head["usable"]!=true{"STALE"}else if !unavailable.is_empty(){"MISSING"}else if current.is_none(){"NOT_REQUIRED"}else{"READY"},"key_id":current,"epoch":head["epoch"],"intent_digest":head["intent_digest"],"missing_key_ids":unavailable}))
     }
     pub(crate) async fn sync_structure_content_head(&mut self,identity:&KernelIdentity,authority:&str,workspace:&str,cancel:&CancellationToken)->Result<Value,KernelClientError>{
         self.require_content_key_epochs()?;

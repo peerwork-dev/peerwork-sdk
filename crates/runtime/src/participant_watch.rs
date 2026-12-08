@@ -163,6 +163,7 @@ pub(crate) struct MailSession {
     pub service_key: String,
     pub conversation_format: bool,
     pub compact_receiving: bool,
+    pub compact_batch_renewal: bool,
 }
 impl MailSession {
     fn clock(&self) -> Result<crate::transport::AuthorizationWindow> {
@@ -1038,11 +1039,16 @@ pub(crate) async fn run(
                                     let now=Instant::now();
                                     let hint=&m["key_head"];
                                     let workspace=&s.binding.options.workspace_id;
-                                    let local_key_present=||hint["key_id"].as_str().is_none_or(|id|
+                                    let local_key_present=||s.presence.key_id().is_none_or(|id|
                                         access.cached_mail_keys(workspace,&[id.to_owned()])
                                             .is_ok_and(|keys|keys.contains(id)));
-                                    if let Some(verify_by)=s.full_keys_at.map(|at|at+Duration::from_secs(120))
-                                        .filter(|until|*until>now&&s.presence.confirms_key_head(hint)&&local_key_present()){
+                                    if s.full_keys_at.is_some()&&s.presence.confirms_key_proof(hint)&&local_key_present(){
+                                        s.presence.keys_at=Some(s.presence.keys_at.map_or(started,|at|at.max(started)));
+                                        // Each exact, authorized scope hint revalidates the
+                                        // cached proof. A missing pulse still falls back to a read.
+                                        s.next_keys=now+Duration::from_secs(10);
+                                    }else if let Some(verify_by)=s.full_keys_at.map(|at|at+Duration::from_secs(120))
+                                        .filter(|until|*until>now&&hint.get("intent_digest").is_none()&&s.presence.confirms_key_head(hint)&&local_key_present()){
                                         s.presence.keys_at=Some(s.presence.keys_at.map_or(started,|at|at.max(started)));
                                         s.next_keys=verify_by;
                                     }else if !hint.is_null(){
@@ -1679,7 +1685,7 @@ async fn stream(
     let connection=cancel.child_token();
     let _close=connection.clone().drop_guard();
     let (mut compact,compact_failure)=if session.compact_receiving {
-        match participant_compact_receiving::connect(&session.transport,token,stream_id,identity,pins.clone(),connection,deadline).await {
+        match participant_compact_receiving::connect(&session.transport,token,stream_id,identity,pins.clone(),connection,deadline,session.compact_batch_renewal).await {
             Ok(channel)=>(Some(channel),None),
             Err("CANCELLED")=>return Ok(()),
             Err(code)=>(None,Some(code)),

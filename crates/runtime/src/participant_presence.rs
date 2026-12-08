@@ -79,6 +79,18 @@ impl Presence {
             _ => false,
         }
     }
+    pub fn confirms_key_proof(&self, hint: &Value) -> bool {
+        let Some(digest) = hint.get("intent_digest") else { return false; };
+        if Some(digest) != self.keys.get("intent_digest") { return false; }
+        match self.keys["state"].as_str() {
+            Some("READY") => digest.is_string() && hint["usable"] == true,
+            Some("NOT_REQUIRED") => digest.is_null() && self.confirms_key_head(hint),
+            _ => false,
+        }
+    }
+    pub fn key_id(&self) -> Option<&str> {
+        self.keys["key_id"].as_str()
+    }
     /// Schedule against the actual observation last uploaded, not the latest
     /// local probe. Renew before the service's10s host /15s key expiry, leaving
     /// 1s for dispatch and IO. Once the newest observation is uploaded, an old
