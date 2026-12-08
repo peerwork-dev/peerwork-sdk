@@ -297,7 +297,7 @@ pub(crate) async fn connect(transport:&HttpTransport,token:&str,stream_id:&str,i
             .map_err(|_|"COMPACT_AUTH_TIMEOUT")?.ok_or("COMPACT_AUTH_FAILED")?;
         Ok::<_, &'static str>((socket,scoped,connection_lease))
     };
-    let (mut socket,scoped)=tokio::select! {
+    let (socket,scoped,connection_lease)=tokio::select! {
         _=cancel.cancelled()=>return Err("CANCELLED"),
         _=tokio::time::sleep_until(deadline)=>return Err("COMPACT_GRANT_EXPIRED"),
         result=establish=>result?,
