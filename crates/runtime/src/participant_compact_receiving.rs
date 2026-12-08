@@ -5,14 +5,15 @@ use ed25519_dalek::Signer;
 use futures_util::{SinkExt, StreamExt};
 use peerwork_core::{communication::{MailboxPins,MAX_FRAME_BYTES},crypto::{base64url,sha256}};
 use serde_json::{json, Value};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::{Arc,Mutex}, time::Duration};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::WebSocketStream;
 use tungstenite::{protocol::{Role,WebSocketConfig}, Message};
 
 pub(crate) const FEATURE:&str="compact-native-receiving-v1";
+pub(crate) const SCOPES_FEATURE:&str="compact-native-subscriptions-v1";
 pub(crate) const BATCH_FEATURE:&str="compact-native-renewal-batch-v1";
-const BATCH_LIMIT:usize=8;
+pub(crate) const BATCH_LIMIT:usize=8;
 const DELIVERY:u8=1;
 const CHALLENGE:u8=2;
 const RENEW:u8=3;
@@ -21,6 +22,10 @@ const ACCEPTED:u8=5;
 const AUTHENTICATE:u8=6;
 const RENEW_BATCH:u8=7;
 const RECEIPT_BATCH:u8=8;
+const ATTACH:u8=9;
+const ATTACHED:u8=10;
+const DETACH:u8=11;
+const DETACHED:u8=12;
 type PendingReceipt=([u8;8],oneshot::Sender<Option<Value>>);
 
 struct Request {
@@ -28,9 +33,32 @@ struct Request {
     reply:oneshot::Sender<Option<Value>>,
 }
 
+pub(crate) enum Input {
+    Data(Bytes),
+    Attached(MailboxPins),
+    Detached(MailboxPins),
+}
+
+enum ScopeRequest {
+    Attach { token:String, pin:MailboxPins, reply:oneshot::Sender<bool> },
+    Detach { slot:u8, reply:oneshot::Sender<bool> },
+}
+
+enum ScopePending {
+    Attach { id:u32, pin:MailboxPins, reply:oneshot::Sender<bool> },
+    Detach { slot:u8, reply:oneshot::Sender<bool> },
+}
+
+pub(crate) fn same_scope(left:&MailboxPins,right:&MailboxPins)->bool{
+    left.workspace_id==right.workspace_id&&left.mailbox_id==right.mailbox_id&&
+        left.receiver_id==right.receiver_id&&left.epoch==right.epoch&&
+        left.membership_id==right.membership_id&&left.destination_digest==right.destination_digest&&left.binding_version==right.binding_version
+}
+
 #[derive(Clone)]
 pub(crate) struct CompactChannel {
-    scopes:Arc<Vec<MailboxPins>>,
+    scopes:Arc<Mutex<Vec<Option<MailboxPins>>>>,
+    changes:Option<mpsc::Sender<ScopeRequest>>,
     requests:mpsc::Sender<Request>,
     connection:KernelCancellationToken,
 }
@@ -45,9 +73,37 @@ pub(crate) fn observation_tag(body:&Value)->[u8;16]{
 
 impl CompactChannel {
     pub(crate) fn slot(&self,pin:&MailboxPins)->Option<u8>{
-        self.scopes.iter().position(|scope|scope.workspace_id==pin.workspace_id&&scope.mailbox_id==pin.mailbox_id
-            &&scope.receiver_id==pin.receiver_id&&scope.epoch==pin.epoch)
+        self.scopes.lock().ok()?.iter()
+            .position(|scope|scope.as_ref().is_some_and(|scope|same_scope(scope,pin)))
             .and_then(|slot|u8::try_from(slot).ok())
+    }
+
+    pub(crate) fn scoped(&self)->bool{self.changes.is_some()}
+
+    pub(crate) fn active_pins(&self)->Vec<MailboxPins>{
+        self.scopes.lock().map(|scopes|scopes.iter().flatten().cloned().collect()).unwrap_or_default()
+    }
+
+    pub(crate) async fn attach(&self,token:String,pin:MailboxPins)->bool{
+        let (reply,response)=oneshot::channel();
+        self.change(ScopeRequest::Attach{token,pin,reply},response).await
+    }
+
+    pub(crate) async fn detach(&self,slot:u8)->bool{
+        let (reply,response)=oneshot::channel();
+        self.change(ScopeRequest::Detach{slot,reply},response).await
+    }
+
+    async fn change(&self,request:ScopeRequest,response:oneshot::Receiver<bool>)->bool{
+        let Some(changes)=&self.changes else{return false;};
+        if changes.try_send(request).is_err(){return false;}
+        tokio::select!{
+            _=self.connection.cancelled()=>false,
+            result=tokio::time::timeout(Duration::from_secs(4),response)=>match result{
+                Ok(Ok(accepted))=>accepted,
+                _=>{self.connection.cancel();false}
+            },
+        }
     }
 
     pub(crate) async fn renew(&self,slot:u8,issued:u64,body:&Value,tag:[u8;16],cancel:&KernelCancellationToken)->Option<Value>{
@@ -154,9 +210,9 @@ where
 }
 
 pub(crate) async fn connect(transport:&HttpTransport,token:&str,stream_id:&str,identity:&KernelIdentity,pins:Vec<MailboxPins>,
-    cancel:KernelCancellationToken,deadline:tokio::time::Instant,batched:bool)->Result<(CompactChannel,mpsc::Receiver<Bytes>),&'static str>{
+    cancel:KernelCancellationToken,deadline:tokio::time::Instant,batched:bool,scoped:bool)->Result<(CompactChannel,mpsc::Receiver<Input>),&'static str>{
     let establish=async{
-        let upgraded=transport.mailbox_socket(token).await.map_err(|error|match error{
+        let upgraded=transport.mailbox_socket(token,scoped).await.map_err(|error|match error{
             crate::transport::TransportError::Timeout=>"COMPACT_UPGRADE_TIMEOUT",
             _=>"COMPACT_UPGRADE_FAILED",
         })?;
@@ -174,25 +230,42 @@ pub(crate) async fn connect(transport:&HttpTransport,token:&str,stream_id:&str,i
             let mut reply=vec![AUTHENTICATE];
             reply.extend_from_slice(&identity.signing_key().sign(&proof).to_bytes());
             socket.send(Message::Binary(reply.into())).await.ok()?;
-            if next_handshake_frame(&mut socket).await?.as_ref()!=[ACCEPTED]{return None;}
-            Some(())
+            match next_handshake_frame(&mut socket).await?.as_ref(){
+                [ACCEPTED]=>Some(false),
+                [ACCEPTED,1] if scoped=>Some(true),
+                _=>None,
+            }
         };
-        tokio::time::timeout(Duration::from_secs(2),authenticate).await
+        let scoped=tokio::time::timeout(Duration::from_secs(2),authenticate).await
             .map_err(|_|"COMPACT_AUTH_TIMEOUT")?.ok_or("COMPACT_AUTH_FAILED")?;
-        Ok::<_, &'static str>(socket)
+        Ok::<_, &'static str>((socket,scoped))
     };
-    let mut socket=tokio::select! {
+    let (mut socket,scoped)=tokio::select! {
         _=cancel.cancelled()=>return Err("CANCELLED"),
         _=tokio::time::sleep_until(deadline)=>return Err("COMPACT_GRANT_EXPIRED"),
         result=establish=>result?,
     };
+    Ok(drive(socket,pins,cancel,deadline,batched,scoped))
+}
+
+fn drive<S>(
+    mut socket:WebSocketStream<S>,pins:Vec<MailboxPins>,cancel:KernelCancellationToken,
+    deadline:tokio::time::Instant,batched:bool,scoped:bool,
+)->(CompactChannel,mpsc::Receiver<Input>)
+where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
+{
     let (requests,mut rx)=mpsc::channel::<Request>(8);
     let (delivery,frames)=mpsc::channel(8);
+    let (changes,mut change_rx)=mpsc::channel(1);
+    let scopes=Arc::new(Mutex::new(pins.into_iter().map(Some).collect::<Vec<_>>()));
+    let channel_scopes=scopes.clone();
     let connection=cancel.clone();
-    let pins_count=pins.len();
+    let pins_count=scopes.lock().unwrap().len();
     tokio::task::spawn_local(async move{
         let mut pending=HashMap::<u8,PendingReceipt>::new();
         let mut heads=HashMap::new();
+        let mut scope_pending=None;
+        let mut scope_id=0u32;
         loop{
             tokio::select!{
                 _=cancel.cancelled()=>break,
@@ -222,9 +295,29 @@ pub(crate) async fn connect(transport:&HttpTransport,token:&str,stream_id:&str,i
                     };
                     if sent.is_err(){break;}
                 },
+                request=change_rx.recv(),if scoped&&scope_pending.is_none()=>{
+                    let Some(request)=request else{break;};
+                    let (wire,operation)=match request{
+                        ScopeRequest::Attach{token,pin,reply}=>{
+                            scope_id=scope_id.wrapping_add(1);
+                            let mut wire=vec![ATTACH];
+                            wire.extend_from_slice(&scope_id.to_be_bytes());
+                            wire.extend_from_slice(token.as_bytes());
+                            (wire,ScopePending::Attach{id:scope_id,pin,reply})
+                        },
+                        ScopeRequest::Detach{slot,reply}=>(vec![DETACH,slot],ScopePending::Detach{slot,reply}),
+                    };
+                    scope_pending=Some(operation);
+                    let sent=tokio::select!{
+                        _=cancel.cancelled()=>break,
+                        _=tokio::time::sleep_until(deadline)=>break,
+                        result=socket.send(Message::Binary(wire.into()))=>result,
+                    };
+                    if sent.is_err(){break;}
+                },
                 message=socket.next()=>match message{
                     Some(Ok(Message::Binary(data))) if data.first()==Some(&DELIVERY)=>{
-                        if delivery.try_send(data.slice(1..)).is_err(){break;}
+                        if delivery.try_send(Input::Data(data.slice(1..))).is_err(){break;}
                     },
                     Some(Ok(Message::Binary(data))) if !batched&&data.first()==Some(&RECEIPT)&&data.len()>=10=>{
                         if !deliver_receipt(&data,&mut pending,&mut heads){break;}
@@ -232,13 +325,42 @@ pub(crate) async fn connect(transport:&HttpTransport,token:&str,stream_id:&str,i
                     Some(Ok(Message::Binary(data))) if batched&&data.first()==Some(&RECEIPT_BATCH)=>{
                         if !deliver_receipt_batch(&data,&mut pending,&mut heads){break;}
                     },
+                    Some(Ok(Message::Binary(data))) if scoped&&data.len()==6&&data[0]==ATTACHED=>{
+                        let Some(ScopePending::Attach{id,pin,reply})=scope_pending.take() else{break;};
+                        if data[1..5]!=id.to_be_bytes(){break;}
+                        if data[5]==255{let _=reply.send(false);continue;}
+                        let slot=data[5] as usize;
+                        if slot>=BATCH_LIMIT{break;}
+                        {
+                            let Ok(mut scopes)=channel_scopes.lock() else{break;};
+                            if scopes.len()<=slot{scopes.resize_with(slot+1,||None);}
+                            if scopes[slot].is_some(){break;}
+                            scopes[slot]=Some(pin.clone());
+                        }
+                        if delivery.try_send(Input::Attached(pin)).is_err(){break;}
+                        let _=reply.send(true);
+                    },
+                    Some(Ok(Message::Binary(data))) if scoped&&data.len()==2&&data[0]==DETACHED=>{
+                        let slot=data[1];
+                        if slot as usize>=BATCH_LIMIT{break;}
+                        if let Some((_,reply))=pending.remove(&slot){let _=reply.send(None);}
+                        heads.remove(&slot);
+                        let pin=channel_scopes.lock().ok().and_then(|mut scopes|
+                            scopes.get_mut(slot as usize).and_then(Option::take));
+                        if let Some(pin)=pin{
+                            if delivery.try_send(Input::Detached(pin)).is_err(){break;}
+                        }
+                        if matches!(&scope_pending,Some(ScopePending::Detach{slot:expected,..}) if *expected==slot){
+                            if let Some(ScopePending::Detach{reply,..})=scope_pending.take(){let _=reply.send(true);}
+                        }
+                    },
                     Some(Ok(Message::Pong(_)|Message::Ping(_)))=>{},
                     _=>break,
                 },
             }
         }
     });
-    Ok((CompactChannel{scopes:Arc::new(pins),requests,connection},frames))
+    (CompactChannel{scopes,changes:scoped.then_some(changes),requests,connection},frames)
 }
 
 
@@ -277,6 +399,59 @@ mod tests {
         assert!(!deliver_receipt_batch(&next, &mut pending, &mut heads));
     }
 
+    fn test_pin(marker:&str)->MailboxPins{
+        MailboxPins{workspace_id:marker.into(),mailbox_id:marker.into(),membership_id:marker.into(),
+            receiver_id:marker.into(),epoch:1,destination_digest:marker.into(),binding_version:1,
+            after_sequence:4,after_control_sequence:Some(2)}
+    }
+
+    #[tokio::test]
+    async fn detached_scope_does_not_interrupt_other_scope_or_reconnect_socket(){
+        tokio::task::LocalSet::new().run_until(async{
+            let (client,server)=tokio::io::duplex(4096);
+            let client=WebSocketStream::from_raw_socket(client,Role::Client,None).await;
+            let mut server=WebSocketStream::from_raw_socket(server,Role::Server,None).await;
+            let retained=test_pin("retained");
+            let moved=test_pin("moved");
+            let cancel=KernelCancellationToken::new();
+            let deadline=tokio::time::Instant::now()+Duration::from_secs(4);
+            let (channel,mut input)=drive(client,vec![retained.clone()],cancel.clone(),deadline,true,true);
+            let peer=async{
+                let Message::Binary(attach)=server.next().await.unwrap().unwrap() else{panic!("attach frame");};
+                assert_eq!(attach[0],ATTACH);
+                let mut accepted=vec![ATTACHED];
+                accepted.extend_from_slice(&attach[1..5]);
+                accepted.push(1);
+                server.send(Message::Binary(accepted.into())).await.unwrap();
+                server.send(Message::Binary(Bytes::from_static(&[DELIVERY,3]))).await.unwrap();
+                let Message::Binary(renew)=server.next().await.unwrap().unwrap() else{panic!("renewal frame");};
+                assert_eq!(&renew[..3],&[RENEW_BATCH,1,1]);
+                // A scope revocation may arrive while its renewal is pending.
+                server.send(Message::Binary(Bytes::from_static(&[DETACHED,1]))).await.unwrap();
+                let Message::Binary(renew)=server.next().await.unwrap().unwrap() else{panic!("surviving renewal");};
+                assert_eq!(&renew[..3],&[RENEW_BATCH,1,0]);
+                let mut receipt=vec![0;23];
+                receipt[0]=RECEIPT_BATCH;receipt[1]=1;
+                receipt[3..11].copy_from_slice(&renew[3..11]);
+                receipt[11]=1;
+                receipt[21]=15;
+                receipt[22]=7;
+                server.send(Message::Binary(receipt.into())).await.unwrap();
+            };
+            let client=async{
+                assert!(channel.attach("signed-grant".into(),moved.clone()).await);
+                assert!(matches!(input.recv().await,Some(Input::Attached(pin)) if same_scope(&pin,&moved)));
+                assert!(matches!(input.recv().await,Some(Input::Data(bytes)) if bytes.as_ref()==[3]));
+                assert!(channel.renew(1,10,&json!({}),[0;16],&cancel).await.is_none());
+                assert!(matches!(input.recv().await,Some(Input::Detached(pin)) if same_scope(&pin,&moved)));
+                assert!(!cancel.is_cancelled());
+                assert_eq!(channel.slot(&retained),Some(0));
+                assert!(channel.renew(0,11,&json!({}),[0;16],&cancel).await.is_some());
+            };
+            tokio::time::timeout(Duration::from_secs(3),async{tokio::join!(peer,client);}).await.unwrap();
+        }).await;
+    }
+
     #[tokio::test]
     async fn compact_handshake_accepts_interleaved_control_frames() {
         let (client, server) = tokio::io::duplex(1024);
@@ -302,7 +477,7 @@ mod tests {
         let (requests, mut rx) = mpsc::channel::<Request>(1);
         let connection = KernelCancellationToken::new();
         let cancel = KernelCancellationToken::new();
-        let channel = CompactChannel { scopes: Arc::new(Vec::new()), requests, connection: connection.clone() };
+        let channel = CompactChannel { scopes: Arc::new(Mutex::new(Vec::new())), changes:None, requests, connection: connection.clone() };
         let body = json!({});
         let (answer, ()) = tokio::join!(
             channel.renew(0, 1, &body, [0; 16], &cancel),

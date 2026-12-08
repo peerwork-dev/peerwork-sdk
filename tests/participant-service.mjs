@@ -48,15 +48,21 @@ let clockOffset=0;const ticker=setInterval(()=>{f.clock.now=Date.now()+clockOffs
 const compactReceiving=process.env.PEERWORK_TEST_COMPACT_RECEIVING==='1';
 const shortGrant=Number(process.env.PEERWORK_TEST_STREAM_GRANT_MS??0);
 if(!Number.isSafeInteger(shortGrant)||shortGrant!==0&&(shortGrant<5000||shortGrant>60000))throw Error('invalid test stream grant lifetime');
-const sockets=compactReceiving?new (require('ws').WebSocketServer)({noServer:true,maxPayload:1024,perMessageDeflate:false}):null;
+const sockets=compactReceiving?new (require('ws').WebSocketServer)({noServer:true,maxPayload:8196,perMessageDeflate:false}):null;
 const socketCounters={opened:0,request_bytes:0,response_bytes:0};
 const socketOrigins=new Map();
+const scopeTraffic={attach_requests:0,detach_requests:0};
 sockets?.on('connection',ws=>{
  const socket=ws._socket,baseline=[socket.bytesRead,socket.bytesWritten];
  const duration=streamDurationOnce;
  streamDurationOnce=0;
  const closeTimer=duration?setTimeout(()=>ws.close(1000),duration):undefined;
  socketCounters.opened++;
+ ws.on('message',data=>{
+  if(!Buffer.isBuffer(data))return;
+  if(data[0]===9)scopeTraffic.attach_requests++;
+  if(data[0]===11)scopeTraffic.detach_requests++;
+ });
  socketOrigins.set(socket,baseline);
  ws.once('close',()=>{
   if(closeTimer)clearTimeout(closeTimer);
@@ -149,7 +155,7 @@ const handle=async (request,env)=>{
   if(options.release){release?.();release=null;delayName=null;timeoutAction=null;for(const fn of timeoutReleases)fn();timeoutReleases.clear();}
   return Response.json({ok:true});
  }
- if(path==='/__test/counts')return Response.json({...counts,instance_resolve:instanceResolve,lease_replies:leaseReplies,compact_wire:socketTraffic(),pulse_wire:pulseTraffic,encrypted_wire:encryptedTraffic,...(captureDisclosure?{last_disclosure:lastDisclosure}:{}),unique_commands:commandIds.size,resident_worker_running:residentWorker!==null&&residentWorker.exitCode===null,
+ if(path==='/__test/counts')return Response.json({...counts,instance_resolve:instanceResolve,lease_replies:leaseReplies,compact_wire:socketTraffic(),scope_wire:scopeTraffic,pulse_wire:pulseTraffic,encrypted_wire:encryptedTraffic,...(captureDisclosure?{last_disclosure:lastDisclosure}:{}),unique_commands:commandIds.size,resident_worker_running:residentWorker!==null&&residentWorker.exitCode===null,
   workspaces:Number((await f.store.pool.query(`SELECT count(*) n FROM "${f.schema}".workspaces`)).rows[0].n),
   key_epochs:Number((await f.store.pool.query(`SELECT count(*) n FROM "${f.schema}".structure_content_key_epochs`)).rows[0].n),
   events:Number((await f.store.pool.query(`SELECT count(*) n FROM "${f.schema}".events`)).rows[0].n),

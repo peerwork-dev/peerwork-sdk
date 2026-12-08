@@ -24,7 +24,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 fn error(code: &str) -> ParticipantError {
     ParticipantError {
         local_diagnostic: None, details: None, code: code.into(),
@@ -164,6 +164,7 @@ pub(crate) struct MailSession {
     pub conversation_format: bool,
     pub compact_receiving: bool,
     pub compact_batch_renewal: bool,
+    pub compact_scoped_subscriptions: bool,
 }
 impl MailSession {
     fn clock(&self) -> Result<crate::transport::AuthorizationWindow> {
@@ -636,6 +637,7 @@ enum Work {
 enum Frame {
     Fault { generation: u64, keys: Vec<String>, diagnostic: Value, reply: oneshot::Sender<()> },
     Bootstrap(u64, Vec<MailboxPins>, oneshot::Sender<Result<()>>),
+    Detached(u64, MailboxPins),
     Transport(u64, ReceivingStream, Option<&'static str>, oneshot::Sender<()>),
     Data {
         generation: u64,
@@ -686,6 +688,7 @@ pub(crate) async fn run(
     let (frames_tx, mut frames) = mpsc::channel::<Frame>(2);
     let mut stream_cancel: Option<KernelCancellationToken> = None;
     let mut stream_scopes = String::new();
+    let mut scope_updates:Option<watch::Sender<Vec<MailboxPins>>>=None;
     let mut stream_running = false;
     let mut stream_generation = 0u64;
     let mut active_generation = None;
@@ -923,6 +926,18 @@ pub(crate) async fn run(
                         let _=selected.send(());
                         continue;
                     },
+                    Frame::Detached(generation,pin)=>{
+                        if active_generation==Some(generation){
+                            if let Some(slot)=slots.get_mut(&format!("{}:{}",pin.workspace_id,pin.mailbox_id))
+                                .filter(|s|s.enabled&&s.binding.pins.as_ref().is_some_and(|value|participant_compact_receiving::same_scope(value,&pin))){
+                                slot.link_verified=false;
+                                slot.lease_until=None;
+                                slot.next_control=Instant::now();
+                                slot.state("RECONNECTING",Some("MAILBOX_SUBSCRIPTION_DETACHED".into()));
+                            }
+                        }
+                        continue;
+                    },
                     Frame::Bootstrap(generation,scopes,reply)=>{
                         if active_generation!=Some(generation){let _=reply.send(Err(error("WATCH_STREAM_REPLACED")));continue;}
                         let bootstrap=(||->Result<()>{for p in scopes{
@@ -969,7 +984,7 @@ pub(crate) async fn run(
                         Some(JobKind::Pulse(key,generation))=>if let Some(s)=slots.get_mut(&key){s.pulse_busy=false;s.pulse_cancel=None;if s.lifecycle==generation{s.link_verified=false;s.pulse_retry_at=Instant::now()+Duration::from_secs(1);s.state("RECONNECTING",Some("PULSE_TASK_FAILED".into()));}},
                         Some(JobKind::Keys(workspace))=>{for s in slots.values_mut().filter(|s|s.enabled&&s.binding.options.workspace_id==workspace){s.presence.keys(json!({"state":"UNKNOWN","key_id":null,"epoch":null,"code":"KEY_TASK_FAILED"}));s.next_keys=Instant::now()+Duration::from_secs(2);s.next_control=Instant::now();s.notify();}},
                         Some(JobKind::Session)=>{session_busy=false;session_retry=Instant::now()+Duration::from_secs(2);},
-                        Some(JobKind::Stream)=>{stream_running=false;active_generation=None;active_stream=None;if let Some(c)=stream_cancel.take(){c.cancel();}stream_retry=Instant::now()+Duration::from_secs(1);for s in slots.values_mut(){s.link_verified=false;s.state("RECONNECTING",Some("STREAM_TASK_FAILED".into()));}},_=>{},
+                        Some(JobKind::Stream)=>{stream_running=false;active_generation=None;active_stream=None;scope_updates=None;if let Some(c)=stream_cancel.take(){c.cancel();}stream_retry=Instant::now()+Duration::from_secs(1);for s in slots.values_mut(){s.link_verified=false;s.state("RECONNECTING",Some("STREAM_TASK_FAILED".into()));}},_=>{},
                     }},
                     Ok((id,work))=>{
                         let kind=kinds.remove(&id);
@@ -1115,7 +1130,7 @@ pub(crate) async fn run(
                                     }
                                 }
                             },
-                            Work::Stream(value)=>{stream_running=false;active_generation=None;stream_cancel=None;stream_scopes.clear();
+                            Work::Stream(value)=>{stream_running=false;active_generation=None;stream_cancel=None;scope_updates=None;stream_scopes.clear();
                                 if matches!(active_stream.take(),Some(ReceivingStream::Compact(_)))&&value.is_err(){
                                     compact_retry.failed("COMPACT_STREAM_FAILED",jitter_seed,Instant::now());
                                 }
@@ -1495,21 +1510,34 @@ pub(crate) async fn run(
                 selected.push(p.clone());
             }
         }
-        // Cursor changes do not restart a live stream; only scope/epoch changes do.
-        let scope_key = selected
-            .iter()
-            .map(|p| json!([p.workspace_id, p.mailbox_id, p.receiver_id, p.epoch]))
-            .collect::<Vec<_>>();
-        let scope_key = json!(scope_key).to_string();
-        if stream_running && stream_scopes != scope_key {
-            active_generation = None;
-            active_stream = None;
-            if let Some(c) = &stream_cancel {
-                c.cancel();
-            }
-            for s in slots.values_mut().filter(|s| !s.blocked && s.receive_fault.is_none()) {
-                s.link_verified = false;
-                s.state("RECONNECTING", None);
+        // A scoped connection retains healthy subscriptions while a single
+        // mailbox is added, paused, replaced, or temporarily loses eligibility.
+        let local_scopes=match &active_stream{
+            Some(ReceivingStream::Compact(channel)) if channel.scoped()=>{
+                for pin in channel.active_pins(){
+                    let unchanged=slots.get(&format!("{}:{}",pin.workspace_id,pin.mailbox_id))
+                        .is_some_and(|s|s.enabled&&!resident.paused(&s.binding.options)&&!s.blocked&&s.receive_fault.is_none()&&
+                            s.binding.pins.as_ref().is_some_and(|p|participant_compact_receiving::same_scope(p,&pin)));
+                    if unchanged&&!selected.iter().any(|p|participant_compact_receiving::same_scope(p,&pin)){selected.push(pin);}
+                }
+                true
+            },
+            _=>false,
+        };
+        selected.sort_by(|a,b|(&a.workspace_id,&a.mailbox_id).cmp(&(&b.workspace_id,&b.mailbox_id)));
+        let scope_key=json!(selected.iter().map(|p|(&p.workspace_id,&p.mailbox_id,&p.receiver_id,p.epoch,&p.membership_id,&p.destination_digest,p.binding_version)).collect::<Vec<_>>()).to_string();
+        if stream_running&&stream_scopes!=scope_key{
+            if local_scopes{
+                if let Some(updates)=&scope_updates{updates.send_replace(selected.clone());}
+                stream_scopes=scope_key.clone();
+            }else{
+                active_generation=None;
+                active_stream=None;
+                if let Some(c)=&stream_cancel{c.cancel();}
+                for s in slots.values_mut().filter(|s|!s.blocked&&s.receive_fault.is_none()){
+                    s.link_verified=false;
+                    s.state("RECONNECTING",None);
+                }
             }
         }
         if !stream_running && !selected.is_empty() && Instant::now() >= stream_retry {
@@ -1518,6 +1546,8 @@ pub(crate) async fn run(
             active_generation = Some(generation);
             stream_running = true;
             stream_scopes = scope_key;
+            let (changes,updates)=watch::channel(selected.clone());
+            scope_updates=Some(changes);
             let stop = cancel.child_token();
             stream_cancel = Some(stop.clone());
             let access = access.clone();
@@ -1528,7 +1558,7 @@ pub(crate) async fn run(
             let h = jobs.spawn_local(async move {
                 Work::Stream(
                     stream(
-                        &access, &session, &identity, selected, frames, generation, &stop,
+                        &access, &session, &identity, selected, frames, generation, &stop, updates,
                     )
                     .await,
                 )
@@ -1627,16 +1657,9 @@ fn frame_scope(data:&[u8],pins:&[MailboxPins])->std::result::Result<usize,&'stat
 fn stream_remaining_ms(expires:u64,floor:u64)->u64 {
     expires.saturating_sub(floor).min(300_000)
 }
-async fn stream(
-    access: &KernelAccess,
-    session: &MailSession,
-    identity: &KernelIdentity,
-    mut pins: Vec<MailboxPins>,
-    frames: mpsc::Sender<Frame>,
-    generation: u64,
-    cancel: &KernelCancellationToken,
-) -> std::result::Result<(), Failure> {
-    let actor=identity.actor_id();
+async fn stream_grant(
+    access:&KernelAccess,session:&MailSession,pins:&mut [MailboxPins],cancel:&KernelCancellationToken,
+)->std::result::Result<Value,Failure>{
     let scopes=pins.iter().map(|p|{let mut value=json!({"workspace_id":p.workspace_id,"mailbox_id":p.mailbox_id,"receiver_id":p.receiver_id,"epoch":p.epoch,"after_sequence":p.after_sequence,"after_control_sequence":p.after_control_sequence});if session.conversation_format{value["conversation_format"]=json!(peerwork_core::communication::CONVERSATION_FORMAT);}value}).collect::<Vec<_>>();
     let result = call(
         access,
@@ -1652,17 +1675,62 @@ async fn stream(
         }
         e
     })?;
-    let grant = &result["stream"];
-    for (p, scope) in pins.iter_mut().zip(
-        grant["scopes"]
-            .as_array()
-            .ok_or_else(|| Failure::code("STREAM_GRANT_INVALID"))?,
-    ) {
+    let grant = result["stream"].clone();
+    let accepted=grant["scopes"].as_array().filter(|scopes|scopes.len()==pins.len())
+        .ok_or_else(||Failure::code("STREAM_GRANT_INVALID"))?;
+    for (p,scope) in pins.iter_mut().zip(accepted) {
         // The ordinary receipt verifier already authenticated token/body scope equality.
         if p.after_control_sequence.is_none() {
             p.after_control_sequence = scope["after_control_sequence"].as_u64();
         }
     }
+    Ok(grant)
+}
+
+async fn reconcile_stream_scopes(
+    access:&KernelAccess,session:&MailSession,channel:CompactChannel,
+    mut updates:watch::Receiver<Vec<MailboxPins>>,cancel:KernelCancellationToken,
+){
+    let same=participant_compact_receiving::same_scope;
+    loop{
+        let desired=updates.borrow_and_update().clone();
+        let active=channel.active_pins();
+        for pin in active.into_iter().filter(|pin|!desired.iter().any(|other|same(pin,other))){
+            if let Some(slot)=channel.slot(&pin){channel.detach(slot).await;}
+        }
+        for mut pin in desired{
+            if cancel.is_cancelled(){return;}
+            if channel.slot(&pin).is_some(){continue;}
+            if channel.active_pins().len()>=participant_compact_receiving::BATCH_LIMIT{break;}
+            let Ok(grant)=stream_grant(access,session,std::slice::from_mut(&mut pin),&cancel).await
+                else{continue;};
+            if !updates.borrow().iter().any(|value|same(value,&pin)){continue;}
+            if let Some(token)=grant["token"].as_str(){channel.attach(token.to_owned(),pin).await;}
+        }
+        let active=channel.active_pins();
+        let target=updates.borrow();
+        let retry=active.len()!=target.len()||active.iter().any(|p|!target.iter().any(|q|same(p,q)));
+        drop(target);
+        tokio::select!{
+            _=cancel.cancelled()=>return,
+            _=tokio::time::sleep(Duration::from_secs(2)),if retry=>{},
+            changed=updates.changed()=>if changed.is_err(){return;},
+        };
+    }
+}
+
+async fn stream(
+    access: &KernelAccess,
+    session: &MailSession,
+    identity: &KernelIdentity,
+    mut pins: Vec<MailboxPins>,
+    frames: mpsc::Sender<Frame>,
+    generation: u64,
+    cancel: &KernelCancellationToken,
+    updates:watch::Receiver<Vec<MailboxPins>>,
+) -> std::result::Result<(), Failure> {
+    let actor=identity.actor_id();
+    let grant=stream_grant(access,session,&mut pins,cancel).await?;
     let expires = grant["expires_at"]
         .as_u64()
         .ok_or_else(|| Failure::code("STREAM_GRANT_INVALID"))?;
@@ -1685,7 +1753,7 @@ async fn stream(
     let connection=cancel.child_token();
     let _close=connection.clone().drop_guard();
     let (mut compact,compact_failure)=if session.compact_receiving {
-        match participant_compact_receiving::connect(&session.transport,token,stream_id,identity,pins.clone(),connection,deadline,session.compact_batch_renewal).await {
+        match participant_compact_receiving::connect(&session.transport,token,stream_id,identity,pins.clone(),connection.clone(),deadline,session.compact_batch_renewal,session.compact_scoped_subscriptions).await {
             Ok(channel)=>(Some(channel),None),
             Err("CANCELLED")=>return Ok(()),
             Err(code)=>(None,Some(code)),
@@ -1701,6 +1769,17 @@ async fn stream(
         _=cancel.cancelled()=>return Ok(()),
         confirmed=selection=>confirmed.map_err(|_|Failure::code("INBOX_DRIVER_STOPPED"))?,
     };
+    if let Some((channel,_))=&compact{
+        if channel.scoped(){
+            let channel=channel.clone();
+            let access=access.clone();
+            let session=session.clone();
+            let cancel=connection.clone();
+            tokio::task::spawn_local(async move{
+                reconcile_stream_scopes(&access,&session,channel,updates,cancel).await;
+            });
+        }
+    }
     let mut response = if compact.is_none() {
         Some(tokio::select! {
         biased;
@@ -1718,7 +1797,7 @@ async fn stream(
     loop {
         let next=async {
             if let Some((_,rx))=&mut compact {Ok(rx.recv().await)}
-            else {response.as_mut().unwrap().chunk().await.map_err(|_|Failure::code("STREAM_DISCONNECTED"))}
+            else {response.as_mut().unwrap().chunk().await.map(|value|value.map(participant_compact_receiving::Input::Data)).map_err(|_|Failure::code("STREAM_DISCONNECTED"))}
         };
         let chunk = tokio::select! {_=cancel.cancelled()=>return Ok(()),_=tokio::time::sleep_until(deadline)=>return Ok(()),chunk=next=>chunk?};
         let Some(chunk) = chunk else {
@@ -1728,6 +1807,35 @@ async fn stream(
                 return Ok(());
             }
             return Err(Failure::code(if buffer.bytes.is_empty(){"STREAM_DISCONNECTED"}else{"STREAM_TRUNCATED"}));
+        };
+        let chunk=match chunk{
+            participant_compact_receiving::Input::Data(bytes)=>bytes,
+            participant_compact_receiving::Input::Attached(pin)=>{
+                let (reply,stored)=oneshot::channel();
+                tokio::select!{
+                    _=cancel.cancelled()=>return Ok(()),
+                    sent=frames.send(Frame::Bootstrap(generation,vec![pin.clone()],reply))=>sent.map_err(|_|Failure::code("INBOX_DRIVER_STOPPED"))?,
+                };
+                let accepted=tokio::select!{
+                    _=cancel.cancelled()=>return Ok(()),
+                    result=stored=>result.is_ok_and(|value|value.is_ok()),
+                };
+                pins.push(pin.clone());
+                if !accepted{
+                    if let Some((channel,_))=&compact{
+                        if let Some(slot)=channel.slot(&pin){channel.detach(slot).await;}
+                    }
+                }
+                continue;
+            },
+            participant_compact_receiving::Input::Detached(pin)=>{
+                pins.retain(|p|!participant_compact_receiving::same_scope(p,&pin));
+                tokio::select!{
+                    _=cancel.cancelled()=>return Ok(()),
+                    sent=frames.send(Frame::Detached(generation,pin))=>sent.map_err(|_|Failure::code("INBOX_DRIVER_STOPPED"))?,
+                };
+                continue;
+            },
         };
         for fragment in chunk.chunks(8192) {
             buffer.append(fragment);
@@ -1779,7 +1887,20 @@ async fn stream(
             let control = page.control_checkpoint();
             let (tx, rx) = oneshot::channel();
             tokio::select! {_=cancel.cancelled()=>return Ok(()),sent=frames.send(Frame::Data{generation,stream_id:stream_id.into(),page,valid_until:deadline,stored:tx})=>sent.map_err(|_|Failure::code("INBOX_DRIVER_STOPPED"))?};
-            tokio::select! {_=cancel.cancelled()=>return Ok(()),stored=rx=>stored.map_err(|_|Failure::code("INBOX_DRIVER_STOPPED"))?.map_err(|e|Failure::code(&e.code))?};
+            let stored=tokio::select!{
+                _=cancel.cancelled()=>return Ok(()),
+                stored=rx=>stored.map_err(|_|Failure::code("INBOX_DRIVER_STOPPED"))?,
+            };
+            if let Err(error)=stored{
+                if let Some((channel,_))=compact.as_ref().filter(|(channel,_)|channel.scoped()){
+                    if matches!(error.code.as_str(),"WATCH_NOT_FOUND"|"MAILBOX_EPOCH_MISMATCH"|
+                        "HOST_REBIND_PENDING_RESUME_ORIGINAL_OPERATION"|"STREAM_SCOPE_QUARANTINED"|"INBOX_CAPACITY"){
+                        if let Some(slot)=channel.slot(p){channel.detach(slot).await;}
+                        continue;
+                    }
+                }
+                return Err(Failure::code(&error.code));
+            }
             p.after_sequence = checkpoint;
             p.after_control_sequence = Some(control);
             }

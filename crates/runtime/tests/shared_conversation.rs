@@ -79,6 +79,57 @@ async fn selected(client:&ParticipantClient,action:&str,scope:&Scope,body:Value)
 
 #[tokio::test(flavor="multi_thread",worker_threads=2)]
 #[ignore="requires explicit local TEST PostgreSQL and compiled product fixture"]
+async fn native_two_spaces_attach_and_pause_without_reopening_compact_connection(){
+    let service=Service::start();
+    let directory=private_dir();
+    let client=ParticipantClient::open(configuration(directory.path(),&service.origin)).await.unwrap();
+    let options=async |label:&str|{
+        let workspace=mutate(&client,&format!("create-{label}"),"structure.workspace.create",
+            &Scope::default(),json!({"name":format!("Scope fixture {label}")})).await;
+        let id=workspace["workspace_id"].as_str().unwrap();
+        let scope=Scope{workspace_id:Some(id.into()),..Default::default()};
+        let metadata=selected(&client,"structure.workspace.get",&scope,json!({})).await;
+        let membership=metadata["membership"]["membership_id"].as_str().unwrap();
+        let grant=mutate(&client,&format!("grant-{label}"),"structure.communication.grant.set",&scope,
+            json!({"actor_id":client.actor_id(),"membership_id":membership,
+                   "expected_revision":null,"send":true,"receive":true})).await;
+        WatchOptions{workspace_id:id.into(),mailbox_id:grant["mailbox"]["mailbox_id"].as_str().unwrap().into(),
+            membership_id:membership.into(),consumer_id:label.into(),host_destination:None}
+    };
+    let first=options("first").await;
+    let second=options("second").await;
+    let first_watch=client.watch(first.clone()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(15),async{
+        while first_watch.page(0,8).await.unwrap().state!="RECEIVER_LINK_VERIFIED"{
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.expect("first scope did not become live");
+    let before=service.counts().await;
+    assert_eq!(before["compact_wire"]["opened"],1,"{before}");
+    let second_watch=client.watch(second.clone()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(15),async{
+        while second_watch.page(0,8).await.unwrap().state!="RECEIVER_LINK_VERIFIED"{
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.expect("second scope did not become live");
+    let joined=service.counts().await;
+    assert_eq!(joined["compact_wire"]["opened"],1,"{joined}");
+    assert_eq!(joined["scope_wire"]["attach_requests"],1,"{joined}");
+    client.unwatch(&second).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(8),async{
+        loop{
+            let counts=service.counts().await;
+            if counts["scope_wire"]["detach_requests"]==1{assert_eq!(counts["compact_wire"]["opened"],1);break;}
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.expect("only the paused scope should detach");
+    assert_eq!(first_watch.page(0,8).await.unwrap().state,"RECEIVER_LINK_VERIFIED");
+    client.unwatch(&first).await.unwrap();
+    client.close().await.unwrap();
+}
+
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[ignore="requires explicit local TEST PostgreSQL and compiled product fixture"]
 async fn shared_conversation_native_watch_mcp_reply_and_original_journal_recovery(){
     let service=Service::start();
     let owner_root=private_dir();let worker_root=private_dir();
