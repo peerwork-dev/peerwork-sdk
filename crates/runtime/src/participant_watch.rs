@@ -268,6 +268,8 @@ struct Slot {
     last_pulse_tag: Option<[u8;16]>,
     compact_renewals: u64,
     signed_renewals: u64,
+    signed_renewal_reasons: std::collections::BTreeMap<&'static str,u64>,
+    key_lookup_reasons: std::collections::BTreeMap<&'static str,u64>,
     pulse_failures: u8,
     pulse_cancel: Option<KernelCancellationToken>,
     presence: crate::participant_presence::Presence,
@@ -433,6 +435,8 @@ impl CompactRetry {
             "compact_probe_backoff_ms":self.retry_at.map(|at|at.saturating_duration_since(now).as_millis()),
             "compact_renewals":slot.compact_renewals,
             "signed_http_renewals":slot.signed_renewals,
+            "signed_http_renewal_attempts_by_reason":slot.signed_renewal_reasons,
+            "key_lookup_attempts_by_reason":slot.key_lookup_reasons,
         })
     }
 }
@@ -617,7 +621,7 @@ enum Work {
     Session(std::result::Result<MailSession, Failure>),
     Inspect(String, std::result::Result<Value, Failure>),
     Claim(String, std::result::Result<Value, Failure>),
-    Pulse(String, Instant, u64, Option<crate::participant_presence::Presence>, [u8;16], Option<u64>, std::result::Result<Value, Failure>),
+    Pulse(String, Instant, u64, Option<crate::participant_presence::Presence>, [u8;16], Option<u64>, Option<&'static str>, std::result::Result<Value, Failure>),
     Keys(String, Vec<String>, std::result::Result<Value, Failure>),
     Ack(
         String,
@@ -1022,7 +1026,7 @@ pub(crate) async fn run(
                                 }
                                 s.fail(e)
                             }}},
-                            Work::Pulse(key,started,version,presence,tag,compact_generation,value)=>if let Some(s)=slots.get_mut(&key){s.pulse_busy=false;s.pulse_cancel=None;match value{Ok(value)=>{
+                            Work::Pulse(key,started,version,presence,tag,compact_generation,fallback,value)=>if let Some(s)=slots.get_mut(&key){s.pulse_busy=false;s.pulse_cancel=None;if let Some(reason)=fallback{let count=s.signed_renewal_reasons.entry(reason).or_default();*count=count.saturating_add(1);}match value{Ok(value)=>{
                                 let m=&value["mailbox"];let ttl=m["lease_until"].as_u64().unwrap_or(0).saturating_sub(m["server_time"].as_u64().unwrap_or(u64::MAX));
                                 let remaining=Duration::from_millis(ttl.min(15000)).saturating_sub(started.elapsed());
                                 if !remaining.is_zero() {
@@ -1179,6 +1183,8 @@ pub(crate) async fn run(
                 last_key_workspace=Some(workspace.clone());
                 let key_workspace=workspace.clone();
                 let mailbox = s.binding.options.mailbox_id.clone();
+                let slot_key=s.binding.options.key();
+                let had_proof=s.full_keys_at.is_some();
                 let needed = match store.key_batch(&identity, &workspace) {
                     Ok(ids) => ids,
                     Err(e) => {
@@ -1194,6 +1200,11 @@ pub(crate) async fn run(
                         continue;
                     }
                 };
+                if let Some(slot)=slots.get_mut(&slot_key){
+                    let reason=if !needed.is_empty(){"missing_key"}else if had_proof{"current_recheck"}else{"startup_or_recovery"};
+                    let count=slot.key_lookup_reasons.entry(reason).or_default();
+                    *count=count.saturating_add(1);
+                }
                 let access = access.clone();
                 let stop = cancel.clone();
                 let handle = jobs.spawn_local(async move {
@@ -1260,10 +1271,18 @@ pub(crate) async fn run(
                             channel.slot(pins).map(|slot|(channel.clone(),slot,generation)),
                         _=>None,
                     };
+                    let fallback_reason=match &active_stream{
+                        None=>"no_stream",
+                        Some(ReceivingStream::HttpSse)=>"legacy_sse",
+                        Some(ReceivingStream::Compact(_)) if s.last_pulse_tag!=Some(tag)=>"observation_changed",
+                        Some(ReceivingStream::Compact(_)) if compact.is_none()=>"missing_slot",
+                        Some(ReceivingStream::Compact(_))=>"compact_renewal_failed",
+                    };
                     let clock=current.clone();
                     let handle=jobs.spawn_local(async move {
                         let started = Instant::now();
                         let mut compact_generation=None;
+                        let mut fallback=None;
                         let result=async {
                             if let Some((channel,slot,generation))=compact {
                                 if let Ok(clock)=clock.clock() {
@@ -1273,6 +1292,7 @@ pub(crate) async fn run(
                                     }
                                 }
                             }
+                            fallback=Some(fallback_reason);
                             pulse(&access,&options.workspace_id,fence,presence.as_ref(),Some(&destination),ordered_ready,&stop).await
                         };
                         let result=tokio::time::timeout(PULSE_REQUEST_TIMEOUT,result).await
@@ -1284,6 +1304,7 @@ pub(crate) async fn run(
                             presence.clone(),
                             tag,
                             compact_generation,
+                            fallback,
                             result,
                         )
                     });
@@ -1541,6 +1562,8 @@ fn slot(binding: Binding) -> Slot {
         last_pulse_tag:None,
         compact_renewals:0,
         signed_renewals:0,
+        signed_renewal_reasons:Default::default(),
+        key_lookup_reasons:Default::default(),
         pulse_failures: 0,
         pulse_cancel: None,
         presence: Default::default(),

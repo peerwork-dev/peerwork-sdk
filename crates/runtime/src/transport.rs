@@ -188,6 +188,9 @@ pub struct HttpTransport {
     metrics:Arc<TransportMetrics>,
     context_cache:Arc<std::sync::Mutex<Option<(String,peerwork_core::structure_context::VerifiedStructureContext,Instant,Instant)>>>,
     record_page: Arc<std::sync::Mutex<RecordReadCache>>,
+    discovery_cache: Arc<std::sync::Mutex<Option<(String, Arc<[u8]>)>>>,
+    mailbox_key_proof: Arc<std::sync::Mutex<Option<([u8; 32], serde_json::Value)>>>,
+
     pub(crate) context_refresh: Arc<tokio::sync::Mutex<()>>,
     migration_source_clock:std::sync::Arc<std::sync::Mutex<Option<(u64,Instant)>>>,
     #[cfg(test)]
@@ -348,6 +351,8 @@ impl HttpTransport {
             metrics:Default::default(),
             context_cache:Default::default(),
             record_page:Default::default(),
+            discovery_cache:Default::default(),
+            mailbox_key_proof:Default::default(),
             context_refresh: Default::default(),
             migration_source_clock:Default::default(),
             #[cfg(test)]
@@ -370,7 +375,7 @@ impl HttpTransport {
     }
 
     fn observe_migration_source_time(&self,response:&reqwest::Response){
-        if !response.status().is_success(){return;}
+        if !response.status().is_success() && response.status().as_u16()!=304{return;}
         let value=response.headers().get("X-Peerwork-Server-Time").and_then(|h|h.to_str().ok()).and_then(|s|s.parse::<u64>().ok());
         if let Some(value)=value.filter(|v|*v>0&&*v<=9_007_199_254_680_991){if let Ok(mut clock)=self.migration_source_clock.lock(){*clock=Some((value,Instant::now()));}}
     }
@@ -386,13 +391,52 @@ impl HttpTransport {
     ) -> Result<ExactHttpResponse, TransportError> {
         self.metrics.discovery.fetch_add(1,Ordering::Relaxed);
         let url = self.endpoint("/api/workspace/v1/discovery")?;
-        let send = self.measured_send(self.client.get(url).header("Cache-Control","no-cache, no-store").send());
-        let response = tokio::select! {
-            _ = cancel.cancelled() => return Err(TransportError::Cancelled),
-            result = send => result.map_err(map_network_error)?,
+        let cached=self.discovery_cache.lock().ok().and_then(|saved|saved.clone());
+        let mut request=self.client.get(url).header("Cache-Control","no-cache");
+        if let Some((tag,_))=&cached { request=request.header("If-None-Match",tag); }
+        let send=self.measured_send(request.send());
+        let response=tokio::select!{
+            _=cancel.cancelled()=>return Err(TransportError::Cancelled),
+            result=send=>result.map_err(map_network_error)?,
         };
+        let etag=response.headers().get("ETag").and_then(|v|v.to_str().ok())
+            .filter(|v|v.strip_prefix("W/\"").and_then(|v|v.strip_suffix('"'))
+                .is_some_and(|v|v.len()==64&&v.bytes().all(|b|b.is_ascii_hexdigit())))
+            .map(str::to_owned);
         self.observe_migration_source_time(&response);
-        read_bounded(response, MAX_DISCOVERY_BYTES, cancel).await
+        if response.status().as_u16()==304 {
+            if let Some((_,wire))=cached.filter(|(tag,_)|Some(tag)==etag.as_ref()) {
+                return Ok(ExactHttpResponse{status:200,wire:wire.to_vec()});
+            }
+        }
+        let (response,etag)=if response.status().as_u16()==304{
+            let send=self.measured_send(self.client.get(self.endpoint("/api/workspace/v1/discovery")?)
+                .header("Cache-Control","no-cache").send());
+            let fallback=tokio::select!{
+                _=cancel.cancelled()=>return Err(TransportError::Cancelled),
+                result=send=>result.map_err(map_network_error)?,
+            };
+            self.observe_migration_source_time(&fallback);
+            (read_bounded(fallback,MAX_DISCOVERY_BYTES,cancel).await?,None)
+        }else{(read_bounded(response,MAX_DISCOVERY_BYTES,cancel).await?,etag)};
+        if response.status==200 &&
+            peerwork_core::discovery::parse_discovery_wire(&response.wire,MAX_DISCOVERY_BYTES).is_ok(){
+            if let Ok(mut saved)=self.discovery_cache.lock() {
+                *saved=etag.map(|tag|(tag,Arc::from(response.wire.as_slice())));
+            }
+        }
+        Ok(response)
+    }
+
+    pub(crate) fn cached_mailbox_key_proof(&self,scope:[u8;32])->Option<serde_json::Value>{
+        let cache=self.mailbox_key_proof.lock().ok()?;
+        cache.as_ref().filter(|(saved,_)|*saved==scope).map(|(_,proof)|proof.clone())
+    }
+
+    pub(crate) fn remember_mailbox_key_proof(&self,scope:[u8;32],proof:serde_json::Value){
+        // One workspace proof is enough for the next verification without an
+        // unbounded cache of author commands.
+        if let Ok(mut cache)=self.mailbox_key_proof.lock(){*cache=Some((scope,proof));}
     }
 
     /// One anonymous selected publication page; never a journal fallback.

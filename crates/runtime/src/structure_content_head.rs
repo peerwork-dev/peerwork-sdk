@@ -52,10 +52,42 @@ impl KernelClient {
     pub(crate) async fn watch_structure_keys(&mut self,identity:&KernelIdentity,authority:&str,workspace:&str,mailbox:&str,needed:&[String],cancel:&CancellationToken)->Result<Value,KernelClientError>{
         self.require_content_key_epochs()?;
         if needed.len()>31||needed.iter().any(|id|id.len()!=43){return Err(KernelClientError::InvalidCommand);}
-        let query=json!({"action":"structure.mailbox.get","workspace_id":workspace,"body":{"mailbox_id":mailbox}});
-        let StructureIntentOutcome::Accepted(result)=Box::pin(self.execute_structure_intent(identity,authority,query.to_string().as_bytes(),cancel)).await? else{return Err(KernelClientError::InvalidResult);};
-        let metadata=data(&result)?;
+        let scope=sha256(format!("{}:{}:{workspace}:{mailbox}",self.discovery.receipt_public_key(),identity.key_id()).as_bytes());
+        let supported=self.discovery.supports_action_feature("mailbox-key-head-view-v1");
+        let held=if supported{self.transport.cached_mailbox_key_proof(scope)}else{None};
+        let mut body=json!({"mailbox_id":mailbox});
+        if supported{
+            body["view"]=json!("KEY_HEAD");
+            if let Some(digest)=held.as_ref().and_then(|p|p["content_key_head"]["intent_digest"].as_str()){
+                body["known_head"]=json!(digest);
+            }
+        }
+        let mut projected=supported;
+        let mut metadata=loop{
+            let query=json!({"action":"structure.mailbox.get","workspace_id":workspace,"body":body});
+            let StructureIntentOutcome::Accepted(result)=Box::pin(self.execute_structure_intent(identity,authority,query.to_string().as_bytes(),cancel)).await? else{return Err(KernelClientError::InvalidResult);};
+            match data(&result){
+                Err(KernelClientError::OperationRefused(refusal)) if projected && refusal.server_code=="INVALID_PAYLOAD"=>{
+                    projected=false;
+                    body=json!({"mailbox_id":mailbox});
+                }
+                result=>break result?,
+            }
+        };
+        if projected && metadata["view"]!="KEY_HEAD"{return Err(KernelClientError::InvalidResult);}
+        if projected && !metadata["content_key_head"].is_null() && metadata["content_key_head"]["author_intent"].is_null(){
+            let held=held.ok_or(KernelClientError::InvalidResult)?;
+            let current=&metadata["content_key_head"];
+            let cached=&held["content_key_head"];
+            if metadata["owner_id"]!=held["owner_id"] ||
+                ["owner_id","key_id","epoch","command_id","intent_digest"].iter().any(|field|current[*field]!=cached[*field]){
+                return Err(KernelClientError::InvalidResult);
+            }
+            metadata["content_key_head"]["author_intent"]=cached["author_intent"].clone();
+            if let Some(proofs)=held.get("author_proofs"){metadata["author_proofs"]=proofs.clone();}
+        }
         let current=self.observe_head(identity,&metadata,workspace)?;
+        if projected && current.is_some(){self.transport.remember_mailbox_key_proof(scope,metadata.clone());}
         if current.is_none()&&needed.is_empty(){return Ok(json!({"state":"NOT_REQUIRED","key_id":null,"epoch":null,"missing_key_ids":[]}));}
         let head=&metadata["content_key_head"];
         let mut selected=needed.to_vec();if let Some(id)=&current{if !selected.contains(id){selected.push(id.clone());}}
