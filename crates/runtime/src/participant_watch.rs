@@ -165,6 +165,7 @@ pub(crate) struct MailSession {
     pub compact_receiving: bool,
     pub compact_batch_renewal: bool,
     pub compact_scoped_subscriptions: bool,
+    pub compact_connection_lease: bool,
 }
 impl MailSession {
     fn clock(&self) -> Result<crate::transport::AuthorizationWindow> {
@@ -256,6 +257,8 @@ struct Slot {
     stream_id: Option<String>,
     disconnects: u64,
     lease_until: Option<Instant>,
+    connection_lease: bool,
+    published_presence_version: Option<u64>,
     next_control: Instant,
     retry_at: Instant,
     failures: u8,
@@ -323,9 +326,14 @@ impl Slot {
         self.next_keys = Instant::now();
         self.next_control = Instant::now();
     }
+    fn retain_signals(&mut self) {
+        let had_listener=!self.signals.is_empty();
+        self.signals.retain(|s|!s.is_closed());
+        if had_listener&&self.signals.is_empty(){self.presence.version=self.presence.version.saturating_add(1);}
+    }
     fn notify(&mut self) {
         self.generation = self.generation.saturating_add(1);
-        self.signals.retain(|s| !s.is_closed());
+        self.retain_signals();
         for s in &self.signals {
             let _ = s.try_send(());
         }
@@ -638,6 +646,7 @@ enum Frame {
     Fault { generation: u64, keys: Vec<String>, diagnostic: Value, reply: oneshot::Sender<()> },
     Bootstrap(u64, Vec<MailboxPins>, oneshot::Sender<Result<()>>),
     Detached(u64, MailboxPins),
+    ConnectionLeases(u64, Vec<(MailboxPins,Instant)>),
     Transport(u64, ReceivingStream, Option<&'static str>, oneshot::Sender<()>),
     Data {
         generation: u64,
@@ -842,7 +851,7 @@ pub(crate) async fn run(
                         // admission reservation. Preserve room to restore it.
                         let reserved=slots.get(&options.key()).is_some_and(|s|s.enabled||resident.paused(&s.binding.options));
                         if !reserved&&slots.values().filter(|s|s.enabled||resident.paused(&s.binding.options)).count()>=8{return Err(error("WATCH_SCOPE_LIMIT"));}
-                        if let Some(s)=slots.get_mut(&options.key()){s.signals.retain(|s|!s.is_closed());if s.signals.len()>=16{return Err(error("WATCH_LISTENER_LIMIT"));}}
+                        if let Some(s)=slots.get_mut(&options.key()){s.retain_signals();if s.signals.len()>=16{return Err(error("WATCH_LISTENER_LIMIT"));}}
                         let binding=store.attach_watch(&identity, &namespace,&options)?;
                         let key=options.key();
                         if !slots.contains_key(&key) {
@@ -852,6 +861,7 @@ pub(crate) async fn run(
                             slots.insert(key.clone(),value);
                         }
                         let entry=slots.get_mut(&key).unwrap();entry.enabled=true;
+                        if entry.signals.is_empty(){entry.presence.version=entry.presence.version.saturating_add(1);}
                         let (tx,rx)=mpsc::channel(1);let _=tx.try_send(());entry.signals.push(tx);Ok(rx)
                     })();let _=reply.send(attached);
                 },
@@ -926,12 +936,25 @@ pub(crate) async fn run(
                         let _=selected.send(());
                         continue;
                     },
+                    Frame::ConnectionLeases(generation,leases)=>{
+                        if active_generation==Some(generation){
+                            for (pin,until) in leases.into_iter().filter(|(_,until)|*until>Instant::now()){
+                                if let Some(slot)=slots.get_mut(&format!("{}:{}",pin.workspace_id,pin.mailbox_id))
+                                    .filter(|s|s.enabled&&s.binding.pins.as_ref().is_some_and(|value|participant_compact_receiving::same_scope(value,&pin))){
+                                    slot.connection_lease=true;
+                                    slot.lease_until=Some(until);
+                                }
+                            }
+                        }
+                        continue;
+                    },
                     Frame::Detached(generation,pin)=>{
                         if active_generation==Some(generation){
                             if let Some(slot)=slots.get_mut(&format!("{}:{}",pin.workspace_id,pin.mailbox_id))
                                 .filter(|s|s.enabled&&s.binding.pins.as_ref().is_some_and(|value|participant_compact_receiving::same_scope(value,&pin))){
                                 slot.link_verified=false;
                                 slot.lease_until=None;
+                                slot.connection_lease=false;
                                 slot.next_control=Instant::now();
                                 slot.state("RECONNECTING",Some("MAILBOX_SUBSCRIPTION_DETACHED".into()));
                             }
@@ -984,7 +1007,7 @@ pub(crate) async fn run(
                         Some(JobKind::Pulse(key,generation))=>if let Some(s)=slots.get_mut(&key){s.pulse_busy=false;s.pulse_cancel=None;if s.lifecycle==generation{s.link_verified=false;s.pulse_retry_at=Instant::now()+Duration::from_secs(1);s.state("RECONNECTING",Some("PULSE_TASK_FAILED".into()));}},
                         Some(JobKind::Keys(workspace))=>{for s in slots.values_mut().filter(|s|s.enabled&&s.binding.options.workspace_id==workspace){s.presence.keys(json!({"state":"UNKNOWN","key_id":null,"epoch":null,"code":"KEY_TASK_FAILED"}));s.next_keys=Instant::now()+Duration::from_secs(2);s.next_control=Instant::now();s.notify();}},
                         Some(JobKind::Session)=>{session_busy=false;session_retry=Instant::now()+Duration::from_secs(2);},
-                        Some(JobKind::Stream)=>{stream_running=false;active_generation=None;active_stream=None;scope_updates=None;if let Some(c)=stream_cancel.take(){c.cancel();}stream_retry=Instant::now()+Duration::from_secs(1);for s in slots.values_mut(){s.link_verified=false;s.state("RECONNECTING",Some("STREAM_TASK_FAILED".into()));}},_=>{},
+                        Some(JobKind::Stream)=>{stream_running=false;active_generation=None;active_stream=None;scope_updates=None;if let Some(c)=stream_cancel.take(){c.cancel();}stream_retry=Instant::now()+Duration::from_secs(1);for s in slots.values_mut(){s.link_verified=false;if s.connection_lease{s.connection_lease=false;s.lease_until=None;s.next_control=Instant::now();}s.state("RECONNECTING",Some("STREAM_TASK_FAILED".into()));}},_=>{},
                     }},
                     Ok((id,work))=>{
                         let kind=kinds.remove(&id);
@@ -1044,7 +1067,7 @@ pub(crate) async fn run(
                             }}},
                             Work::Pulse(key,started,version,presence,tag,compact_generation,fallback,value)=>if let Some(s)=slots.get_mut(&key){s.pulse_busy=false;s.pulse_cancel=None;if let Some(reason)=fallback{let count=s.signed_renewal_reasons.entry(reason).or_default();*count=count.saturating_add(1);}match value{Ok(value)=>{
                                 let m=&value["mailbox"];let ttl=m["lease_until"].as_u64().unwrap_or(0).saturating_sub(m["server_time"].as_u64().unwrap_or(u64::MAX));
-                                let remaining=Duration::from_millis(ttl.min(15000)).saturating_sub(started.elapsed());
+                                let remaining=Duration::from_millis(ttl.min(if s.connection_lease{participant_compact_receiving::CONNECTION_LEASE_MS}else{15000})).saturating_sub(started.elapsed());
                                 if !remaining.is_zero() {
                                     if let Some(generation)=compact_generation {
                                         s.compact_renewals=s.compact_renewals.saturating_add(1);
@@ -1074,16 +1097,18 @@ pub(crate) async fn run(
                                 }
                                 if remaining.is_zero(){s.fail(Failure::code("MAILBOX_LEASE_EXPIRED"));}else{
                                     let now=Instant::now();
-                                    s.lease_until=Some(now+remaining);
+                                    let until=now+remaining;
+                                    s.lease_until=Some(if s.connection_lease{s.lease_until.map_or(until,|prior|prior.max(until))}else{until});
+                                    s.published_presence_version=Some(version);
                                     if let Some(uploaded)=presence{s.presence.uploaded(&uploaded);}
                                     let http_sse=matches!(active_stream,Some(ReceivingStream::HttpSse));
                                     let delay=if version==s.presence.version{regular_pulse_delay(remaining,http_sse)}else{Duration::ZERO};
-                                    s.next_control=s.presence.next_pulse(now+delay);
+                                    s.next_control=if s.connection_lease{now}else{s.presence.next_pulse(now+delay)};
                                     s.pulse_failures=0;s.pulse_retry_at=now;
                                 }
-                            },Err(mut e)=>{s.lease_until=None;s.last_pulse_tag=None;s.pulse_failures=s.pulse_failures.saturating_add(1);s.pulse_retry_at=Instant::now()+if e.capacity(){receiver_retry_delay(s.pulse_failures,true)}else{Duration::from_millis((250u64<<s.pulse_failures.min(4)).min(4000))};
+                            },Err(mut e)=>{if !s.connection_lease||!e.retryable||scope_refusal(&e.code){s.lease_until=None;s.connection_lease=false;}s.last_pulse_tag=None;s.pulse_failures=s.pulse_failures.saturating_add(1);s.pulse_retry_at=Instant::now()+if e.capacity(){receiver_retry_delay(s.pulse_failures,true)}else{Duration::from_millis((250u64<<s.pulse_failures.min(4)).min(4000))};
                                 if e.code=="MAILBOX_LEASE_EXPIRED"{e.retryable=true;}
-                                if e.retryable{s.link_verified=false;s.state("RECONNECTING",Some(e.code));}else{s.fail(e);}
+                                if e.retryable{if !s.connection_lease{s.link_verified=false;s.state("RECONNECTING",Some(e.code));}}else{s.fail(e);}
                             }}},
                             Work::Ack(key,items,consumed,value)=>if let Some(s)=slots.get_mut(&key){s.busy=false;s.control_cancel=None;match value{Ok(value)=>{
                                 let stage=if consumed{"APPLICATION_CONSUMED"}else{"RECEIVER_STORED"};
@@ -1139,6 +1164,7 @@ pub(crate) async fn run(
                                 if value.is_err(){stream_failures=stream_failures.saturating_add(1);}else{stream_failures=0;}
                                 stream_retry=Instant::now()+if value.as_ref().err().is_some_and(Failure::capacity){receiver_retry_delay(stream_failures,true)}else{if value.is_ok(){Duration::from_millis(50)}else{receiver_retry_delay(stream_failures,false)}};
                                 for s in slots.values_mut().filter(|s|!s.blocked&&s.receive_fault.is_none()){s.link_verified=false;s.disconnects=s.disconnects.saturating_add(1);
+                                    if s.connection_lease{s.connection_lease=false;s.lease_until=None;s.next_control=Instant::now();}
                                     if value.is_err(){s.full_keys_at=None;s.next_keys=Instant::now();}
                                     if fatal{s.fail(Failure{no_effect:false,code:code.clone().unwrap_or_else(||"STREAM_VERIFICATION_FAILED".into()),retryable:false});}
                                     else{s.state("RECONNECTING",code.clone());
@@ -1196,6 +1222,7 @@ pub(crate) async fn run(
         if kinds.values().filter(|kind| matches!(kind, JobKind::Keys(_))).count() < 2 {
             let due = |s: &&Slot| s.enabled && !s.blocked && s.binding.pins.is_some()
                 && s.lease_until.is_some_and(|until| until > Instant::now()) && Instant::now() >= s.next_keys
+                && (!s.connection_lease||s.full_keys_at.is_none())
                 && !kinds.values().any(|kind| matches!(kind,JobKind::Keys(ws) if ws==&s.binding.options.workspace_id));
             let selected = slots.values().filter(due).find(|s| last_key_workspace.as_ref().is_none_or(|last| &s.binding.options.workspace_id > last))
                 .or_else(|| slots.values().find(due));
@@ -1253,7 +1280,8 @@ pub(crate) async fn run(
             let _ = store.wake_key_heads(&workspace);
         }
         for (key, s) in slots.iter_mut() {
-            s.signals.retain(|c| !c.is_closed());
+            s.retain_signals();
+            if s.lease_until.is_none_or(|at| at <= Instant::now()) {s.connection_lease=false;}
             if s.link_verified && s.lease_until.is_none_or(|at| at <= Instant::now()) {
                 s.link_verified=false;
                 s.state("RECONNECTING",Some("MAILBOX_LEASE_EXPIRED".into()));
@@ -1264,7 +1292,12 @@ pub(crate) async fn run(
             let stop=cancel.child_token();
             let work_key=key.clone();
             if let Some(pins)=&s.binding.pins {
-                if !s.pulse_busy && kinds.values().filter(|kind|matches!(kind,JobKind::Pulse(..))).count()<8 && Instant::now()>=s.pulse_retry_at && (Instant::now()>=s.next_control || s.lease_until.is_none_or(|at|at<=Instant::now()+Duration::from_secs(3))) {
+                let due=if s.connection_lease{
+                    s.published_presence_version!=Some(s.presence.version)
+                }else{
+                    Instant::now()>=s.next_control||s.lease_until.is_none_or(|at|at<=Instant::now()+Duration::from_secs(3))
+                };
+                if due&&!s.pulse_busy&&kinds.values().filter(|kind|matches!(kind,JobKind::Pulse(..))).count()<8&&Instant::now()>=s.pulse_retry_at {
                     let stop=cancel.child_token();
                     s.pulse_cancel=Some(stop.clone());
                     let access=access.clone(); let options=options.clone(); let work_key=work_key.clone();
@@ -1288,7 +1321,7 @@ pub(crate) async fn run(
                     }
                     let tag=participant_compact_receiving::observation_tag(&fence);
                     let compact=match (&active_stream,active_generation) {
-                        (Some(ReceivingStream::Compact(channel)),Some(generation)) if s.last_pulse_tag==Some(tag)=>
+                        (Some(ReceivingStream::Compact(channel)),Some(generation)) if !s.connection_lease&&s.last_pulse_tag==Some(tag)=>
                             channel.slot(pins).map(|slot|(channel.clone(),slot,generation)),
                         _=>None,
                     };
@@ -1584,6 +1617,8 @@ fn slot(binding: Binding) -> Slot {
         stream_id: None,
         disconnects: 0,
         lease_until: None,
+        connection_lease:false,
+        published_presence_version:None,
         next_control: Instant::now(),
         retry_at: Instant::now(),
         failures: 0,
@@ -1753,7 +1788,7 @@ async fn stream(
     let connection=cancel.child_token();
     let _close=connection.clone().drop_guard();
     let (mut compact,compact_failure)=if session.compact_receiving {
-        match participant_compact_receiving::connect(&session.transport,token,stream_id,identity,pins.clone(),connection.clone(),deadline,session.compact_batch_renewal,session.compact_scoped_subscriptions).await {
+        match participant_compact_receiving::connect(&session.transport,token,stream_id,identity,pins.clone(),connection.clone(),deadline,session.compact_batch_renewal,session.compact_scoped_subscriptions,session.compact_connection_lease).await {
             Ok(channel)=>(Some(channel),None),
             Err("CANCELLED")=>return Ok(()),
             Err(code)=>(None,Some(code)),
@@ -1826,6 +1861,13 @@ async fn stream(
                         if let Some(slot)=channel.slot(&pin){channel.detach(slot).await;}
                     }
                 }
+                continue;
+            },
+            participant_compact_receiving::Input::Leases(leases)=>{
+                tokio::select!{
+                    _=cancel.cancelled()=>return Ok(()),
+                    sent=frames.send(Frame::ConnectionLeases(generation,leases))=>sent.map_err(|_|Failure::code("INBOX_DRIVER_STOPPED"))?,
+                };
                 continue;
             },
             participant_compact_receiving::Input::Detached(pin)=>{

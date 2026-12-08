@@ -112,9 +112,26 @@ async fn native_two_spaces_attach_and_pause_without_reopening_compact_connection
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }).await.expect("second scope did not become live");
+    // The negotiated socket renews both leases, including one dynamically
+    // attached mailbox. This also catches a signed observation shortening it.
+    for options in [&first,&second]{
+        let scope=Scope{workspace_id:Some(options.workspace_id.clone()),..Default::default()};
+        tokio::time::timeout(Duration::from_secs(8),async{
+            loop{
+                let current=selected(&client,"structure.mailbox.get",&scope,
+                    json!({"mailbox_id":options.mailbox_id})) .await;
+                let mailbox=&current["mailbox"];
+                let until=mailbox["lease_until"].as_u64().unwrap();
+                let now=mailbox["server_time"].as_u64().unwrap();
+                if until.saturating_sub(now)>60_000{break;}
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.expect("socket did not establish its connection lease");
+    }
     let joined=service.counts().await;
     assert_eq!(joined["compact_wire"]["opened"],1,"{joined}");
     assert_eq!(joined["scope_wire"]["attach_requests"],1,"{joined}");
+    assert_eq!(joined["scope_wire"]["connection_probes"],1,"{joined}");
     client.unwatch(&second).await.unwrap();
     tokio::time::timeout(Duration::from_secs(8),async{
         loop{

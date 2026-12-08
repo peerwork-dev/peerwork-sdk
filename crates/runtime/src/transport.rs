@@ -221,7 +221,7 @@ impl AuthorizationWindow{
     pub(crate) fn expires_at_ms(&self)->u64{self.expires}
 }
 impl HttpTransport {
-    pub(crate) async fn mailbox_socket(&self, token: &str, scoped: bool) -> Result<reqwest::Upgraded, TransportError> {
+    pub(crate) async fn mailbox_socket(&self, token: &str, scoped: bool, connection_lease: bool) -> Result<reqwest::Upgraded, TransportError> {
         if token.len()>8192||!token.is_ascii(){return Err(TransportError::InvalidTrust);}
         let url=self.endpoint("/api/workspace/v1/structure/communication/socket")?;
         let nonce=tungstenite::handshake::client::generate_key();
@@ -231,6 +231,7 @@ impl HttpTransport {
             .header("Connection","Upgrade").header("Upgrade","websocket")
             .header("Sec-WebSocket-Version","13").header("Sec-WebSocket-Key",nonce);
         if scoped { request=request.header("X-Peerwork-Compact-Subscriptions","1"); }
+        if scoped&&connection_lease { request=request.header("X-Peerwork-Connection-Lease","1"); }
         let request=request.send();
         let deadline=tokio::time::Instant::now()+self.header_timeout;
         let response=tokio::time::timeout_at(deadline,self.measured_send(request))

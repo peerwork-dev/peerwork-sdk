@@ -51,7 +51,7 @@ if(!Number.isSafeInteger(shortGrant)||shortGrant!==0&&(shortGrant<5000||shortGra
 const sockets=compactReceiving?new (require('ws').WebSocketServer)({noServer:true,maxPayload:8196,perMessageDeflate:false}):null;
 const socketCounters={opened:0,request_bytes:0,response_bytes:0};
 const socketOrigins=new Map();
-const scopeTraffic={attach_requests:0,detach_requests:0};
+const scopeTraffic={attach_requests:0,detach_requests:0,connection_probes:0};
 sockets?.on('connection',ws=>{
  const socket=ws._socket,baseline=[socket.bytesRead,socket.bytesWritten];
  const duration=streamDurationOnce;
@@ -62,6 +62,7 @@ sockets?.on('connection',ws=>{
   if(!Buffer.isBuffer(data))return;
   if(data[0]===9)scopeTraffic.attach_requests++;
   if(data[0]===11)scopeTraffic.detach_requests++;
+  if(data[0]===13)scopeTraffic.connection_probes++;
  });
  socketOrigins.set(socket,baseline);
  ws.once('close',()=>{

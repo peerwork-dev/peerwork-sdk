@@ -11,6 +11,8 @@ use tokio_tungstenite::WebSocketStream;
 use tungstenite::{protocol::{Role,WebSocketConfig}, Message};
 
 pub(crate) const FEATURE:&str="compact-native-receiving-v1";
+pub(crate) const CONNECTION_LEASE_FEATURE:&str="compact-native-connection-lease-v1";
+pub(crate) const CONNECTION_LEASE_MS:u64=90000;
 pub(crate) const SCOPES_FEATURE:&str="compact-native-subscriptions-v1";
 pub(crate) const BATCH_FEATURE:&str="compact-native-renewal-batch-v1";
 pub(crate) const BATCH_LIMIT:usize=8;
@@ -26,6 +28,46 @@ const ATTACH:u8=9;
 const ATTACHED:u8=10;
 const DETACH:u8=11;
 const DETACHED:u8=12;
+const PROBE:u8=13;
+const PROBE_ACK:u8=14;
+const SCOPE_LEASES:u8=15;
+const IDLE_PROBE:Duration=Duration::from_secs(30);
+const PROBE_TIMEOUT:Duration=Duration::from_secs(10);
+const MAX_PROBE_INTERVAL:Duration=Duration::from_secs(60);
+
+struct Keepalive{
+    due:tokio::time::Instant,
+    last_sent:tokio::time::Instant,
+    serial:u32,
+    pending:Option<(u32,bool)>,
+}
+impl Keepalive{
+    fn new(now:tokio::time::Instant)->Self{
+        Self{due:now,last_sent:now,serial:0,pending:None}
+    }
+    fn probe(&mut self,now:tokio::time::Instant)->Option<[u8;5]>{
+        if self.pending.is_some_and(|(_,retry)|retry){return None;}
+        self.serial=self.serial.wrapping_add(1);
+        self.pending=Some(self.pending.map_or((self.serial,false),|(first,_)|(first,true)));
+        self.last_sent=now;
+        self.due=now+PROBE_TIMEOUT;
+        let mut frame=[PROBE,0,0,0,0];
+        frame[1..].copy_from_slice(&self.serial.to_be_bytes());
+        Some(frame)
+    }
+    fn acknowledge(&mut self,id:u32,now:tokio::time::Instant){
+        if self.pending.is_some_and(|(first,_)|id==first||id==self.serial){
+            self.pending=None;
+            self.due=(now+IDLE_PROBE).min(self.last_sent+MAX_PROBE_INTERVAL);
+        }
+    }
+    fn confirmed_traffic(&mut self,now:tokio::time::Instant){
+        if self.serial!=0&&self.pending.is_none(){
+            self.due=(now+IDLE_PROBE).min(self.last_sent+MAX_PROBE_INTERVAL);
+        }
+    }
+}
+
 type PendingReceipt=([u8;8],oneshot::Sender<Option<Value>>);
 
 struct Request {
@@ -37,6 +79,7 @@ pub(crate) enum Input {
     Data(Bytes),
     Attached(MailboxPins),
     Detached(MailboxPins),
+    Leases(Vec<(MailboxPins,std::time::Instant)>),
 }
 
 enum ScopeRequest {
@@ -209,10 +252,23 @@ where
     }
 }
 
+fn read_scope_leases(wire:&[u8])->Option<Vec<(usize,u64)>>{
+    let count=wire.get(1).copied()? as usize;
+    if !(1..=BATCH_LIMIT).contains(&count)||wire.len()!=2+count*5{return None;}
+    let mut slots=Vec::with_capacity(count);
+    for row in wire[2..].chunks_exact(5){
+        let slot=row[0] as usize;
+        let ttl=u32::from_be_bytes(row[1..].try_into().ok()?) as u64;
+        if slot>=BATCH_LIMIT||ttl==0||ttl>CONNECTION_LEASE_MS||slots.iter().any(|(seen,_)|*seen==slot){return None;}
+        slots.push((slot,ttl));
+    }
+    Some(slots)
+}
+
 pub(crate) async fn connect(transport:&HttpTransport,token:&str,stream_id:&str,identity:&KernelIdentity,pins:Vec<MailboxPins>,
-    cancel:KernelCancellationToken,deadline:tokio::time::Instant,batched:bool,scoped:bool)->Result<(CompactChannel,mpsc::Receiver<Input>),&'static str>{
+    cancel:KernelCancellationToken,deadline:tokio::time::Instant,batched:bool,scoped:bool,connection_lease:bool)->Result<(CompactChannel,mpsc::Receiver<Input>),&'static str>{
     let establish=async{
-        let upgraded=transport.mailbox_socket(token,scoped).await.map_err(|error|match error{
+        let upgraded=transport.mailbox_socket(token,scoped,connection_lease).await.map_err(|error|match error{
             crate::transport::TransportError::Timeout=>"COMPACT_UPGRADE_TIMEOUT",
             _=>"COMPACT_UPGRADE_FAILED",
         })?;
@@ -231,26 +287,27 @@ pub(crate) async fn connect(transport:&HttpTransport,token:&str,stream_id:&str,i
             reply.extend_from_slice(&identity.signing_key().sign(&proof).to_bytes());
             socket.send(Message::Binary(reply.into())).await.ok()?;
             match next_handshake_frame(&mut socket).await?.as_ref(){
-                [ACCEPTED]=>Some(false),
-                [ACCEPTED,1] if scoped=>Some(true),
+                [ACCEPTED]=>Some((false,false)),
+                [ACCEPTED,1] if scoped=>Some((true,false)),
+                [ACCEPTED,3] if scoped&&connection_lease=>Some((true,true)),
                 _=>None,
             }
         };
-        let scoped=tokio::time::timeout(Duration::from_secs(2),authenticate).await
+        let (scoped,connection_lease)=tokio::time::timeout(Duration::from_secs(2),authenticate).await
             .map_err(|_|"COMPACT_AUTH_TIMEOUT")?.ok_or("COMPACT_AUTH_FAILED")?;
-        Ok::<_, &'static str>((socket,scoped))
+        Ok::<_, &'static str>((socket,scoped,connection_lease))
     };
     let (mut socket,scoped)=tokio::select! {
         _=cancel.cancelled()=>return Err("CANCELLED"),
         _=tokio::time::sleep_until(deadline)=>return Err("COMPACT_GRANT_EXPIRED"),
         result=establish=>result?,
     };
-    Ok(drive(socket,pins,cancel,deadline,batched,scoped))
+    Ok(drive(socket,pins,cancel,deadline,batched,scoped,connection_lease))
 }
 
 fn drive<S>(
     mut socket:WebSocketStream<S>,pins:Vec<MailboxPins>,cancel:KernelCancellationToken,
-    deadline:tokio::time::Instant,batched:bool,scoped:bool,
+    deadline:tokio::time::Instant,batched:bool,scoped:bool,connection_lease:bool,
 )->(CompactChannel,mpsc::Receiver<Input>)
 where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
 {
@@ -266,10 +323,20 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
         let mut heads=HashMap::new();
         let mut scope_pending=None;
         let mut scope_id=0u32;
+        let mut keepalive=connection_lease.then(||Keepalive::new(tokio::time::Instant::now()));
         loop{
+            let probe_due=keepalive.as_ref().map_or(deadline,|probe|probe.due);
             tokio::select!{
                 _=cancel.cancelled()=>break,
                 _=tokio::time::sleep_until(deadline)=>break,
+                _=tokio::time::sleep_until(probe_due),if connection_lease=>{
+                    let Some(wire)=keepalive.as_mut().and_then(|probe|probe.probe(tokio::time::Instant::now())) else{break;};
+                    let sent=tokio::select!{
+                        _=cancel.cancelled()=>break,
+                        result=tokio::time::timeout(PROBE_TIMEOUT,socket.send(Message::Binary(wire.to_vec().into())))=>result,
+                    };
+                    if !matches!(sent,Ok(Ok(()))){break;}
+                },
                 request=rx.recv()=>{
                     let Some(request)=request else{break;};
                     let Some(first)=take_request(request,&mut pending) else{continue;};
@@ -319,6 +386,25 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
                     Some(Ok(Message::Binary(data))) if data.first()==Some(&DELIVERY)=>{
                         if delivery.try_send(Input::Data(data.slice(1..))).is_err(){break;}
                     },
+                    Some(Ok(Message::Binary(data))) if connection_lease&&data.len()==5&&data[0]==PROBE_ACK=>{
+                        keepalive.as_mut().unwrap().acknowledge(u32::from_be_bytes(data[1..].try_into().unwrap()),tokio::time::Instant::now());
+                    },
+                    Some(Ok(Message::Binary(data))) if connection_lease&&data.first()==Some(&SCOPE_LEASES)=>{
+                        let Some(leases)=read_scope_leases(&data) else{break;};
+                        let Ok(scopes)=channel_scopes.lock() else{break;};
+                        let mut renewed=Vec::with_capacity(leases.len());
+                        for (slot,ttl) in leases{
+                            let Some(pin)=scopes.get(slot).and_then(Option::as_ref) else{continue;};
+                            // Reserve propagation time; the service's fence is authoritative.
+                            let elapsed_budget=PROBE_TIMEOUT.as_millis() as u64;
+                            let budget=Duration::from_millis(ttl.saturating_sub(elapsed_budget));
+                            if !budget.is_zero(){
+                                let until=(tokio::time::Instant::now()+budget).min(deadline);
+                                renewed.push((pin.clone(),until.into_std()));
+                            }
+                        }
+                        if !renewed.is_empty()&&delivery.try_send(Input::Leases(renewed)).is_err(){break;}
+                    },
                     Some(Ok(Message::Binary(data))) if !batched&&data.first()==Some(&RECEIPT)&&data.len()>=10=>{
                         if !deliver_receipt(&data,&mut pending,&mut heads){break;}
                     },
@@ -328,6 +414,7 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
                     Some(Ok(Message::Binary(data))) if scoped&&data.len()==6&&data[0]==ATTACHED=>{
                         let Some(ScopePending::Attach{id,pin,reply})=scope_pending.take() else{break;};
                         if data[1..5]!=id.to_be_bytes(){break;}
+                        if let Some(probe)=&mut keepalive{probe.confirmed_traffic(tokio::time::Instant::now());}
                         if data[5]==255{let _=reply.send(false);continue;}
                         let slot=data[5] as usize;
                         if slot>=BATCH_LIMIT{break;}
@@ -351,7 +438,10 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
                             if delivery.try_send(Input::Detached(pin)).is_err(){break;}
                         }
                         if matches!(&scope_pending,Some(ScopePending::Detach{slot:expected,..}) if *expected==slot){
-                            if let Some(ScopePending::Detach{reply,..})=scope_pending.take(){let _=reply.send(true);}
+                            if let Some(ScopePending::Detach{reply,..})=scope_pending.take(){
+                                if let Some(probe)=&mut keepalive{probe.confirmed_traffic(tokio::time::Instant::now());}
+                                let _=reply.send(true);
+                            }
                         }
                     },
                     Some(Ok(Message::Pong(_)|Message::Ping(_)))=>{},
@@ -367,6 +457,39 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_probe_retries_once_and_expires_twenty_seconds_after_sending(){
+        let now=tokio::time::Instant::now();
+        let seconds=Duration::from_secs;
+        let mut probe=Keepalive::new(now);
+        assert_eq!(probe.probe(now).unwrap(),[PROBE,0,0,0,1]);
+        probe.acknowledge(2,now+seconds(1));
+        assert_eq!(probe.due,now+seconds(10));
+        probe.acknowledge(1,now);
+        assert_eq!(probe.due,now+seconds(30));
+        assert!(probe.probe(now+seconds(30)).is_some());
+        assert_eq!(probe.due,now+seconds(40));
+        assert!(probe.probe(now+seconds(40)).is_some());
+        assert_eq!(probe.due,now+seconds(50));
+        assert!(probe.probe(now+seconds(50)).is_none());
+    }
+
+    #[test]
+    fn confirmed_traffic_defers_idle_probe_only_within_the_lease_budget(){
+        let now=tokio::time::Instant::now();
+        let seconds=Duration::from_secs;
+        let mut probe=Keepalive::new(now);
+        probe.probe(now).unwrap();
+        probe.acknowledge(1,now);
+        probe.confirmed_traffic(now+seconds(20));
+        assert_eq!(probe.due,now+seconds(50));
+        probe.confirmed_traffic(now+seconds(49));
+        assert_eq!(probe.due,now+seconds(60));
+        probe.probe(now+seconds(60)).unwrap();
+        probe.confirmed_traffic(now+seconds(61));
+        assert_eq!(probe.due,now+seconds(70));
+    }
 
     #[test]
     fn batched_receipts_reconstruct_only_an_authenticated_scope_head() {
@@ -415,7 +538,7 @@ mod tests {
             let moved=test_pin("moved");
             let cancel=KernelCancellationToken::new();
             let deadline=tokio::time::Instant::now()+Duration::from_secs(4);
-            let (channel,mut input)=drive(client,vec![retained.clone()],cancel.clone(),deadline,true,true);
+            let (channel,mut input)=drive(client,vec![retained.clone()],cancel.clone(),deadline,true,true,false);
             let peer=async{
                 let Message::Binary(attach)=server.next().await.unwrap().unwrap() else{panic!("attach frame");};
                 assert_eq!(attach[0],ATTACH);
