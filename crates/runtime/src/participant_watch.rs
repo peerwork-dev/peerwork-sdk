@@ -1188,6 +1188,7 @@ pub(crate) async fn run(
         }
         slots.retain(|_, s| resident.paused(&s.binding.options) || s.enabled || s.busy || s.pulse_busy || s.signals.iter().any(|c| !c.is_closed()));
         if slots.is_empty() {
+            if let Some(c)=&stream_cancel{c.cancel();}
             continue;
         }
         if session.is_none()
@@ -1560,7 +1561,7 @@ pub(crate) async fn run(
         selected.sort_by(|a,b|(&a.workspace_id,&a.mailbox_id).cmp(&(&b.workspace_id,&b.mailbox_id)));
         let scope_key=json!(selected.iter().map(|p|(&p.workspace_id,&p.mailbox_id,&p.receiver_id,p.epoch,&p.membership_id,&p.destination_digest,p.binding_version)).collect::<Vec<_>>()).to_string();
         if stream_running&&stream_scopes!=scope_key{
-            if local_scopes{
+            if local_scopes&&!selected.is_empty(){
                 if let Some(updates)=&scope_updates{updates.send_replace(selected.clone());}
                 stream_scopes=scope_key.clone();
             }else{
