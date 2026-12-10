@@ -95,17 +95,23 @@ impl Presence {
     /// local probe. Renew before the service's10s host /15s key expiry, leaving
     /// 1s for dispatch and IO. Once the newest observation is uploaded, an old
     /// deadline cannot cause an immediate-pulse loop.
-    pub fn next_pulse(&self, regular: Instant) -> Instant {
-        let mut next = regular;
-        for (uploaded, current, seconds) in [
+    fn pending_upload_deadline(&self) -> Option<Instant> {
+        [
             (self.host_uploaded_at, self.host_at, 9),
             (self.keys_uploaded_at, self.keys_at, 14),
-        ] {
-            if let (Some(uploaded), Some(current)) = (uploaded, current) {
-                if current > uploaded { next = next.min(uploaded + Duration::from_secs(seconds)); }
-            }
-        }
-        next
+        ]
+        .into_iter()
+        .filter_map(|(uploaded, current, seconds)| {
+            let (uploaded, current) = (uploaded?, current?);
+            (current > uploaded).then_some(uploaded + Duration::from_secs(seconds))
+        })
+        .min()
+    }
+    pub fn next_pulse(&self, regular: Instant) -> Instant {
+        self.pending_upload_deadline().map_or(regular, |deadline| deadline.min(regular))
+    }
+    pub fn upload_due(&self, now: Instant) -> bool {
+        self.pending_upload_deadline().is_some_and(|deadline| deadline <= now)
     }
     pub fn uploaded(&mut self, snapshot: &Self) {
         self.host_uploaded_at = snapshot.host_at;

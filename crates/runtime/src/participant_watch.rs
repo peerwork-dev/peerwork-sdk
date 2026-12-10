@@ -1084,11 +1084,12 @@ pub(crate) async fn run(
                                         s.presence.keys_at=Some(s.presence.keys_at.map_or(started,|at|at.max(started)));
                                         // Each exact, authorized scope hint revalidates the
                                         // cached proof. A missing pulse still falls back to a read.
-                                        s.next_keys=now+Duration::from_secs(10);
+                                        s.next_keys=started+Duration::from_secs(10);
                                     }else if let Some(verify_by)=s.full_keys_at.map(|at|at+Duration::from_secs(120))
                                         .filter(|until|*until>now&&hint.get("intent_digest").is_none()&&s.presence.confirms_key_head(hint)&&local_key_present()){
                                         s.presence.keys_at=Some(s.presence.keys_at.map_or(started,|at|at.max(started)));
-                                        s.next_keys=verify_by;
+                                        // The key ID alone does not refresh its signed proof.
+                                        s.next_keys=s.next_keys.min(verify_by);
                                     }else if !hint.is_null(){
                                         s.next_keys=now;
                                     }else{
@@ -1223,7 +1224,6 @@ pub(crate) async fn run(
         if kinds.values().filter(|kind| matches!(kind, JobKind::Keys(_))).count() < 2 {
             let due = |s: &&Slot| s.enabled && !s.blocked && s.binding.pins.is_some()
                 && s.lease_until.is_some_and(|until| until > Instant::now()) && Instant::now() >= s.next_keys
-                && (!s.connection_lease||s.full_keys_at.is_none())
                 && !kinds.values().any(|kind| matches!(kind,JobKind::Keys(ws) if ws==&s.binding.options.workspace_id));
             let selected = slots.values().filter(due).find(|s| last_key_workspace.as_ref().is_none_or(|last| &s.binding.options.workspace_id > last))
                 .or_else(|| slots.values().find(due));
@@ -1295,6 +1295,7 @@ pub(crate) async fn run(
             if let Some(pins)=&s.binding.pins {
                 let due=if s.connection_lease{
                     s.published_presence_version!=Some(s.presence.version)
+                        || s.presence.upload_due(Instant::now())
                 }else{
                     Instant::now()>=s.next_control||s.lease_until.is_none_or(|at|at<=Instant::now()+Duration::from_secs(3))
                 };
@@ -1322,7 +1323,7 @@ pub(crate) async fn run(
                     }
                     let tag=participant_compact_receiving::observation_tag(&fence);
                     let compact=match (&active_stream,active_generation) {
-                        (Some(ReceivingStream::Compact(channel)),Some(generation)) if !s.connection_lease&&s.last_pulse_tag==Some(tag)=>
+                        (Some(ReceivingStream::Compact(channel)),Some(generation)) if s.last_pulse_tag==Some(tag)=>
                             channel.slot(pins).map(|slot|(channel.clone(),slot,generation)),
                         _=>None,
                     };

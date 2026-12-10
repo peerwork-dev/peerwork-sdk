@@ -145,6 +145,73 @@ async fn native_two_spaces_attach_and_pause_without_reopening_compact_connection
     client.close().await.unwrap();
 }
 
+
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[ignore="requires explicit local TEST PostgreSQL and compiled product fixture"]
+async fn negotiated_receiving_keeps_cached_body_keys_current() {
+    let service = Service::start();
+    service.config(json!({"clock_offset_ms": 1650})).await;
+    let directory = private_dir();
+    let config = configuration(directory.path(), &service.origin);
+    let client = ParticipantClient::open(config.clone()).await.unwrap();
+    let space = mutate(&client, "key-freshness-space", "structure.workspace.create",
+        &Scope::default(), json!({"name":"Key freshness fixture"})).await;
+    let id = space["workspace_id"].as_str().unwrap();
+    let scope = Scope { workspace_id: Some(id.into()), ..Default::default() };
+    let meta = selected(&client, "structure.workspace.get", &scope, json!({})).await;
+    let membership = meta["membership"]["membership_id"].as_str().unwrap();
+    let key = install_synthetic_key(&config, client.origin(), id, &[37;32], None);
+    mutate(&client, "set-key-freshness", "structure.content-key.set", &scope,
+        json!({"key_id":key,"expected_epoch":0,"expected_head_revision":null})).await;
+    let grant = mutate(&client, "grant-key-freshness", "structure.communication.grant.set", &scope,
+        json!({"actor_id":client.actor_id(),"membership_id":membership,
+            "expected_revision":null,"send":true,"receive":true})).await;
+    let options = WatchOptions {
+        workspace_id: id.into(),
+        mailbox_id: grant["mailbox"]["mailbox_id"].as_str().unwrap().into(),
+        membership_id: membership.into(),
+        consumer_id: "key-freshness".into(),
+        host_destination: Some("d".repeat(64)),
+    };
+    let _watch = client.watch(options.clone()).await.unwrap();
+    let get_mailbox = || async {
+        selected(&client, "structure.mailbox.get", &scope,
+            json!({"mailbox_id":options.mailbox_id})).await["mailbox"].clone()
+    };
+    let initial = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let mailbox = get_mailbox().await;
+            let local = client.inbox_metadata(&options).await.unwrap();
+            let remaining = mailbox["lease_until"].as_u64().unwrap()
+                .saturating_sub(mailbox["server_time"].as_u64().unwrap());
+            let key = &mailbox["presence"]["body_key"];
+            if remaining > 60_000 && key["state"] == "READY"
+                && key["currentness"] == "CURRENT" && local["presence"]["key_current"] == true {
+                break key["observed_at"].as_u64().unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }).await.expect("compact lease and body-key observation did not become current");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(34);
+    let mut newest_observation = initial;
+    while tokio::time::Instant::now() < deadline {
+        let local = client.inbox_metadata(&options).await.unwrap();
+        let mailbox = get_mailbox().await;
+        let key = &mailbox["presence"]["body_key"];
+        assert_eq!(local["presence"]["key_current"], true, "local key observation expired: {local}");
+        assert_eq!(key["state"], "READY", "server body-key state lapsed: {key}");
+        assert_eq!(key["currentness"], "CURRENT", "server key observation expired: {key}");
+        newest_observation = newest_observation.max(key["observed_at"].as_u64().unwrap());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let counts = service.counts().await;
+    assert!(newest_observation >= initial + 15_000, "service did not receive a newer observation");
+    assert_eq!(counts["compact_wire"]["opened"], 1, "{counts}");
+    assert!(counts["scope_wire"]["connection_probes"].as_u64().unwrap() >= 2, "{counts}");
+    client.unwatch(&options).await.unwrap();
+    client.close().await.unwrap();
+}
+
 #[tokio::test(flavor="multi_thread",worker_threads=2)]
 #[ignore="requires explicit local TEST PostgreSQL and compiled product fixture"]
 async fn shared_conversation_native_watch_mcp_reply_and_original_journal_recovery(){
