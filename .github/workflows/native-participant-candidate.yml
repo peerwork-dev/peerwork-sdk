@@ -15,10 +15,10 @@ on:
         type: string
         default: ''
       integration_target:
-        description: Also build this public API test binary for execution on local TEST
+        description: Select the public API test binary for execution on local TEST
         type: choice
-        options: [none, shared_conversation]
-        default: none
+        options: [shared_conversation, none]
+        default: shared_conversation
   push:
     branches: [work/native-participant-qualification]
 
