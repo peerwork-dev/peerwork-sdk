@@ -192,7 +192,8 @@ async fn negotiated_receiving_keeps_cached_body_keys_current() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }).await.expect("compact lease and body-key observation did not become current");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(34);
+    // Confirmed observation traffic can defer an idle probe to the 60s cap.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(70);
     let mut newest_observation = initial;
     while tokio::time::Instant::now() < deadline {
         let local = client.inbox_metadata(&options).await.unwrap();
@@ -208,7 +209,9 @@ async fn negotiated_receiving_keeps_cached_body_keys_current() {
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
     let counts = service.counts().await;
-    assert!(newest_observation >= initial + 15_000, "service did not receive a newer observation");
+    let observation_advance = newest_observation - initial;
+    assert!(observation_advance >= 55_000, "service stopped receiving fresh observations");
+    eprintln!("continued key freshness for 70s, server observation advanced {observation_advance}ms");
     assert_eq!(counts["compact_wire"]["opened"], 1, "{counts}");
     assert!(counts["scope_wire"]["connection_probes"].as_u64().unwrap() >= 2, "{counts}");
     client.unwatch(&options).await.unwrap();
