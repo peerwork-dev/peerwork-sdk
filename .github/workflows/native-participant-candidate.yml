@@ -66,18 +66,14 @@ jobs:
           restore-keys: |
             participant-v1-linux-x64-gnu-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '**/build.rs', 'third_party/**') }}-
             participant-v1-linux-x64-gnu-
-      - name: Build and exercise installed native process
+      - name: Build native package and selected integration executable
         shell: bash
+        env:
+          INTEGRATION_TARGET: ${{ inputs.integration_target || 'shared_conversation' }}
         run: |
           python tests/native-participant-build-contract.py
           python tests/native-release-policy.py
-          python tools/release/qualify-participant.py --target linux-x64-gnu
-      - name: Build selected public API qualification executable
-        if: ${{ inputs.integration_target == 'shared_conversation' }}
-        shell: bash
-        run: |
-          cargo test --release --locked -p peerwork-runtime --test shared_conversation --no-run --message-format=json > .participant-ci/linux-x64-gnu/integration-build.jsonl
-          python tools/release/stage-public-api-test.py shared_conversation .participant-ci/linux-x64-gnu/integration-build.jsonl .participant-ci/linux-x64-gnu/
+          python tools/release/qualify-participant.py --target linux-x64-gnu --integration-target "$INTEGRATION_TARGET"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ always() }}
         with:

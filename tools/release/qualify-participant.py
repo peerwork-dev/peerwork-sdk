@@ -126,6 +126,8 @@ def options(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--target', choices=TARGETS, required=True)
     parser.add_argument('--library-tests',action='append',default=[],choices=GROUPS+['onboarding_project::','onboarding_state::','onboarding_store::','onboarding_files::windows::tests'],help='Explicit affected library groups; semantic evidence is separate from native artifact smoke')
+    parser.add_argument('--integration-target', choices=['none', 'shared_conversation'], default='none',
+                        help='Stage a public API test executable for designated TEST')
     return parser.parse_args(argv)
 
 
@@ -210,6 +212,19 @@ def main():
     shutil.copy2(built, installed)
     run([sys.executable, 'tests/installed-participant-smoke.py', '--cli', str(installed)], 'installed-smoke.json')
     assert json.loads((output / 'installed-smoke.json').read_text())['state'] == 'PASS'
+    if args.integration_target != 'none':
+        # Reuse the CLI build's normalized Rust and C compiler environment.
+        # Cargo's JSON artifact stream must stay separate from build diagnostics.
+        integration = args.integration_target
+        build_log = output / 'integration-build.jsonl'
+        print(f'Native candidate stage: build {integration} integration executable', flush=True)
+        with build_log.open('w', encoding='utf-8') as stream:
+            subprocess.run(['cargo', 'test', '--release', '--locked', '-p', 'peerwork-runtime',
+                            '--test', integration, '--no-run', '--message-format=json'],
+                           cwd=root, env=env, stdout=stream, check=True)
+        run([sys.executable, 'tools/release/stage-public-api-test.py', integration,
+             str(build_log), str(output)], 'integration-stage.json')
+
     if args.target == 'linux-x64-gnu':
         symbols = subprocess.check_output(['readelf', '--version-info', installed], text=True)
         (output / 'symbol-versions.txt').write_text(symbols)
