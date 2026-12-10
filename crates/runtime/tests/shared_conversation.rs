@@ -184,10 +184,10 @@ async fn negotiated_receiving_keeps_cached_body_keys_current() {
             let local = client.inbox_metadata(&options).await.unwrap();
             let remaining = mailbox["lease_until"].as_u64().unwrap()
                 .saturating_sub(mailbox["server_time"].as_u64().unwrap());
-            let key = &mailbox["presence"]["body_key"];
-            if remaining > 60_000 && key["state"] == "READY"
-                && key["currentness"] == "CURRENT" && local["presence"]["key_current"] == true {
-                break key["observed_at"].as_u64().unwrap();
+            let observed = &mailbox["presence"]["body_key"];
+            if remaining > 60_000 && observed["key_id"] == key
+                && observed["currentness"] == "CURRENT" && local["presence"]["key_current"] == true {
+                break observed["observed_at"].as_u64().unwrap();
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -197,11 +197,14 @@ async fn negotiated_receiving_keeps_cached_body_keys_current() {
     while tokio::time::Instant::now() < deadline {
         let local = client.inbox_metadata(&options).await.unwrap();
         let mailbox = get_mailbox().await;
-        let key = &mailbox["presence"]["body_key"];
+        // The default mailbox read reports the observation timestamp without
+        // joining the key-head row used by public receiving status.
+        let observed = &mailbox["presence"]["body_key"];
+        assert_eq!(local["presence"]["body_key"]["state"], "READY", "local key state lapsed: {local}");
         assert_eq!(local["presence"]["key_current"], true, "local key observation expired: {local}");
-        assert_eq!(key["state"], "READY", "server body-key state lapsed: {key}");
-        assert_eq!(key["currentness"], "CURRENT", "server key observation expired: {key}");
-        newest_observation = newest_observation.max(key["observed_at"].as_u64().unwrap());
+        assert_eq!(observed["key_id"], key, "server observed a different key");
+        assert_eq!(observed["currentness"], "CURRENT", "server key observation expired: {observed}");
+        newest_observation = newest_observation.max(observed["observed_at"].as_u64().unwrap());
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
     let counts = service.counts().await;
