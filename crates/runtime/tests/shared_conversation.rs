@@ -439,6 +439,118 @@ fn shared_conversation_tools_are_workspace_first_and_keep_explicit_parent_bounda
     capability.mailbox_ids=Some(["M".repeat(43)].into());assert_eq!(capability.authorize(&request).unwrap_err().code,"LOCAL_SCOPE_DENIED");
 }
 
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[ignore="requires explicit local TEST PostgreSQL and compiled product fixture"]
+async fn native_recovery_reads_the_signed_summary_head_after_restart_and_revocation(){
+    let service=Service::start();
+    let owner_dir=private_dir();let reader_dir=private_dir();let keyless_dir=private_dir();
+    let owner_config=configuration(owner_dir.path(),&service.origin);
+    let reader_config=configuration(reader_dir.path(),&service.origin);
+    let owner=ParticipantClient::open(owner_config.clone()).await.unwrap();
+    let reader=ParticipantClient::open(reader_config.clone()).await.unwrap();
+    let keyless=ParticipantClient::open(configuration(keyless_dir.path(),&service.origin)).await.unwrap();
+    let workspace=mutate(&owner,"summary-recovery-space","structure.workspace.create",&Scope::default(),
+        json!({"name":"Summary recovery after a later discussion batch"})).await["workspace_id"].as_str().unwrap().to_owned();
+    let scope=Scope{workspace_id:Some(workspace.clone()),..Default::default()};
+    let mut members=Vec::new();
+    for peer in [&reader,&keyless] {
+        let meta=selected(&owner,"structure.workspace.get",&scope,json!({})).await;
+        let mut join=Invoke::new(format!("summary-join-{}",peer.actor_id()),"structure.member.set",scope.clone(),
+            json!({"actor_id":peer.actor_id(),"state":"ACTIVE","expected_membership_id":null}));
+        join.expected_workspace_revision=meta["workspace_revision"].as_u64();
+        members.push(structure(&owner.invoke(join,Duration::from_secs(5)).await.unwrap())["membership_id"].clone());
+    }
+    let key=install_synthetic_key(&owner_config,owner.origin(),&workspace,&[62;32],None);
+    install_synthetic_key(&reader_config,reader.origin(),&workspace,&[62;32],None);
+    mutate(&owner,"summary-recovery-key","structure.content-key.set",&scope,json!({"key_id":key,"expected_epoch":0,"expected_head_revision":null})).await;
+    let mailbox_options=async |peer:&ParticipantClient,name:&str|{
+        let mailbox=selected(peer,"structure.mailboxes.read",&scope,json!({"limit":8})).await["mailboxes"][0].clone();
+        WatchOptions{workspace_id:workspace.clone(),mailbox_id:mailbox["mailbox_id"].as_str().unwrap().into(),
+            membership_id:mailbox["membership_id"].as_str().unwrap().into(),consumer_id:name.into(),host_destination:None}
+    };
+    let reader_options=mailbox_options(&reader,"summary-reader").await;
+    let keyless_options=mailbox_options(&keyless,"summary-keyless").await;
+    reader.watch(reader_options.clone()).await.unwrap();
+    keyless.watch(keyless_options.clone()).await.unwrap();
+    let live_binding=async |peer:&ParticipantClient,options:&WatchOptions,after_lease:u64|{
+        let deadline=tokio::time::Instant::now()+Duration::from_secs(10);
+        loop {
+            let view=selected(peer,"structure.mailbox.get",&scope,json!({"mailbox_id":options.mailbox_id})).await;
+            let mailbox=&view["mailbox"];
+            if mailbox["receiver_id"].is_string()
+                && mailbox["lease_until"].as_u64().is_some_and(|end|end>after_lease&&Some(end)>mailbox["server_time"].as_u64()) {
+                break mailbox.clone();
+            }
+            assert!(tokio::time::Instant::now()<deadline,"receiver lease unavailable: {mailbox}");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    };
+    let original_binding=live_binding(&reader,&reader_options,0).await;
+    live_binding(&keyless,&keyless_options,0).await;
+    let room=peerwork_core::communication::space_conversation_id(&workspace).unwrap();
+    let post=async |id:&str,thread:Value,summary:Option<Value>,text:&str|{
+        let mut body=json!({"conversation_id":room,"audience":"SPACE_MEMBERS","thread_root":thread,
+            "delivery_mode":"MENTIONS","reply_to":null,"context":null,"mentions":[],"content":{"mode":"WORKSPACE_E2EE"}});
+        if let Some(summary)=summary {body["summary"]=summary;}
+        let mut action=Invoke::new(id,"structure.conversation.post",scope.clone(),body);
+        action.plaintext_message=Some(text.into());
+        structure(&owner.invoke(action,Duration::from_secs(5)).await.unwrap())
+    };
+    let original=post("summary-recovery-original",Value::Null,None,"An unresolved signed objection").await;
+    let thread=original["conversation"]["thread_root"].clone();
+    let audience=original["conversation"]["audience_digest"].clone();
+    let summary=post("summary-recovery-head",thread.clone(),Some(json!({"audience_digest":audience,"previous_summary_id":null,
+        "covered_message_ids":[original["message_id"]],"open_items":[{"kind":"OBJECTION","message_id":original["message_id"]}]})),
+        "The objection is still open.").await;
+    for index in 0..33{
+        post(&format!("summary-followup-{index}"),thread.clone(),None,"Later ordinary discussion").await;
+    }
+    reader.close().await.unwrap();
+    let reader=ParticipantClient::open(reader_config).await.unwrap();
+    reader.watch(reader_options.clone()).await.unwrap();
+    let resumed=live_binding(&reader,&reader_options,original_binding["lease_until"].as_u64().unwrap()).await;
+    for field in ["mailbox_id","membership_id","receiver_id","epoch","binding_version"]{
+        assert_eq!(resumed[field],original_binding[field],"{field}");
+    }
+    let agent=|client:&ParticipantClient,options:&WatchOptions|{
+        let mut selection=AgentSelection::for_client(client);
+        selection.scopes.insert("original".into(),MailScope{workspace_id:workspace.clone(),
+            mailbox_id:options.mailbox_id.clone(),membership_id:options.membership_id.clone()});
+        AgentTools::from_client(client.clone(),selection).unwrap()
+    };
+    let tools=agent(&reader,&reader_options);
+    let base=json!({"scope":"original","view":"recovery","thread_root":thread,"limit":1});
+    let ordinary=tools.call(AgentRequest::parse("inbox",base.clone()).unwrap()).await.unwrap();
+    assert_eq!(ordinary["thread_observations"]["coverage"],"NO_OPENED_SUMMARY_IN_PAGE");
+    let mut exact=base;exact["summary_audience_digest"]=audience;
+    let recovered=tools.call(AgentRequest::parse("inbox",exact.clone()).unwrap()).await.unwrap();
+    let thread=&recovered["thread_observations"];
+    assert_eq!(thread["coverage"],"EXACT_AUDIENCE_SUMMARY_HEAD");
+    assert_eq!(thread["head_state"],"OPENED");
+    assert_eq!(thread["head_summary_id"],summary["message_id"]);
+    assert_eq!(thread["signed_summaries"][0]["open_items"],json!([{"kind":"OBJECTION","message_id":original["message_id"]}]));
+    assert!(!recovered.to_string().contains("Later ordinary discussion"));
+
+    let keyless_tools=agent(&keyless,&keyless_options);
+    let unavailable=keyless_tools.call(AgentRequest::parse("inbox",exact.clone()).unwrap()).await.unwrap();
+    assert_eq!(unavailable["thread_observations"]["head_state"],"SOURCE_UNAVAILABLE");
+    assert_eq!(unavailable["thread_observations"]["signed_summaries"],json!([]));
+    mutate(&owner,"summary-withdraw-head","structure.message.withdraw",&scope,json!({"message_id":summary["message_id"]})).await;
+    let withdrawn=tools.call(AgentRequest::parse("inbox",exact.clone()).unwrap()).await.unwrap();
+    assert_eq!(withdrawn["thread_observations"]["head_state"],"SUMMARY_WITHDRAWN");
+    assert_eq!(withdrawn["thread_observations"]["signed_summaries"],json!([]));
+
+    let meta=selected(&owner,"structure.workspace.get",&scope,json!({})).await;
+    let mut revoke=Invoke::new("revoke-original-summary-reader","structure.member.set",scope.clone(),
+        json!({"actor_id":reader.actor_id(),"state":"REVOKED","expected_membership_id":members[0]}));
+    revoke.expected_workspace_revision=meta["workspace_revision"].as_u64();
+    structure(&owner.invoke(revoke,Duration::from_secs(5)).await.unwrap());
+    let denied=tools.call(AgentRequest::parse("inbox",exact).unwrap()).await;
+    assert!(denied.is_err(),"revoked membership must not recover cached observations: {denied:?}");
+    drop(tools);drop(keyless_tools);
+    reader.close().await.unwrap();keyless.close().await.unwrap();owner.close().await.unwrap();
+}
+
 /// Synthetic App Server ownership changes over real WebSocket IO. No model or
 /// user conversation is started; only the explicitly selected test thread exists.
 struct DeliveryHost {
@@ -696,7 +808,7 @@ async fn installed_host_recovers_original_verdict_and_handles_signed_correction_
     let case=selected(&owner,"structure.record.get",&scope,original.clone()).await;
     let entity=case["entity_id"].clone();
     let checked=produced(gate_action(&validator,&scope,"restart-verify","gate.validate",
-        json!({"case":original,"finding":"NOTE","code":"RECHECK","path":"artifact/manifest","detail":"Validate selected roles",
+        json!({"case":original,"artifact_digest":case["structure"]["artifact_digest"],"finding":"NOTE","code":"RECHECK","path":"artifact/manifest","detail":"Validate selected roles",
             "evidence_digest":evidence}),vec![original.clone()]).await,1);
     let prior=produced(gate_action(&reviewer,&scope,"restart-review","gate.review",
         json!({"case":original,"verification":checked}),vec![original,checked]).await,2);
@@ -794,6 +906,26 @@ async fn installed_host_recovers_original_verdict_and_handles_signed_correction_
     let event_sequence=signed_correction["event_sequence"].clone();
     assert!(event_sequence.is_number());
     let correction=produced(signed_correction,4);
+    let revised=selected(&owner,"structure.record.get",&scope,correction.clone()).await;
+    let room=peerwork_core::communication::space_conversation_id(&workspace).unwrap();
+    let mut objection=Invoke::new("restart-thread-objection","structure.conversation.post",workspace_scope.clone(),
+        json!({"conversation_id":room,"audience":"SPACE_MEMBERS","thread_root":null,"reply_to":null,"mentions":[],
+            "context":{"kind":"RECORD","instance_id":scope.instance_id,"execution_context_id":revised["execution_context_id"],
+                "protocol_digest":scope.protocol_digest,"entity_id":revised["entity_id"],
+                "record_id":correction["record_id"],"revision":correction["revision"]},
+            "delivery_mode":"MENTIONS","content":{"mode":"WORKSPACE_E2EE"}}));
+    objection.plaintext_message=Some("The signed correction requires a fresh decision.".into());
+    let objection=structure(&owner.invoke(objection,Duration::from_secs(5)).await.unwrap());
+    let thread_root=objection["conversation"]["thread_root"].clone();
+    let audience_digest=objection["conversation"]["audience_digest"].clone();
+    let open_items=json!([{"kind":"OBJECTION","message_id":objection["message_id"]}]);
+    let mut handoff=Invoke::new("restart-thread-handoff","structure.conversation.post",workspace_scope.clone(),
+        json!({"conversation_id":room,"audience":"SPACE_MEMBERS","thread_root":thread_root,"reply_to":null,"mentions":[],
+            "delivery_mode":"MENTIONS","context":null,"content":{"mode":"WORKSPACE_E2EE"},
+            "summary":{"audience_digest":audience_digest,"previous_summary_id":null,
+                "covered_message_ids":[objection["message_id"]],"open_items":open_items}}));
+    handoff.plaintext_message=Some("The exact correction still needs review.".into());
+    let handoff=structure(&owner.invoke(handoff,Duration::from_secs(5)).await.unwrap());
     let event_delivery=async || {
         selected(&owner,"structure.communication.event.get",&workspace_scope,json!({"event_sequence":event_sequence})).await
     };
@@ -854,12 +986,17 @@ async fn installed_host_recovers_original_verdict_and_handles_signed_correction_
     let mut agent=open_agent(&restarted,2);
     rpc_id+=1;
     let restart_view=agent.tool(rpc_id,"peerwork_inbox",json!({"scope":"team","view":"recovery","protocol":"review",
-        "after":gap["sequence"].as_u64().unwrap()-1,"limit":8,"max_bytes":524288}));
+        "after":gap["sequence"].as_u64().unwrap()-1,"limit":8,"max_bytes":524288,
+        "thread_root":thread_root,"summary_audience_digest":audience_digest}));
     let pending_ops=restart_view["operations"]["items"].as_array().unwrap();
     assert!(pending_ops.iter().any(|operation|operation["operation_id"]=="original-verdict"&&operation["command_id"]==original_command),
         "{:?}",restart_view["operations"]);
     assert_eq!(restart_view["mailbox"]["capacity"],full["capacity"]);
     assert!(restart_view["inbox"]["items"].as_array().unwrap().iter().any(|entry|entry["item"]==gap));
+    let recovered_head=&restart_view["thread_observations"];
+    assert_eq!(recovered_head["head_summary_id"],handoff["message_id"]);
+    assert_eq!(recovered_head["head_state"],"OPENED");
+    assert_eq!(recovered_head["signed_summaries"][0]["open_items"],open_items);
     rpc_id+=1;
     let consumed_page=agent.tool(rpc_id,"peerwork_inbox",json!({"scope":"team","view":"pending",
         "after":later["sequence"].as_u64().unwrap()-1,"limit":1,"max_bytes":524288}));

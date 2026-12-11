@@ -418,6 +418,7 @@ pub enum AgentRequest {
         #[serde(default)] after: Option<u64>,
         #[serde(default)] operations_after: Option<String>,
         #[serde(default)] thread_root: Option<String>,
+        #[serde(default)] summary_audience_digest: Option<String>,
         #[serde(default)] protocol: Option<String>,
         #[serde(default = "inbox_page_size")] limit: usize,
         #[serde(default = "inbox_byte_budget")] max_bytes: usize,
@@ -783,7 +784,8 @@ impl AgentTools {
             .ok_or_else(|| invalid("RESIDENT_BINDING_NOT_FOUND"))
     }
     async fn recovery_observations(
-        &self, name: &str, protocol: Option<&str>, operations_after: Option<&str>, thread: Option<&str>, limit: usize,
+        &self, name: &str, protocol: Option<&str>, operations_after: Option<&str>, thread: Option<&str>,
+        summary_audience: Option<&str>, limit: usize,
     ) -> Result<Value> {
         let scope = self.scope(name)?;
         let reader = self.directory_client(&scope.workspace_id);
@@ -819,24 +821,24 @@ impl AgentTools {
                 "recovery_arguments":{"operation_id":item["operation_id"],"workspace":if protocol.is_none(){Some(&scope.workspace_id)}else{None},"protocol":protocol}
             })).collect::<Vec<_>>();
         let thread_observations = if let Some(root) = thread {
-            let history = self.chat_read(Some(&scope.workspace_id), Some(root.to_owned()), None, None, 32, None).await?;
-            let mut by_audience = BTreeMap::new();
-            if let Some(messages) = history["messages"].as_array() {
-                for message in messages {
-                    let Some(opened) = message.get("body") else { continue; };
-                    let Some(summary) = opened.get("summary").filter(|v| v.is_object()) else { continue; };
-                    let Some(audience) = summary["audience_digest"].as_str() else { continue; };
-                    if opened["state"] == "OPENED" && opened["assurance"] == "AUTHOR_SIGNATURE_AND_AEAD" {
-                        by_audience.insert(audience.to_owned(), json!({
-                            "summary_id":message["message_id"],"audience_digest":audience,"observed_at":message["accepted_at"],
-                            "covered_message_ids":summary["covered_message_ids"],"open_items":summary["open_items"],
-                        }));
-                    }
-                }
+            let exact=summary_audience.is_some();
+            let history = self.chat_read(Some(&scope.workspace_id), Some(root.to_owned()), None, None,
+                if exact {1}else{32},summary_audience.map(str::to_owned),exact).await?;
+            if history.get("messages").is_none(){
+                let reason=history["result"]["structure"]["error"]["code"].as_str().unwrap_or("RECOVERY_THREAD_UNAVAILABLE");
+                json!({"thread_root":root,"coverage":"UNAVAILABLE","reason":reason,"signed_summaries":[]})
+            }else if let Some(audience)=summary_audience {
+                let candidate=&history["summary_candidate"];
+                let summary=recovery_summary(&candidate["previous_summary"]).into_iter().map(|(_,value)|value).collect::<Vec<_>>();
+                json!({"thread_root":root,"audience_digest":audience,"coverage":"EXACT_AUDIENCE_SUMMARY_HEAD",
+                    "as_of_sequence":history["conversation"]["sequence"],"head_state":candidate["state"],
+                    "head_summary_id":candidate["previous_summary_id"],"signed_summaries":summary})
+            }else{
+                let summaries=history["messages"].as_array().into_iter().flatten().filter_map(recovery_summary)
+                    .collect::<BTreeMap<_,_>>().into_values().collect::<Vec<_>>();
+                json!({"thread_root":root,"signed_summaries":summaries,"history_next_before":history["next_before_sequence"],
+                    "coverage":if summaries.is_empty(){"NO_OPENED_SUMMARY_IN_PAGE"}else{"OPEN_ITEMS_AT_SIGNED_SUMMARIES"}})
             }
-            let summaries = by_audience.into_values().collect::<Vec<_>>();
-            json!({"thread_root":root,"signed_summaries":summaries,"history_next_before":history["next_before_sequence"],
-                "coverage":if summaries.is_empty(){"NO_OPENED_SUMMARY_IN_PAGE"}else{"OPEN_ITEMS_AT_SIGNED_SUMMARIES"}})
         } else { Value::Null };
         let mailbox = &mailbox["mailbox"];
         Ok(json!({"scope":name,"mailbox":{
@@ -1005,7 +1007,7 @@ impl AgentTools {
                     "observation":observation,"model_response":"NOT_ATTESTED","business_completion":"NOT_ATTESTED"}))
             }
             request @ AgentRequest::Subscriptions { .. } => self.subscriptions(request).await,
-            AgentRequest::Chat{workspace,thread_root,after_sequence,before_sequence,summary_audience_digest,limit}=>self.chat_read(workspace.as_deref(),thread_root,after_sequence,before_sequence,limit,summary_audience_digest).await,
+            AgentRequest::Chat{workspace,thread_root,after_sequence,before_sequence,summary_audience_digest,limit}=>self.chat_read(workspace.as_deref(),thread_root,after_sequence,before_sequence,limit,summary_audience_digest,false).await,
             AgentRequest::Post{workspace,operation_id,text,thread_root,reply_to,context,mentions,delivery_mode,summary,retain_for_ms,wait_ms}=>{let ws=self.selected_workspace(workspace.as_deref())?;self.chat_post(&ws,operation_id,text,thread_root,reply_to,context,mentions,delivery_mode,summary,retain_for_ms,wait_ms).await},
             AgentRequest::MemberName { workspace, name, operation_id, expected_revision } => self.set_member_name(workspace.as_deref(),name,operation_id,expected_revision).await,
             AgentRequest::Availability { workspace,membership_id,state,operation_id,expected_revision,valid_for_ms } => self.set_availability(workspace.as_deref(),membership_id,state,operation_id,expected_revision,valid_for_ms).await,
@@ -1039,19 +1041,21 @@ impl AgentTools {
                 }
                 Err(invalid("SHARED_CONVERSATION_REQUIRED"))
             }
-            AgentRequest::InboxRead {scope,batch,view,cursor,after,operations_after,thread_root,protocol,limit,max_bytes} => {
+            AgentRequest::InboxRead {scope,batch,view,cursor,after,operations_after,thread_root,summary_audience_digest,protocol,limit,max_bytes} => {
                 validate_page(after.unwrap_or(0), limit)?;
                 if !(2048..=1048576).contains(&max_bytes) { return Err(invalid("INBOX_BYTE_BUDGET_INVALID")); }
                 let view = view.as_deref().unwrap_or(if after.is_some() { "pending" } else { "fresh" });
                 if !matches!(view,"fresh"|"active"|"pending"|"recovery")
                     || (batch.is_some() && (after.is_some() || view != "fresh"))
-                    || view != "recovery" && (operations_after.is_some() || protocol.is_some() || thread_root.is_some())
+                    || view != "recovery" && (operations_after.is_some() || protocol.is_some() || thread_root.is_some() || summary_audience_digest.is_some())
+                    || summary_audience_digest.is_some() && thread_root.is_none()
                 {
                     return Err(invalid("INBOX_SELECTION_INVALID"));
                 }
                 let recovery = if view == "recovery" {
                     let name = scope.as_deref().ok_or_else(|| invalid("INBOX_SCOPE_REQUIRED"))?;
-                    Some(self.recovery_observations(name, protocol.as_deref(), operations_after.as_deref(), thread_root.as_deref(), limit).await?)
+                    Some(self.recovery_observations(name, protocol.as_deref(), operations_after.as_deref(), thread_root.as_deref(),
+                        summary_audience_digest.as_deref(),limit).await?)
                 } else { None };
                 let inbox_view = if recovery.is_some() {
                     if after.is_some() { "pending" } else { "active" }
@@ -1341,6 +1345,15 @@ impl AgentTools {
         }
     }
 }
+fn recovery_summary(message: &Value) -> Option<(&str, Value)> {
+    let opened=message.get("body")?;
+    if opened["state"]!="OPENED"||opened["assurance"]!="AUTHOR_SIGNATURE_AND_AEAD" {return None;}
+    let summary=opened.get("summary")?;
+    let audience=summary["audience_digest"].as_str()?;
+    Some((audience,json!({"summary_id":message["message_id"],"audience_digest":audience,"observed_at":message["accepted_at"],
+        "covered_message_ids":summary["covered_message_ids"],"open_items":summary["open_items"]})))
+}
+
 fn validate_page(after: u64, limit: usize) -> Result<()> {
     if after > 9_007_199_254_740_991 || !(1..=32).contains(&limit) {
         Err(invalid("INBOX_SELECTION_INVALID"))
@@ -1492,7 +1505,7 @@ pub fn catalog() -> Vec<Value> {
         tool("context","Inspect missing/ambiguous selection, capabilities or delivery. Use loaded tools directly for ordinary work.",json!({}),&[],true),
         tool("reachability","List Space Peers, names and availability. Contacts pin membership; diagnostic=true inspects scope. Receiving is not model activity.",json!({"workspace":text,"actor":text,"cursor":text,"limit":page,"scope":text,"contact":text,"diagnostic":{"type":"boolean","default":false}}),&[],true),
         tool("reply","Reply using verified scope/item routing. Keep operation_id and recover uncertainty. Does not consume.",json!({"scope":text,"item":item,"operation_id":text,"text":text,"wait_ms":budget}),&["scope","item","operation_id","text"],false),
-        tool("inbox","Read verified inbox items or a recovery view with mailbox watermarks and unsettled operations. Follow inbox and operation cursors separately. Consume after handling.",json!({"scope":text,"batch":text,"view":{"type":"string","enum":["fresh","active","pending","recovery"]},"cursor":text,"after":number,"operations_after":text,"thread_root":text,"protocol":protocol_selector,"limit":page,"max_bytes":{"type":"integer","minimum":2048,"maximum":1048576,"default":16384}}),&[],true),
+        tool("inbox","Read verified inbox items or a recovery view with mailbox watermarks and unsettled operations. Follow inbox and operation cursors separately. Consume after handling.",json!({"scope":text,"batch":text,"view":{"type":"string","enum":["fresh","active","pending","recovery"]},"cursor":text,"after":number,"operations_after":text,"thread_root":text,"summary_audience_digest":{"type":"string","pattern":"^[a-f0-9]{64}$","description":"Recover the latest summary for this exact frozen audience in the selected thread."},"protocol":protocol_selector,"limit":page,"max_bytes":{"type":"integer","minimum":2048,"maximum":1048576,"default":16384}}),&[],true),
         tool("delivery","Inspect or control original automatic delivery. Host push can use a queue. A fresh automatic batch read verifies wake in the current session. Preserves pending work.",json!({"mode":{"type":"string","enum":["status","pause","resume","self_test"]},"scope":text}),&["mode"],false),
         tool("listen","AGY background wait for a compact notice on an unbound native inbox. Keep an existing destination that already wakes this session. Read and rearm before long work, then consume handled items. Keep working or end the turn. Optional scope; default all inboxes. Requires host background execution.",json!({"scope":text}),&[],true),
         tool("consume","Consume handled items; signed ACK uploads asynchronously. Does not imply reply or task completion.",json!({"scope":text,"items":{"type":"array","minItems":1,"maxItems":32,"items":item}}),&["scope","items"],false),

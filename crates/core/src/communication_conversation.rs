@@ -545,6 +545,10 @@ pub(super) fn verify_read_with_proofs(result:&WireValue,command:&WireValue,prepa
             let frontier=number(head,"sequence")?;let messages=array(result,"messages",32)?;let limit=body.get("limit").map(|_|number(body,"limit")).transpose()?.unwrap_or(20);
             if messages.len() as u64>limit {return Err(CommunicationError);}
             let requested_audience=body.get("summary_audience_digest").map(|_|text(body,"summary_audience_digest")).transpose()?;
+            if body.get("summary_head_only").is_some()
+                && (!flag(body,"summary_head_only")?||requested_audience.is_none()||!messages.is_empty()||flag(result,"more")?) {
+                return Err(CommunicationError);
+            }
             if let Some(selected_audience)=requested_audience.as_deref() {
                 let candidate=result.get("summary_candidate").ok_or(CommunicationError)?;
                 exact(candidate,&["thread_root","audience_digest","previous_summary","previous_summary_id","covered_message_ids"])?;

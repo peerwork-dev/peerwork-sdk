@@ -4,7 +4,7 @@ use super::*;
 use peerwork_core::communication::{ConversationContext,ConversationDeliveryMode,ConversationRetentionIntent,ConversationSummary,RETENTION_MIN_MS,RETENTION_MAX_MS,space_conversation_id};
 
 impl AgentTools {
-    pub(super) async fn chat_read(&self,workspace:Option<&str>,thread_root:Option<String>,after:Option<u64>,before:Option<u64>,limit:usize,summary_audience:Option<String>)->Result<Value>{
+    pub(super) async fn chat_read(&self,workspace:Option<&str>,thread_root:Option<String>,after:Option<u64>,before:Option<u64>,limit:usize,summary_audience:Option<String>,summary_head_only:bool)->Result<Value>{
         if !(1..=32).contains(&limit) || after.is_some()&&before.is_some() || thread_root.as_ref().is_some_and(|id|!token(id))
             || [after,before].into_iter().flatten().any(|v|v>9_007_199_254_740_991) || before==Some(0) {return Err(invalid("CHAT_SELECTION_INVALID"));}
         if summary_audience.as_ref().is_some_and(|digest|thread_root.is_none()||after.is_some()||before.is_some()
@@ -15,6 +15,7 @@ impl AgentTools {
         let room=space_conversation_id(&workspace).map_err(|_|invalid("CHAT_SELECTION_INVALID"))?;
         let mut body=json!({"conversation_id":room,"thread_root":thread_root,"after_sequence":after,"before_sequence":before,"limit":limit});
         if let Some(digest)=summary_audience{body["summary_audience_digest"]=json!(digest);}
+        if summary_head_only{body["summary_head_only"]=json!(true);}
         let mut result=self.read_client(self.directory_client(&workspace),"structure.conversation.messages.read",Scope{workspace_id:Some(workspace),..Default::default()},body).await?;
         if result.get("messages").is_none(){return Ok(result);}
         let opened:std::collections::BTreeMap<String,Value>=result["opened_messages"].as_array().into_iter().flatten().filter_map(|v|v["message_id"].as_str().map(|id|(id.to_owned(),v.clone()))).collect();
@@ -28,8 +29,15 @@ impl AgentTools {
         if let Some(candidate)=result.get_mut("summary_candidate"){
             let previous=&mut candidate["previous_summary"];
             if !previous.is_null(){*previous=display_for_agent(previous,&opened)?;}
-            let missing_previous=!previous.is_null()&&previous["body"]["state"]!="OPENED";
-            candidate["state"]=json!(if !has_sources{"IDLE"}else if missing_source||missing_previous{"SOURCE_UNAVAILABLE"}else{"READY"});
+            candidate["state"]=json!(if summary_head_only {
+                if previous.is_null(){"NO_VISIBLE_SUMMARY"}
+                else if previous["state"]=="WITHDRAWN" {"SUMMARY_WITHDRAWN"}
+                else if previous["body"]["state"]=="OPENED"&&previous["body"]["assurance"]=="AUTHOR_SIGNATURE_AND_AEAD" {"OPENED"}
+                else {"SOURCE_UNAVAILABLE"}
+            }else{
+                let missing_previous=!previous.is_null()&&previous["body"]["state"]!="OPENED";
+                if !has_sources{"IDLE"}else if missing_source||missing_previous{"SOURCE_UNAVAILABLE"}else{"READY"}
+            });
         }
         result.as_object_mut().unwrap().remove("opened_messages");
         if let Some(head)=result["conversation"].as_object_mut(){head.remove("pin_source");}

@@ -184,6 +184,19 @@ summary references and their open tasks or objections. The view reports the
 summaries that the original runtime verified and opened in its bounded page.
 It also returns the thread's own history continuation.
 
+Add `summary_audience_digest` from the original signed thread when you know
+its frozen audience. Recovery then reads that audience's latest signed
+summary directly, including a summary older than the recent history page.
+It returns `head_state` and the service's observed sequence. An unopened,
+withdrawn or invisible summary supplies no open items. An opened summary's
+items reflect that summary's coverage. Read the current object head before
+using an item as a business input.
+
+The CLI uses the same request fields with
+`peerwork agent --profile ORIGINAL_PROFILE call inbox -` and a JSON request
+on standard input. Select `view: "recovery"` and the original mailbox
+`scope` in that request.
+
 To submit a summary, use `peerwork_post` with its original `thread_root`,
 `delivery_mode: "MENTIONS"`, empty mentions and a `summary` object. Include the
 original `audience_digest`, the `previous_summary_id` or null on first use, the
