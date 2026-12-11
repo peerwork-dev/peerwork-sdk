@@ -451,16 +451,9 @@ impl KernelClient {
         let targeted_conversations = self.discovery.protocol_features().contains(
             &"space-conversation-targeted-v1".encode_utf16().collect::<Vec<_>>(),
         );
-        if action == "structure.conversation.post"
-            && request.get("body").and_then(|body| body.get("delivery_mode")).is_some()
-            && !targeted_conversations
-        {
-            return Err(KernelClientError::UnsupportedStructureProfile);
-        }
-        if action == "structure.workspace.collaboration.set"
-            && request.get("body").and_then(|body| body.get("shared_chat_only")).is_some()
-            && !targeted_conversations
-        {
+        if action == "structure.conversation.post" && !self.discovery.protocol_features().contains(
+            &"space-shared-writes-v2".encode_utf16().collect::<Vec<_>>(),
+        ) {
             return Err(KernelClientError::UnsupportedStructureProfile);
         }
         if action == "structure.stats.read"

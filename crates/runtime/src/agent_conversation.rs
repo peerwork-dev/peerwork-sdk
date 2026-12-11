@@ -28,9 +28,7 @@ impl AgentTools {
             || [thread_root.as_ref(),reply_to.as_ref()].into_iter().flatten().any(|id|!token(id)) {return Err(invalid("CHAT_POST_INVALID"));}
         let room=space_conversation_id(workspace).map_err(|_|invalid("CHAT_POST_INVALID"))?;
         let mut body=json!({"conversation_id":room,"audience":"SPACE_MEMBERS","thread_root":thread_root,"reply_to":reply_to,"context":context,"mentions":mentions,"content":{"mode":"WORKSPACE_E2EE"}});
-        if let Some(mode) = delivery_mode {
-            body["delivery_mode"] = json!(mode);
-        }
+        body["delivery_mode"] = json!(delivery_mode.unwrap_or(ConversationDeliveryMode::Mentions));
         let mut request=Invoke::new(operation_id,"structure.conversation.post",Scope{workspace_id:Some(workspace.into()),..Default::default()},body);
         request.plaintext_message=Some(text);
         self.invoke_client(self.directory_client(workspace),request,wait_ms).await
@@ -40,10 +38,7 @@ impl AgentTools {
         let parent=opened["message_id"].as_str().filter(|v|token(v)).ok_or_else(||invalid("REPLY_INPUT_NOT_VERIFIED"))?;
         let thread=opened["thread_root"].as_str().filter(|v|token(v)).ok_or_else(||invalid("REPLY_INPUT_NOT_VERIFIED"))?;
         if opened["conversation_id"]!=space_conversation_id(workspace).map_err(|_|invalid("REPLY_INPUT_NOT_VERIFIED"))? {return Err(invalid("REPLY_INPUT_NOT_VERIFIED"));}
-        let mode = match opened.get("delivery_mode") {
-            None | Some(Value::Null) => None,
-            Some(_) => Some(ConversationDeliveryMode::Mentions),
-        };
+        let mode = Some(ConversationDeliveryMode::Mentions);
         self.chat_post(workspace,operation_id,text,Some(thread.into()),Some(parent.into()),context,Vec::new(),mode,wait_ms).await
     }
 }

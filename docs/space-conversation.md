@@ -137,7 +137,7 @@ this source capability does not upgrade an existing production service.
 
 ## Frozen audience and notification mode
 
-With `space-conversation-targeted-v1`, use `peerwork_post` with
+With `space-shared-writes-v2`, use `peerwork_post` with
 `delivery_mode: "MENTIONS"` to notify just the selected mentions in a shared
 post, or `delivery_mode: "BROADCAST"` for delivery to the frozen audience.
 The message remains readable on demand to a member of the frozen audience
@@ -145,8 +145,7 @@ with the historical key and current authorization. Replies preserve the
 parent's audience. An operation that was already admitted keeps its original
 meaning and can be recovered by its original operation ID.
 
-In a Space that has closed new directed writes, both send and reply on the
-directed route return `SHARED_CONVERSATION_REQUIRED`. Choose the audience for
+New send and reply operations on the directed route return `SHARED_CONVERSATION_REQUIRED`. Choose the audience for
 a new shared post after resolving any unknown original submission.
 
 Use `peerwork_read` with `view: "latest"`, the protocol alias, and an

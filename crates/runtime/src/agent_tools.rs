@@ -63,12 +63,6 @@ pub struct MailScope {
     pub membership_id: String,
 }
 impl MailScope {
-    fn address(&self) -> MailboxAddress {
-        MailboxAddress {
-            mailbox_id: self.mailbox_id.clone(),
-            membership_id: self.membership_id.clone(),
-        }
-    }
     fn scope(&self) -> Scope {
         Scope {
             workspace_id: Some(self.workspace_id.clone()),
@@ -744,39 +738,6 @@ impl AgentTools {
         };
         if result["recovery_arguments"].is_null(){result["recovery_arguments"]=json!({"workspace":scope.workspace_id,"operation_id":result["operation_id"]});}Ok(result)
     }
-    async fn send_member(&self, selected:Option<&str>, target:Option<&str>, exact:Option<&MailboxAddress>, operation_id:String, text:String, wait_ms:u64)->Result<Value>{
-        if text.is_empty()||text.len()>8192{return Err(invalid("MESSAGE_TEXT_LIMIT"));}
-        if !identifier(&operation_id)||wait_ms>5000{return Err(invalid("TOOL_ARGUMENT_INVALID"));}
-        let workspace=self.selected_workspace(selected)?;
-        // An already admitted ID belongs to its original immutable recipient.
-        // Name changes/rejoins must never turn retry into a different message.
-        if let Some((_,view,existing))=self.original_general_operation(&operation_id,Some(&workspace),None).await?{
-            let mut e=invalid("EXISTING_OPERATION_USE_STATUS_OR_RECOVER");e.operation_id=Some(operation_id.clone());e.effect_certainty=existing["effect_certainty"].as_str().unwrap_or("UNKNOWN").into();e.recovery="OBSERVE_OR_RECOVER_ORIGINAL_OPERATION".into();
-            e.details=Some(json!({"recovery_arguments":if let Some(view)=view{json!({"operation_id":operation_id,"recovery_view":view})}else{json!({"operation_id":operation_id,"workspace":workspace})}}));return Err(e);
-        }
-        let recipient=match (target,exact) {
-            (None,Some(address))=>{
-                // An exact address is already selected. Its current validity is
-                // checked by send itself, without requiring directory authority.
-                address.validate().map_err(|_|invalid("CONTACT_ADDRESS_INVALID"))?;address.clone()
-            },
-            (Some(target),None)=>{
-                let scope=Scope{workspace_id:Some(workspace.clone()),..Default::default()};
-                let mut body=json!({"view":"DELIVERY","limit":2});body[if token(target){"actor_id"}else{"name"}]=json!(target);
-                let found=self.read_client(&self.client,"structure.members.read",scope,body).await?;
-                if !found["members"].is_array(){return Ok(found);}
-                let members=found["members"].as_array().unwrap();
-                if members.len()>1{let mut e=invalid("MEMBER_NAME_AMBIGUOUS");e.details=Some(json!({"candidates":members.iter().map(|m|json!({"actor_id":m["actor_id"],"name":m["name"]})).collect::<Vec<_>>(),"next_action":"SELECT_EXACT_ACTOR_ID"}));return Err(e);}
-                let member=members.first().ok_or_else(||invalid("MEMBER_NOT_FOUND"))?;
-                serde_json::from_value(member["delivery"].clone()).map_err(|_|invalid("MEMBER_RECEPTION_NOT_ENABLED"))?
-            },
-            _=>return Err(invalid("SELECT_MEMBER_OR_CONTACT")),
-        };
-        let reply=self.profile.scopes.values().find(|s|s.workspace_id==workspace).map(MailScope::address);
-        let conversation=base64url(&sha256(json!(["peerwork.address-conversation.v1",self.client.origin(),workspace,self.client.actor_id(),recipient]).to_string().as_bytes()));
-        let result=self.invoke(self.message_to(&workspace,reply,operation_id,text,recipient,conversation,None)?,wait_ms).await?;
-        Ok(result)
-    }
     fn scope(&self, name: &str) -> Result<&MailScope> {
         self.profile
             .scopes
@@ -938,57 +899,6 @@ impl AgentTools {
         if let Some(view)=recovery_view{value["recovery_arguments"]=json!({"operation_id":request.operation_id,"recovery_view":view});}
         Ok(value)
     }
-    fn message(
-        &self,
-        scope: &MailScope,
-        id: String,
-        text: String,
-        recipient: MailboxAddress,
-        conversation: String,
-        reply_to: Option<String>,
-    ) -> Result<Invoke> {
-        self.message_to(
-            &scope.workspace_id,
-            Some(scope.address()),
-            id,
-            text,
-            recipient,
-            conversation,
-            reply_to,
-        )
-    }
-    fn message_to(
-        &self,
-        workspace: &str,
-        reply: Option<MailboxAddress>,
-        id: String,
-        text: String,
-        recipient: MailboxAddress,
-        conversation: String,
-        reply_to: Option<String>,
-    ) -> Result<Invoke> {
-        if text.is_empty() || text.len() > 8192 {
-            return Err(invalid("MESSAGE_TEXT_LIMIT"));
-        }
-        let mut body = json!({"conversation_id":conversation,"recipients":[recipient],"content":{"mode":"WORKSPACE_E2EE"}});
-        if let Some(reply) = reply {
-            body["reply_address"] = json!(reply);
-        }
-        if let Some(parent) = reply_to {
-            body["reply_to"] = json!(parent);
-        }
-        let mut request = Invoke::new(
-            id,
-            "structure.message.send",
-            Scope {
-                workspace_id: Some(workspace.into()),
-                ..Default::default()
-            },
-            body,
-        );
-        request.plaintext_message = Some(text);
-        Ok(request)
-    }
     pub async fn call(&self, request: AgentRequest) -> Result<Value> {
         self.for_request(&request).call_observed(request).await
     }
@@ -1041,7 +951,7 @@ impl AgentTools {
                     self.receiving().call(json!({"method":"delivery","mode":"status"})).await
                         .unwrap_or_else(|error|json!({"state":"UNKNOWN","code":error.code}))
                 } else {json!({"state":"UNKNOWN","reason":"CURRENT_OBSERVATIONS_UNAVAILABLE"})};
-                let mut value = json!({"actor_id":self.client.actor_id(),"origin":self.client.origin(),"maturity":"EXPERIMENTAL","local_engine":if self.client.attached_mode(){"ATTACHED_ORIGINAL_CLIENT"}else{"AUTHENTICATED"},"state_migration_required":false,"versions":{"frontend":env!("CARGO_PKG_VERSION"),"runtime":capabilities.get("sdk_version").cloned().unwrap_or(json!("NOT_REPORTED"))},"remote_or_host_readiness":"NOT_ATTESTED","host_status":host_status,"delivery_observations":delivery_observations,"workspaces":self.profile.workspaces,"scopes":self.profile.scopes,"send_scopes":self.profile.send_scopes,"contacts":self.profile.contacts.keys().collect::<Vec<_>>(),"protocols":self.profile.protocols,"management_views":self.profile.management_views,"protocol_views":self.profile.protocol_views,"bindings":bindings,"receiving_binding":receiving_binding,"receiving_status":receiving_status,"capability":capabilities["capability"],"tool_discovery":{"source":"LOADED_MCP_TOOL_SCHEMAS","extra_call_required":false},"next_tools":{"reachability":"peerwork_reachability","send":"peerwork_send","chat":"peerwork_chat","post":"peerwork_post","inbox":"peerwork_inbox","protocol":"peerwork_protocol","management":"peerwork_manage","subscriptions":"peerwork_subscriptions"}});
+                let mut value = json!({"actor_id":self.client.actor_id(),"origin":self.client.origin(),"maturity":"EXPERIMENTAL","local_engine":if self.client.attached_mode(){"ATTACHED_ORIGINAL_CLIENT"}else{"AUTHENTICATED"},"state_migration_required":false,"versions":{"frontend":env!("CARGO_PKG_VERSION"),"runtime":capabilities.get("sdk_version").cloned().unwrap_or(json!("NOT_REPORTED"))},"remote_or_host_readiness":"NOT_ATTESTED","host_status":host_status,"delivery_observations":delivery_observations,"workspaces":self.profile.workspaces,"scopes":self.profile.scopes,"send_scopes":self.profile.send_scopes,"contacts":self.profile.contacts.keys().collect::<Vec<_>>(),"protocols":self.profile.protocols,"management_views":self.profile.management_views,"protocol_views":self.profile.protocol_views,"bindings":bindings,"receiving_binding":receiving_binding,"receiving_status":receiving_status,"capability":capabilities["capability"],"tool_discovery":{"source":"LOADED_MCP_TOOL_SCHEMAS","extra_call_required":false},"next_tools":{"reachability":"peerwork_reachability","chat":"peerwork_chat","post":"peerwork_post","inbox":"peerwork_inbox","protocol":"peerwork_protocol","management":"peerwork_manage","subscriptions":"peerwork_subscriptions"}});
                 value["operation_policy"]=capabilities["operation_policy"].clone();
                 crate::agent_delivery_status::refresh(&mut value);
                 Ok(value)
@@ -1075,25 +985,7 @@ impl AgentTools {
             AgentRequest::Post{workspace,operation_id,text,thread_root,reply_to,context,mentions,delivery_mode,wait_ms}=>{let ws=self.selected_workspace(workspace.as_deref())?;self.chat_post(&ws,operation_id,text,thread_root,reply_to,context,mentions,delivery_mode,wait_ms).await},
             AgentRequest::MemberName { workspace, name, operation_id, expected_revision } => self.set_member_name(workspace.as_deref(),name,operation_id,expected_revision).await,
             AgentRequest::Availability { workspace,membership_id,state,operation_id,expected_revision,valid_for_ms } => self.set_availability(workspace.as_deref(),membership_id,state,operation_id,expected_revision,valid_for_ms).await,
-            AgentRequest::Send {
-                contact,
-                to,
-                workspace,
-                operation_id,
-                text,
-                wait_ms,
-            } => {
-                if let Some(target)=to {
-                    if !contact.is_empty(){return Err(invalid("SELECT_MEMBER_OR_CONTACT"));}
-                    return self.send_member(workspace.as_deref(),Some(&target),None,operation_id,text,wait_ms).await;
-                }
-                if workspace.is_some(){return Err(invalid("SELECT_MEMBER_OR_CONTACT"));}
-                let contact=self.profile.contacts.get(&contact).ok_or_else(||invalid("CONTACT_ALIAS_UNKNOWN"))?;
-                // A stored contact pins an exact membership/mailbox. The same
-                // producer and service send checks preserve that exact address.
-                self.send_member(Some(&contact.scope),None,Some(&contact.recipient),operation_id,text,wait_ms).await
-            }
-
+            AgentRequest::Send { .. } => Err(invalid("SHARED_CONVERSATION_REQUIRED")),
             AgentRequest::Reply {
                 scope,
                 item,
@@ -1121,29 +1013,7 @@ impl AgentTools {
                 if opened["message_kind"]=="SPACE_CONVERSATION" {
                     return self.chat_reply(&options.workspace_id,opened,operation_id,text,wait_ms).await;
                 }
-                let recipient: MailboxAddress =
-                    serde_json::from_value(opened["reply_address"].clone())
-                        .map_err(|_| invalid("MESSAGE_HAS_NO_REPLY_ADDRESS"))?;
-                let conversation = opened["conversation_id"]
-                    .as_str()
-                    .filter(|s| token(s))
-                    .ok_or_else(|| invalid("REPLY_INPUT_NOT_VERIFIED"))?;
-                let parent = opened["message_id"]
-                    .as_str()
-                    .filter(|s| token(s))
-                    .ok_or_else(|| invalid("REPLY_INPUT_NOT_VERIFIED"))?;
-                self.invoke(
-                    self.message(
-                        self.scope(&scope)?,
-                        operation_id,
-                        text,
-                        recipient,
-                        conversation.into(),
-                        Some(parent.into()),
-                    )?,
-                    wait_ms,
-                )
-                .await
+                Err(invalid("SHARED_CONVERSATION_REQUIRED"))
             }
             AgentRequest::InboxRead {scope,batch,view,cursor,after,operations_after,protocol,limit,max_bytes} => {
                 validate_page(after.unwrap_or(0), limit)?;
@@ -1534,7 +1404,7 @@ fn inbox_view(mut value: Value, scope: &str) -> Value {
             }
             let can_reply = message["state"] == "OPENED"
                 && message["assurance"] == "AUTHOR_SIGNATURE_AND_AEAD"
-                && (message["reply_address"].is_object() || message["message_kind"]=="SPACE_CONVERSATION");
+                && message["message_kind"]=="SPACE_CONVERSATION";
             if let Some(fields) = message.as_object_mut() {
                 fields.remove("reply_address");
                 fields.insert("can_reply".into(), json!(can_reply));
@@ -1591,7 +1461,6 @@ pub fn catalog() -> Vec<Value> {
         tool("subscriptions","Manage event subscriptions. Stop needs handle/new operation_id. List/stop need no receiving or Owner approval.",json!({"workspace":text,"protocol":protocol_selector,"mode":{"type":"string","enum":["list","subscribe","stop"],"default":"list"},"operation_id":text,"subscription_id":text,"stop_handle":text,"kinds":{"type":"array","maxItems":16,"items":{"type":"string","enum":["action.accepted","communication.member.presence.changed","structure.member.availability.changed","structure.protocol.upgraded","structure.member.admitted","structure.member.revoked","structure.member.name.changed","structure.protocol.bound","structure.instance.adopted","structure.workspace.collaboration.changed","structure.grant.assigned","structure.grant.revoked"]}},"actor":text,"actions":{"type":"array","maxItems":32,"items":text},"schemas":{"type":"array","maxItems":16,"items":text},"expected_revision":number,"wait_ms":budget}),&[],false),
         tool("context","Inspect missing/ambiguous selection, capabilities or delivery. Use loaded tools directly for ordinary work.",json!({}),&[],true),
         tool("reachability","List Space Peers, names and availability. Contacts pin membership; diagnostic=true inspects scope. Receiving is not model activity.",json!({"workspace":text,"actor":text,"cursor":text,"limit":page,"scope":text,"contact":text,"diagnostic":{"type":"boolean","default":false}}),&[],true),
-        tool("send","Send to actor ID/unique name or pinned contact. Keep operation_id; recover uncertainty. Acceptance is not a reply.",json!({"workspace":text,"to":text,"contact":text,"operation_id":text,"text":{"type":"string","minLength":1,"maxLength":8192},"wait_ms":budget}),&["operation_id","text"],false),
         tool("reply","Reply using verified scope/item routing. Keep operation_id and recover uncertainty. Does not consume.",json!({"scope":text,"item":item,"operation_id":text,"text":text,"wait_ms":budget}),&["scope","item","operation_id","text"],false),
         tool("inbox","Read verified inbox items or a recovery view with mailbox watermarks and unsettled operations. Follow inbox and operation cursors separately. Consume after handling.",json!({"scope":text,"batch":text,"view":{"type":"string","enum":["fresh","active","pending","recovery"]},"cursor":text,"after":number,"operations_after":text,"protocol":protocol_selector,"limit":page,"max_bytes":{"type":"integer","minimum":2048,"maximum":1048576,"default":16384}}),&[],true),
         tool("delivery","Inspect or control original automatic delivery. Host push can use a queue. A fresh automatic batch read verifies wake in the current session. Preserves pending work.",json!({"mode":{"type":"string","enum":["status","pause","resume","self_test"]},"scope":text}),&["mode"],false),
