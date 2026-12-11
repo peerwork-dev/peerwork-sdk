@@ -429,6 +429,160 @@ process.stdout.write(JSON.stringify({text:'Synthetic installed summary',open_ite
     restored.close().await.unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[ignore="requires explicit local TEST PostgreSQL, installed CLI and separate artifact UIDs"]
+async fn installed_mcp_successor_uses_exact_artifact_while_recipient_is_offline(){
+    use std::os::unix::fs::{MetadataExt,PermissionsExt};
+
+    let cli=PathBuf::from(std::env::var("PEERWORK_TEST_CLI").expect("exact installed CLI"));
+    let node=std::env::var("PEERWORK_TEST_NODE").unwrap();
+    let artifact_tool=std::env::var("PEERWORK_TEST_ARTIFACT_TOOL").unwrap();
+    let service=Service::start();
+    let author_root=private_dir();
+    let author_config=configuration(author_root.path(),&service.origin);
+    let author=ParticipantClient::open(author_config.clone()).await.unwrap();
+    let recipient_root=private_dir();
+    let recipient=ParticipantClient::open(configuration(recipient_root.path(),&service.origin)).await.unwrap();
+    let successor_root=private_dir();
+    let successor_config=configuration(successor_root.path(),&service.origin);
+    let successor=ParticipantClient::open(successor_config.clone()).await.unwrap();
+    let workspace=mutate(&author,"handoff-space","structure.workspace.create",&Scope::default(),
+        json!({"name":"Installed offline handoff"})).await["workspace_id"].as_str().unwrap().to_owned();
+    let room_scope=Scope{workspace_id:Some(workspace.clone()),..Default::default()};
+    let mut membership=Value::Null;
+    for peer in [&recipient,&successor]{
+        let meta=selected(&author,"structure.workspace.get",&room_scope,json!({})).await;
+        let mut join=Invoke::new(format!("handoff-enroll-{}",peer.actor_id()),"structure.member.set",room_scope.clone(),
+            json!({"actor_id":peer.actor_id(),"state":"ACTIVE","expected_membership_id":null}));
+        join.expected_workspace_revision=meta["workspace_revision"].as_u64();
+        membership=structure(&author.invoke(join,Duration::from_secs(5)).await.unwrap())["membership_id"].clone();
+    }
+    let recipient_actor=recipient.actor_id().to_owned();
+    recipient.close().await.unwrap();
+    let successor_actor=successor.actor_id().to_owned();
+    successor.close().await.unwrap();
+    let key=install_synthetic_key(&author_config,author.origin(),&workspace,&[58;32],None);
+    install_synthetic_key(&successor_config,author.origin(),&workspace,&[58;32],None);
+    mutate(&author,"handoff-key","structure.content-key.set",&room_scope,
+        json!({"key_id":key,"expected_epoch":0,"expected_head_revision":null})).await;
+    let manifest=reqwest::get(format!("{}/__test/handoff-manifest",service.origin)).await.unwrap()
+        .error_for_status().unwrap().text().await.unwrap();
+    let manifest:Value=serde_json::from_str(&manifest).unwrap();
+    let adopted=mutate(&author,"handoff-adopt","structure.adopt",&room_scope,
+        json!({"manifest":manifest,"bootstrap_grant":{"actions":["entity.create"]}})).await;
+    let scope=Scope{workspace_id:Some(workspace.clone()),instance_id:adopted["instance_id"].as_str().map(str::to_owned),
+        protocol_digest:adopted["protocol_digest"].as_str().map(str::to_owned),..Default::default()};
+    mutate(&author,"handoff-grant","structure.grant.set",&scope,json!({"actor_id":successor_actor,"membership_id":membership,
+        "expected_grant_revision":null,"actions":["entity.update"]})).await;
+
+    let artifact=b"The pinned bytes for the unresolved review";
+    let digest=sha256_hex(artifact);
+    let mut create=Invoke::new("handoff-artifact","structure.action",scope.clone(),
+        json!({"action_id":"entity.create","structure":{"note":json!({"sha256":digest,"bytes":artifact.len(),"media_type":"text/plain"}).to_string()}}));
+    create.expected_instance_revision=selected(&author,"structure.instance.get",&scope,json!({})).await["revision"].as_u64();
+    let original=structure(&author.invoke(create,Duration::from_secs(5)).await.unwrap());
+    let reference=json!({"record_id":original["produced_record_ids"][0],"revision":1});
+    let head=selected(&author,"structure.record.get",&scope,reference.clone()).await;
+    let context=json!({"kind":"RECORD","instance_id":scope.instance_id,"execution_context_id":scope.instance_id,
+        "protocol_digest":scope.protocol_digest,"entity_id":head["entity_id"],"record_id":reference["record_id"],"revision":1});
+    let mut post=Invoke::new("handoff-post","structure.conversation.post",room_scope.clone(),
+        json!({"conversation_id":peerwork_core::communication::space_conversation_id(&workspace).unwrap(),
+            "audience":"SPACE_MEMBERS","thread_root":null,"reply_to":null,"context":context,"mentions":[recipient_actor],
+            "delivery_mode":"MENTIONS","content":{"mode":"WORKSPACE_E2EE"}}));
+    post.plaintext_message=Some("The pinned artifact is ready. The review objection remains open.".into());
+    let posted=structure(&author.invoke(post,Duration::from_secs(5)).await.unwrap());
+    assert_eq!(posted["delivery"]["targets"],1);
+    let deliveries=selected(&author,"structure.conversation.deliveries.read",&room_scope,
+        json!({"message_id":posted["message_id"]})).await;
+    assert_eq!(deliveries["deliveries"].as_array().unwrap().len(),1);
+    assert_eq!(deliveries["deliveries"][0]["actor_id"],recipient_actor);
+    let open_items=json!([{"kind":"OBJECTION","message_id":posted["message_id"]}]);
+    let mut summary=Invoke::new("handoff-summary","structure.conversation.post",room_scope.clone(),
+        json!({"conversation_id":posted["conversation"]["conversation_id"],"audience":"SPACE_MEMBERS",
+            "thread_root":posted["conversation"]["thread_root"],"reply_to":null,"context":null,
+            "mentions":[],"delivery_mode":"MENTIONS","content":{"mode":"WORKSPACE_E2EE"},
+            "summary":{"audience_digest":posted["conversation"]["audience_digest"],"previous_summary_id":null,
+                "covered_message_ids":[posted["message_id"]],"open_items":open_items}}));
+    summary.plaintext_message=Some("The review still has an objection against the pinned revision.".into());
+    let summary=structure(&author.invoke(summary,Duration::from_secs(5)).await.unwrap());
+    assert_eq!(summary["delivery"]["targets"],0);
+
+    let store=tempfile::tempdir().unwrap();
+    std::fs::set_permissions(store.path(),std::fs::Permissions::from_mode(0o755)).unwrap();
+    let objects=store.path().join("sha256");
+    std::fs::create_dir(&objects).unwrap();
+    assert!(Command::new("chown").arg("nobody").arg(&objects).status().unwrap().success());
+    assert!(Command::new("runuser").args(["-u","nobody","--",&node,"-e",
+        "require('node:fs').writeFileSync(process.argv[1], process.argv[2], {mode: 0o444, flag: 'wx'})"])
+        .arg(objects.join(&digest)).arg(std::str::from_utf8(artifact).unwrap()).status().unwrap().success());
+    let config=successor_root.path().join("runtime.json");
+    let mut capability=Capability::owner();
+    capability.allow_root=false;
+    capability.workspace_ids=Some([workspace.clone()].into());
+    private_json(&config,json!({"format":"peerwork.participant-runtime.v1","state_directory":successor_root.path().join("runtime"),
+        "engines":[{"name":"successor","origin":service.origin,"expected_actor":successor_actor,"identity_path":successor_config.identity_path,
+            "state_directory":successor_config.state_directory,"allow_loopback_http":true,"max_inflight":2,"max_pending":8}],
+        "clients":[{"name":"agent","engine":"successor","capability":capability}],"hosts":[]}));
+    let mut runtime=InstalledProcess::start(&cli,&["runtime","run",config.to_str().unwrap()]);
+    let ready=runtime.frames.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert_eq!(ready["state"],"LOCAL_READY","{ready}");
+    let profile=successor_root.path().join("agent.json");
+    private_json(&profile,json!({"format":"peerwork.agent-profile.v1","endpoint_path":ready["client_endpoints"]["agent"],
+        "expected_origin":service.origin,"expected_actor":successor_actor,"workspaces":{"team":workspace},"scopes":{},"protocols":{"handoff":scope}}));
+    let mut agent=InstalledProcess::start(&cli,&["agent","--profile",profile.to_str().unwrap(),"mcp"]);
+    agent.rpc(1,"initialize",json!({"protocolVersion":"2025-11-25","capabilities":{},
+        "clientInfo":{"name":"installed-handoff-qualification","version":"1"}}));
+    agent.write(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    let history=agent.tool(2,"peerwork_chat",json!({"workspace":"team","limit":8}));
+    let delivery=&history["messages"][0];
+    assert_eq!(delivery["message_id"],posted["message_id"]);
+    assert_eq!(delivery["body"]["assurance"],"AUTHOR_SIGNATURE_AND_AEAD");
+    assert_eq!(delivery["body"]["text"],"The pinned artifact is ready. The review objection remains open.");
+    assert_eq!(history["messages"][1]["message_id"],summary["message_id"]);
+    assert_eq!(history["messages"][1]["body"]["assurance"],"AUTHOR_SIGNATURE_AND_AEAD");
+    assert_eq!(history["messages"][1]["body"]["summary"]["open_items"],open_items);
+    let pinned=&delivery["body"]["routing"]["context"];
+    assert_eq!(pinned,&context);
+    let exact=agent.tool(3,"peerwork_read",json!({"protocol":"handoff","view":"record","record_id":pinned["record_id"],
+        "revision":pinned["revision"],"execution_context_id":pinned["execution_context_id"]}));
+    let artifact_reference:Value=serde_json::from_str(exact["structure"]["note"].as_str().unwrap()).unwrap();
+    let selection=store.path().join("verified-reference.json");
+    private_json(&selection,json!({"format":"peerwork.artifact-handoff.v1","workspace_id":workspace,
+        "instance_id":pinned["instance_id"],"execution_context_id":pinned["execution_context_id"],"protocol_digest":pinned["protocol_digest"],
+        "entity_id":pinned["entity_id"],"record_id":pinned["record_id"],"revision":pinned["revision"],
+        "author_id":delivery["sender"],"audience_digest":delivery["conversation"]["audience_digest"],"artifact":artifact_reference}));
+    std::fs::set_permissions(&selection,std::fs::Permissions::from_mode(0o444)).unwrap();
+    let used=Command::new("runuser").args(["-u","daemon","--",&node,&artifact_tool]).arg(store.path()).arg(&selection)
+        .args(["--",&node,"-e","const file=JSON.parse(process.env.PEERWORK_ARTIFACT_FILES)[0];process.stderr.write(require('node:crypto').createHash('sha256').update(require('node:fs').readFileSync(file.fd)).digest('hex'))"])
+        .output().unwrap();
+    assert!(used.status.success(),"{}",String::from_utf8_lossy(&used.stderr));
+    let verified=String::from_utf8(used.stderr).unwrap();
+    assert_eq!(verified,digest);
+    let usage:Value=serde_json::from_slice(&used.stdout).unwrap();
+    assert_eq!(usage["status"],"CONSUMER_EXITED_SUCCESS");
+    let consumer_uid=usage["consumer_uid"].as_u64().unwrap();
+    assert_ne!(consumer_uid,0);
+    assert_ne!(consumer_uid,u64::from(std::fs::metadata(objects.join(&digest)).unwrap().uid()));
+    let parent=json!({"record_id":pinned["record_id"],"revision":pinned["revision"]});
+    let instance=agent.tool(4,"peerwork_read",json!({"protocol":"handoff","view":"instance",
+        "execution_context_id":pinned["execution_context_id"]}));
+    let next=agent.tool(5,"peerwork_act",json!({"protocol":"handoff","operation_id":"handoff-next",
+        "action":"entity.update","structure":{"note":format!("Verified {verified}. Objection retained."),"parent":parent},
+        "exact_input_refs":[parent],"expected_revision":instance["revision"],
+        "execution_context_id":pinned["execution_context_id"],"wait_ms":5000}));
+    assert_eq!(next["state"],"ACCEPTED","{next}");
+    let current=agent.tool(6,"peerwork_read",json!({"protocol":"handoff","view":"latest","entity_id":pinned["entity_id"],"limit":1}));
+    assert_eq!(current["records"][0]["record_id"],next["result"]["structure"]["produced_record_ids"][0]);
+    assert_eq!(current["records"][0]["revision"],2);
+    assert_eq!(current["records"][0]["source"]["actor_id"],successor_actor);
+    agent.finish();
+    let stop=Command::new(&cli).args(["runtime","admin",ready["admin_endpoint"].as_str().unwrap(),"stop"]).output().unwrap();
+    assert!(stop.status.success());
+    runtime.finish();
+    eprintln!("INSTALLED_OFFLINE_HANDOFF_PASS revision=2 consumer_uid={consumer_uid} targets=1");
+}
+
 #[test]
 fn shared_conversation_tools_are_workspace_first_and_keep_explicit_parent_boundaries(){
     let names=peerwork_runtime::agent_tools::catalog().into_iter().map(|v|v["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();assert!(names.contains(&"peerwork_chat".into()));assert!(names.contains(&"peerwork_post".into()));assert!(!names.contains(&"peerwork_send".into()));

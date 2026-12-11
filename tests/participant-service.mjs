@@ -186,6 +186,12 @@ const handle=async (request,env)=>{
   const {collaborationGateWorkbenchBundle}=await import(pathToFileURL(join(root,'dist-workspace/src/workspace-collaboration-gate-bundle.js')));
   return Response.json(collaborationGateWorkbenchBundle());
  }
+ if(path==='/__test/handoff-manifest'&&request.method==='GET'){
+  const {entityHeadsFixture}=await import(pathToFileURL(join(root,'dist-workspace/tests/fixtures/workspace-entity-heads.js')));
+  const {manifest}=entityHeadsFixture(true);
+  delete manifest.record_schemas['entity.note'].protection;
+  return Response.json(manifest);
+ }
  if(path==='/__test/counts')return Response.json({...counts,instance_resolve:instanceResolve,lease_replies:leaseReplies,compact_wire:socketTraffic(),scope_wire:scopeTraffic,pulse_wire:pulseTraffic,encrypted_wire:encryptedTraffic,...(captureDisclosure?{last_disclosure:lastDisclosure}:{}),unique_commands:commandIds.size,resident_worker_running:residentWorker!==null&&residentWorker.exitCode===null,
   workspaces:Number((await f.store.pool.query(`SELECT count(*) n FROM "${f.schema}".workspaces`)).rows[0].n),
   key_epochs:Number((await f.store.pool.query(`SELECT count(*) n FROM "${f.schema}".structure_content_key_epochs`)).rows[0].n),
