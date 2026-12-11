@@ -69,6 +69,13 @@ pub fn conversation_thread_id(workspace: &str,context: &ConversationContext) -> 
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ConversationDeliveryMode {
+    Mentions,
+    Broadcast,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConversationContentContext {
     pub workspace_id: String,
@@ -79,6 +86,7 @@ pub struct ConversationContentContext {
     pub reply_to: Option<String>,
     pub context: Option<ConversationContext>,
     pub mentions: Vec<String>,
+    pub delivery_mode: Option<ConversationDeliveryMode>,
 }
 fn optional_token(v: &WireValue,name: &str) -> Result<Option<String>> {
     match v.get(name) {None|Some(WireValue::Null)=>Ok(None),Some(_)=>Ok(Some(token_field(v,name)?))}
@@ -91,10 +99,11 @@ impl ConversationContentContext {
             || !matches!(command.get("exact_input_refs"),Some(WireValue::Array(v)) if v.is_empty()) {return Err(CommunicationError);}
         let b=command.get("body").ok_or(CommunicationError)?;
         let WireValue::Object(fields)=b else{return Err(CommunicationError);};
-        if fields.iter().any(|(k,_)|!["profile","conversation_id","audience","thread_root","reply_to","context","mentions","content"].iter().any(|n|k.iter().copied().eq(n.encode_utf16())))
+        if fields.iter().any(|(k,_)|!["profile","conversation_id","audience","thread_root","reply_to","context","mentions","content","delivery_mode"].iter().any(|n|k.iter().copied().eq(n.encode_utf16())))
             || text(b,"profile")?!=PROFILE || text(b,"audience")?!="SPACE_MEMBERS" {return Err(CommunicationError);}
         let value=Self{workspace_id:token_field(command,"workspace_id")?,actor_id:token_field(command,"actor_id")?,command_id:token_field(command,"command_id")?,conversation_id:token_field(b,"conversation_id")?,
             thread_root:optional_token(b,"thread_root")?,reply_to:optional_token(b,"reply_to")?,context:match b.get("context"){None|Some(WireValue::Null)=>None,Some(v)=>Some(wire(v)?)},
+            delivery_mode:b.get("delivery_mode").map(wire).transpose()?,
             mentions:match b.get("mentions"){None=>Vec::new(),Some(_)=>array(b,"mentions",32)?.iter().map(|v|v.as_string().ok_or(CommunicationError)).collect::<Result<_>>()?}};
         value.canonical_aad().map_err(|_|CommunicationError)?;Ok(value)
     }
@@ -107,8 +116,12 @@ impl ConversationContentContext {
             || self.mentions.iter().collect::<std::collections::BTreeSet<_>>().len()!=self.mentions.len() {return Err(invalid());}
         if let Some(context)=&self.context {context.validate().map_err(|_|invalid())?;}
         if canonical(&json!([self.context,self.mentions]),Path::SecureArtifact).map_err(|_|invalid())?.len()>8192 {return Err(invalid());}
-        canonical(&json!({"format":CONTENT_FORMAT,"profile":PROFILE,"workspace_id":self.workspace_id,"actor_id":self.actor_id,"command_id":self.command_id,
-            "conversation_id":self.conversation_id,"audience":"SPACE_MEMBERS","thread_root":self.thread_root,"reply_to":self.reply_to,"context":self.context,"mentions":self.mentions}),Path::SecureArtifact).map_err(|_|invalid())
+        let mut aad = json!({"format":CONTENT_FORMAT,"profile":PROFILE,"workspace_id":self.workspace_id,"actor_id":self.actor_id,"command_id":self.command_id,
+            "conversation_id":self.conversation_id,"audience":"SPACE_MEMBERS","thread_root":self.thread_root,"reply_to":self.reply_to,"context":self.context,"mentions":self.mentions});
+        if let Some(mode) = self.delivery_mode {
+            aad["delivery_mode"] = json!(mode);
+        }
+        canonical(&aad,Path::SecureArtifact).map_err(|_|invalid())
     }
     pub fn message_id(&self) -> Result<String> {id(json!(["peerwork.message.v1",self.workspace_id,self.actor_id,self.command_id]))}
 }
@@ -368,6 +381,24 @@ mod tests {
         let mut record=ConversationRecordContext{kind:"RECORD".into(),instance_id:"I".repeat(43),execution_context_id:"E".repeat(43),protocol_digest:"f".repeat(64),entity_id:"O".repeat(43),record_id:"R".repeat(43),revision:1};
         let first=conversation_thread_id(&context.workspace_id,&record.clone().into()).unwrap();record.record_id="V".repeat(43);record.revision=2;assert_eq!(first,conversation_thread_id(&context.workspace_id,&record.clone().into()).unwrap());record.entity_id="Q".repeat(43);assert_ne!(first,conversation_thread_id(&context.workspace_id,&record.clone().into()).unwrap());
     }
+    #[test]
+    fn delivery_mode_authenticates_targeted_posts_and_rejects_mode_changes() {
+        let (value, _, audience) = fixture();
+        let author = verify_structure_author_intent(value["author_intent"].as_str().unwrap(), &audience).unwrap();
+        let mut command: serde_json::Value = wire(author.command()).unwrap();
+        command["body"]["delivery_mode"] = json!("MENTIONS");
+        let mentions = ConversationContentContext::from_command(&as_wire(&command)).unwrap();
+        let sealed = seal_content_with_aad(&[37; 32], b"Targeted update", &mentions.canonical_aad().unwrap()).unwrap();
+        assert_eq!(open_content_with_aad(&[37; 32], &sealed, &mentions.canonical_aad().unwrap()).unwrap().as_slice(), b"Targeted update");
+
+        command["body"]["delivery_mode"] = json!("BROADCAST");
+        let broadcast = ConversationContentContext::from_command(&as_wire(&command)).unwrap();
+        assert!(open_content_with_aad(&[37; 32], &sealed, &broadcast.canonical_aad().unwrap()).is_err());
+
+        command["body"]["delivery_mode"] = json!(null);
+        assert!(ConversationContentContext::from_command(&as_wire(&command)).is_err());
+    }
+
     #[test]
     fn instance_threads_survive_protocol_generations_but_each_ciphertext_authenticates_the_original_context() {
         let (value,_,audience)=fixture();let author=verify_structure_author_intent(value["author_intent"].as_str().unwrap(),&audience).unwrap();

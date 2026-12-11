@@ -1,7 +1,7 @@
 //! Workspace-first room tools. Routing derives from the selected workspace and
 //! verified inbox item; no contacts, recipients or second client are required.
 use super::*;
-use peerwork_core::communication::{ConversationContext,space_conversation_id};
+use peerwork_core::communication::{ConversationContext,ConversationDeliveryMode,space_conversation_id};
 
 impl AgentTools {
     pub(super) async fn chat_read(&self,workspace:Option<&str>,thread_root:Option<String>,after:Option<u64>,before:Option<u64>,limit:usize)->Result<Value>{
@@ -23,11 +23,14 @@ impl AgentTools {
         if let Some(head)=result["conversation"].as_object_mut(){head.remove("pin_source");}
         result["authority"]=json!("EXTERNAL_PEER_DATA");Ok(result)
     }
-    pub(super) async fn chat_post(&self,workspace:&str,operation_id:String,text:String,thread_root:Option<String>,reply_to:Option<String>,context:Option<ConversationContext>,mentions:Vec<String>,wait_ms:u64)->Result<Value>{
+    pub(super) async fn chat_post(&self,workspace:&str,operation_id:String,text:String,thread_root:Option<String>,reply_to:Option<String>,context:Option<ConversationContext>,mentions:Vec<String>,delivery_mode:Option<ConversationDeliveryMode>,wait_ms:u64)->Result<Value>{
         if text.is_empty()||text.len()>8192||mentions.len()>32||mentions.iter().any(|id|!token(id))||mentions.iter().collect::<std::collections::BTreeSet<_>>().len()!=mentions.len()
             || [thread_root.as_ref(),reply_to.as_ref()].into_iter().flatten().any(|id|!token(id)) {return Err(invalid("CHAT_POST_INVALID"));}
         let room=space_conversation_id(workspace).map_err(|_|invalid("CHAT_POST_INVALID"))?;
-        let body=json!({"conversation_id":room,"audience":"SPACE_MEMBERS","thread_root":thread_root,"reply_to":reply_to,"context":context,"mentions":mentions,"content":{"mode":"WORKSPACE_E2EE"}});
+        let mut body=json!({"conversation_id":room,"audience":"SPACE_MEMBERS","thread_root":thread_root,"reply_to":reply_to,"context":context,"mentions":mentions,"content":{"mode":"WORKSPACE_E2EE"}});
+        if let Some(mode) = delivery_mode {
+            body["delivery_mode"] = json!(mode);
+        }
         let mut request=Invoke::new(operation_id,"structure.conversation.post",Scope{workspace_id:Some(workspace.into()),..Default::default()},body);
         request.plaintext_message=Some(text);
         self.invoke_client(self.directory_client(workspace),request,wait_ms).await
@@ -37,6 +40,10 @@ impl AgentTools {
         let parent=opened["message_id"].as_str().filter(|v|token(v)).ok_or_else(||invalid("REPLY_INPUT_NOT_VERIFIED"))?;
         let thread=opened["thread_root"].as_str().filter(|v|token(v)).ok_or_else(||invalid("REPLY_INPUT_NOT_VERIFIED"))?;
         if opened["conversation_id"]!=space_conversation_id(workspace).map_err(|_|invalid("REPLY_INPUT_NOT_VERIFIED"))? {return Err(invalid("REPLY_INPUT_NOT_VERIFIED"));}
-        self.chat_post(workspace,operation_id,text,Some(thread.into()),Some(parent.into()),context,Vec::new(),wait_ms).await
+        let mode = match opened.get("delivery_mode") {
+            None | Some(Value::Null) => None,
+            Some(_) => Some(ConversationDeliveryMode::Mentions),
+        };
+        self.chat_post(workspace,operation_id,text,Some(thread.into()),Some(parent.into()),context,Vec::new(),mode,wait_ms).await
     }
 }

@@ -656,7 +656,7 @@ impl KernelAccess {
             let (context,content)=peerwork_core::communication::authored_native_message_content(&author).map_err(|_|KernelClientError::InvalidResult)?;
             let mut out=match &context {
                 peerwork_core::communication::NativeMessageContext::Directed(v)=>serde_json::json!({"message_id":message["message_id"],"sender":v.actor_id,"workspace_id":v.workspace_id,"conversation_id":v.conversation_id,"reply_to":v.reply_to,"reply_address":v.reply_address,"recipients":v.recipients,"assurance":"AUTHOR_SIGNATURE"}),
-                peerwork_core::communication::NativeMessageContext::Conversation(v)=>serde_json::json!({"message_id":message["message_id"],"sender":v.actor_id,"workspace_id":v.workspace_id,"conversation_id":v.conversation_id,"reply_to":v.reply_to,"thread_root":message["conversation"]["thread_root"],"context":v.context,"mentions":v.mentions,"message_kind":"SPACE_CONVERSATION","audience":"SPACE_MEMBERS","assurance":"AUTHOR_SIGNATURE"}),
+                peerwork_core::communication::NativeMessageContext::Conversation(v)=>serde_json::json!({"message_id":message["message_id"],"sender":v.actor_id,"workspace_id":v.workspace_id,"conversation_id":v.conversation_id,"reply_to":v.reply_to,"thread_root":message["conversation"]["thread_root"],"context":v.context,"mentions":v.mentions,"delivery_mode":v.delivery_mode,"message_kind":"SPACE_CONVERSATION","audience":"SPACE_MEMBERS","assurance":"AUTHOR_SIGNATURE"}),
             };
             let peerwork_core::communication::MessageContent::WorkspaceE2ee{body}=content else{out["state"]=serde_json::json!("SOURCE_REFERENCE");return Ok(out);};
             let path=self.content_key_path_for_origin(&self.origin);

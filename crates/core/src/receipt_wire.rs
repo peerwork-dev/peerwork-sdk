@@ -516,6 +516,11 @@ fn record_author(record:&WireValue,author:&VerifiedStructureAuthorIntent,command
     let authored_context=execution_context(author.command().get("body").and_then(|b|b.get("execution_context_id")),instance)?;
     if context!=authored_context||!union&&context!=execution_context(query.get("execution_context_id"),instance)? {return Err(invalid());}
     if matches!(prepared.action_id(),"structure.record.get"|"structure.publication.prepare.get") && (record.get("record_id")!=query.get("record_id")||record.get("revision")!=query.get("revision")){return Err(invalid());}
+    if let Some(entity) = query.get("entity_id") {
+        if record.get("entity_id") != Some(entity) {
+            return Err(invalid());
+        }
+    }
     if query.get("schema").is_some_and(|schema|matches!(schema,WireValue::String(_))&&record.get("schema")!=Some(schema)){return Err(invalid());}
     let index=number(source,"record_index").filter(|i|*i<8).ok_or_else(invalid)?;
     let body=author.command().get("body").ok_or_else(invalid)?;
@@ -849,6 +854,11 @@ fn verify_structure_read_authors(result:&WireValue,command:&WireValue,prepared:&
             let WireValue::Object(sources)=result.get("sources").ok_or_else(invalid)? else{return Err(invalid());};
             let WireValue::Array(items)=result.get(if action=="structure.events.read"{"events"}else{"records"}).ok_or_else(invalid)? else{return Err(invalid());};
             if sources.len()>32||items.len()>32||prepared.workspace_id().is_none(){return Err(invalid());}
+            if command.get("body").and_then(|body| body.get("entity_id")).is_some()
+                && (items.len() > 1 || result.get("next_cursor") != Some(&WireValue::Null))
+            {
+                return Err(invalid());
+            }
             let mut authors=std::collections::BTreeMap::new();let mut observations=std::collections::BTreeMap::new();
             for (name,source) in sources{
                 let name=String::from_utf16(name).map_err(|_|invalid())?;

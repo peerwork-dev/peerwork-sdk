@@ -6,7 +6,7 @@ mod host_report;
 mod events;
 #[path = "communication_conversation.rs"]
 mod conversation;
-pub use conversation::{ConversationContext,ConversationInstanceContext,ConversationRecordContext,ConversationContentContext,NativeMessageContext,VerifiedConversationMessage,space_conversation_id,conversation_thread_id,authored_native_message_content,verify_conversation_message,verify_conversation_message_with_proofs};
+pub use conversation::{ConversationContext,ConversationInstanceContext,ConversationRecordContext,ConversationContentContext,ConversationDeliveryMode,NativeMessageContext,VerifiedConversationMessage,space_conversation_id,conversation_thread_id,authored_native_message_content,verify_conversation_message,verify_conversation_message_with_proofs};
 pub use conversation::{FEATURE as CONVERSATION_FEATURE,FORMAT as CONVERSATION_FORMAT};
 pub use events::FORMAT as WORKSPACE_EVENT_FORMAT;
 pub(crate) use events::verify_event as verify_workspace_event;
@@ -632,7 +632,10 @@ proofs:Option<&AuthorProofContext>) -> Result<VerifiedDelivery> {
         if value.get("message").and_then(|v|v.get("conversation")).is_some() {
             let msg=verify_conversation_message_with_proofs(value.get("message").ok_or(CommunicationError)?,audience,&pins.workspace_id,key,proofs)?;
             if text(value,"delivery_id")?!=id(json!(["peerwork.delivery.v1",pins.workspace_id,pins.mailbox_id,msg.message_id(),null]))?
-                || msg.accepted_at()!=number(value,"created_at")? {return Err(CommunicationError);}
+                || msg.accepted_at()!=number(value,"created_at")?
+                || msg.context().delivery_mode==Some(ConversationDeliveryMode::Mentions)
+                    && !msg.context().mentions.iter().any(|mention|mention==actor)
+            {return Err(CommunicationError);}
             shared=Some(msg);
         }else{
         let msg = message(

@@ -438,6 +438,31 @@ impl KernelClient {
         let action = request.get("action").and_then(WireValue::as_string).ok_or_else(invalid)?;
         if !is_structure_action(&action) { return Err(invalid()); }
         if action.starts_with("structure.conversation.")&&!self.discovery.protocol_features().contains(&peerwork_core::communication::CONVERSATION_FEATURE.encode_utf16().collect::<Vec<_>>()){return Err(KernelClientError::UnsupportedStructureProfile);}
+        if action == "structure.records.read" {
+            if let Some(entity) = request.get("body").and_then(|body| body.get("entity_id")) {
+                if entity.as_string().is_none_or(|id| !crate::workspace_urls::token(&id)) {
+                    return Err(invalid());
+                }
+                if !self.discovery.protocol_features().contains(&"entity-current-record-v1".encode_utf16().collect::<Vec<_>>()) {
+                    return Err(KernelClientError::UnsupportedStructureProfile);
+                }
+            }
+        }
+        let targeted_conversations = self.discovery.protocol_features().contains(
+            &"space-conversation-targeted-v1".encode_utf16().collect::<Vec<_>>(),
+        );
+        if action == "structure.conversation.post"
+            && request.get("body").and_then(|body| body.get("delivery_mode")).is_some()
+            && !targeted_conversations
+        {
+            return Err(KernelClientError::UnsupportedStructureProfile);
+        }
+        if action == "structure.workspace.collaboration.set"
+            && request.get("body").and_then(|body| body.get("shared_chat_only")).is_some()
+            && !targeted_conversations
+        {
+            return Err(KernelClientError::UnsupportedStructureProfile);
+        }
         if action=="structure.protocol.upgrade"||action=="structure.instance.records.read"||request.get("body").and_then(|b|b.get("execution_context_id")).is_some() {
             if !self.discovery.protocol_features().contains(&peerwork_core::structure_execution::PROTOCOL_UPGRADE_FEATURE.encode_utf16().collect::<Vec<_>>()){return Err(KernelClientError::UnsupportedStructureProfile);}
             if request.get("body").and_then(|b|b.get("execution_context_id")).is_some_and(|v|v.as_string().is_none_or(|s|!crate::workspace_urls::token(&s))){return Err(invalid());}
@@ -517,6 +542,9 @@ impl KernelClient {
             &&!self.discovery.protocol_features().contains(&"chunked-content-bodies-v1".encode_utf16().collect::<Vec<_>>()){return Err(KernelClientError::UnsupportedStructureProfile);}
 
         set(&mut body, "profile", string(PROFILE));
+        if action == "structure.conversation.messages.read" && targeted_conversations {
+            set(&mut body, "targeted_posts", WireValue::Bool(true));
+        }
         if action=="structure.message.send" {
             // Defaults become explicit signed fields before AAD construction.
             for name in ["reply_to","reply_address"]{if body.get(name).is_none(){set(&mut body,name,WireValue::Null);}}
