@@ -241,7 +241,12 @@ fn same(a:Option<&WireValue>,b:Option<&WireValue>)->Result<bool> {
 }
 fn verify_pin_source(head:&WireValue,audience:&[u16],workspace:&str,key:&str,proofs:Option<&AuthorProofContext>)->Result<()> {
     let revision=number(head,"pin_revision")?;
-    if revision==0 {
+    let hidden=match head.get("pin_visibility") {
+        None=>false,
+        Some(value) if revision>0&&value.as_string().as_deref()==Some("OUTSIDE_AUDIENCE")=>true,
+        Some(_)=>return Err(CommunicationError),
+    };
+    if revision==0||hidden {
         if ["pin_reference","pin_author","pin_command","pin_source"].iter().any(|name|head.get(name)!=Some(&WireValue::Null)){return Err(CommunicationError);}return Ok(());
     }
     let source=head.get("pin_source").ok_or(CommunicationError)?;let result=source.get("result").ok_or(CommunicationError)?;

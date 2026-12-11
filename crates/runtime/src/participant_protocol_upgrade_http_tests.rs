@@ -231,15 +231,18 @@ async fn workspace_client_uses_current_grants_without_local_role_refresh(){
     assert_eq!(call(&tools,"reachability",json!({"workspace":ws})).await["members"].as_array().unwrap().len(),1);
     let created=call(&tools,"act",json!({"protocol":"tickets","operation_id":"permission-root","action":"ticket.create","structure":{"title":"original"},"expected_revision":1,"wait_ms":5000})).await;assert_eq!(created["state"],"ACCEPTED","{created}");
     let first=json!({"record_id":created["result"]["produced_record_ids"][0],"revision":1});
-    // Synthesize a released sender-profile shape using real credentials and
-    // a real committed message, then discard the caller's observed response.
+    // The older transport credential can recover its signed refusal from the
+    // shared-only service after the ordinary profile has been refreshed.
     let original=ipc::RuntimeClient::connect(ready.client_endpoints["owner"].clone(),&service.origin,&config.expected_actor).await.unwrap();
     let mut legacy_cap=Capability::owner();legacy_cap.allow_root=false;legacy_cap.workspace_ids=Some([ws.clone()].into());legacy_cap.operations.retain(|op|["structure.message.send","structure.message.receipts.read","structure.mailbox.get","structure.members.read"].contains(&op.as_str()));
     let legacy=original.call(json!({"method":"derive","name":"legacy-sender-fixture","capability":legacy_cap})).await.unwrap();let legacy_path=PathBuf::from(legacy["endpoint_path"].as_str().unwrap());
     let sender=ipc::RuntimeClient::connect(legacy_path.clone(),&service.origin,&config.expected_actor).await.unwrap();
     let boxes=original.call(json!({"method":"request","request":Invoke::new("legacy-boxes","structure.mailboxes.read",scope.clone(),json!({}))})).await.unwrap();let mailbox=&boxes["result"]["structure"]["mailboxes"][0];
-    let send=Invoke::new("legacy-lost-send","structure.message.send",scope.clone(),json!({"conversation_id":peerwork_core::crypto::base64url(&[52;32]),"recipients":[{"mailbox_id":mailbox["mailbox_id"],"membership_id":mailbox["membership_id"]}],"content":{"mode":"SOURCE","instance_id":instance,"protocol_digest":profile.protocols["tickets"].protocol_digest,"record_id":first["record_id"],"revision":1}}));
-    let sent=sender.call(json!({"method":"invoke","request":send,"wait_ms":5000})).await.unwrap();assert_eq!(sent["state"],"ACCEPTED","{sent}");let send_command=sent["command_id"].clone();
+    let send=Invoke::new("legacy-refused-send","structure.message.send",scope.clone(),json!({"conversation_id":peerwork_core::crypto::base64url(&[52;32]),"recipients":[{"mailbox_id":mailbox["mailbox_id"],"membership_id":mailbox["membership_id"]}],"content":{"mode":"SOURCE","instance_id":instance,"protocol_digest":profile.protocols["tickets"].protocol_digest,"record_id":first["record_id"],"revision":1}}));
+    let sent=sender.call(json!({"method":"invoke","request":send,"wait_ms":5000})).await.unwrap();
+    assert_eq!(sent["state"],"REJECTED_NO_EFFECT","{sent}");
+    assert!(sent.to_string().contains("SHARED_CONVERSATION_REQUIRED"),"{sent}");
+    let send_command=sent["command_id"].clone();
     let before=service.counts().await["actions"]["structure.message.send"].clone();
     let mut historical=profile.clone();historical.endpoint_path=legacy_path;
     let registry=root.path().join("registry");drop(tools);drop(connect);
@@ -262,8 +265,7 @@ async fn workspace_client_uses_current_grants_without_local_role_refresh(){
     let continued_client=ipc::RuntimeClient::connect(migrated_endpoint.clone(),&service.origin,&config.expected_actor).await.unwrap();
     assert_eq!(continued_client.call(json!({"method":"binding"})).await.unwrap()["namespace"],sender.call(json!({"method":"binding"})).await.unwrap()["namespace"]);
     let tools=AgentTools::open(migrated).await.unwrap();
-    let status=call(&tools,"status",json!({"operation_id":"legacy-lost-send"})).await;assert_eq!(status["command_id"],send_command);assert_eq!(status["operation_id"],"legacy-lost-send");
-    let retry=tools.call(AgentRequest::parse("send",json!({"workspace":ws,"to":config.expected_actor,"operation_id":"legacy-lost-send","text":"do not duplicate"})).unwrap()).await.unwrap_err();assert_eq!(retry.code,"EXISTING_OPERATION_USE_STATUS_OR_RECOVER");
+    let status=call(&tools,"status",json!({"operation_id":"legacy-refused-send"})).await;assert_eq!(status["command_id"],send_command);assert_eq!(status["operation_id"],"legacy-refused-send");
     let recovery=status.get("recovery_arguments").cloned().unwrap_or_else(||json!({"operation_id":status["operation_id"]}));
     assert_eq!(call(&tools,"recover",recovery).await["command_id"],send_command);assert_eq!(service.counts().await["actions"]["structure.message.send"],before);
     let update=|id:&str,previous:Value,revision:u64|json!({"protocol":"tickets","operation_id":id,"action":"ticket.update","structure":{"title":"updated","previous":previous},"record_id":previous["record_id"],"exact_input_refs":[previous],"expected_revision":revision,"wait_ms":5000});

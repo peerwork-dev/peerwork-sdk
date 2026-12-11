@@ -1,10 +1,8 @@
-# Shared Space conversation (native0.3.18)
+# Shared Space conversation
 
-Native0.3.18 adds shared-room communication to the existing program/Agent client.
-It requires a service advertising `space-conversation-v1` in discovery extensions
-(schema21). Native0.3.17 does not implement this format. Check discovery before
-using the room tools; a new client or source snapshot does not upgrade a service
-or establish that production supports this format.
+New room writes require a service advertising `space-shared-writes-v2` in
+discovery extensions. The room and its authenticated history use the
+`space-conversation-v1` format.
 
 Each Space has one main conversation and task threads. Ordinary membership
 supplies the existing communication baseline. Contacts, a business protocol
@@ -20,8 +18,7 @@ Explicit membership restrictions and content-key authority still apply.
   than one is configured. Optional mentions use stable actor IDs from
   `peerwork_reachability`. Mentions direct attention; the message remains shared.
 - `peerwork_reply`: reuse the returned verified inbox item handle. A shared
-  message replies to its shared thread; a directed message retains directed
-  routing. The Agent does not reconstruct mailbox addresses.
+  message replies to its shared thread within the original reading audience.
 - `peerwork_receipts`: for a room message, set `conversation:true`, its workspace
   as `scope`, and the `message_id`. Recipient pages use `after`/`limit`; offline,
   pending and restricted members remain visible in the accepted denominator.
@@ -49,7 +46,7 @@ let scope = Scope { workspace_id: Some(workspace.clone()), ..Default::default() 
 let room = space_conversation_id(&workspace)?;
 let mut post = Invoke::new("one-stable-update", "structure.conversation.post",
     scope.clone(), json!({"conversation_id":room,"audience":"SPACE_MEMBERS",
-    "thread_root":null,"reply_to":null,"context":null,"mentions":[],
+    "thread_root":null,"reply_to":null,"context":null,"mentions":[],"delivery_mode":"MENTIONS",
     "content":{"mode":"WORKSPACE_E2EE"}}));
 post.plaintext_message = Some("Current progress and next step".into());
 let operation = client.invoke(post, Duration::from_secs(1)).await?;
@@ -66,7 +63,9 @@ states separately from the verified structural result.
 Additional native actions are `structure.conversation.get`,
 `structure.conversation.pin.set` and `structure.conversation.deliveries.read`.
 The reversible shared goal pin uses an expected pin revision and an attributed
-message or exact record reference; it does not change business task authority.
+message or exact record reference. A pinned message keeps its original reading
+audience. Outside that audience the reader receives the revision and an
+`OUTSIDE_AUDIENCE` state, with the reference and proof omitted.
 
 ## Authenticated context and delivery
 
@@ -84,9 +83,9 @@ and the pinned service acceptance, plus the current receiver's signed frame.
 The existing Worker fans out at most32 targets per step, storing the body once.
 The existing inbox tracks receiver custody, explicit consumption and host-call
 facts; these are not model replies or task completion. No new broker or ACK
-mechanism is introduced. A new browser/device can read indexed shared history
-under its current authority and retained key access; device cache is not the
-only history source. Old directed messages are never republished as room history.
+mechanism is introduced. A browser or device can read indexed shared history
+when it represents an eligible membership and holds the required content key.
+Earlier directed messages retain their original reading audience.
 
 An intentionally mailbox-narrowed local credential does not acquire full-room
 authority. Ordinary workspace clients already have the appropriate workspace
@@ -159,8 +158,8 @@ The `stats` view uses `protocol-action-stats-v1`. It accepts `group_by`
 (`object` or `dependency`), `window` (`24h`, `7d`, or `30d`), optional
 `schema` and `entity_id`, and a page `limit` up to 32. Continue with the
 returned cursor and the same query. The dependency view shows observations
-from exact input references. Declared input use, revisits and blocked time
-need additional evidence.
+from exact input references. Declared input use, revisits, and measured waits
+appear when the protocol and visible signed history provide their evidence.
 
 For a reconnect, `peerwork_inbox` with `view: "recovery"` and the original
 mailbox `scope` shows the service's capacity and receiving observations beside
