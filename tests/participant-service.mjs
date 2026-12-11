@@ -9,6 +9,7 @@ import {tmpdir} from 'node:os';
 import {createServer,connect} from 'node:net';
 import {createServer as createTlsServer} from 'node:tls';
 import {spawn} from 'node:child_process';
+import {createPublicKey} from 'node:crypto';
 import {setTimeout as pause} from 'node:timers/promises';
 import {delayFixtureResponse,minimumFixtureDelay} from './fixture-latency.mjs';
 import {observeFixtureQueries} from './fixture-query-metrics.mjs';
@@ -182,9 +183,21 @@ const handle=async (request,env)=>{
   if(options.release){release?.();release=null;delayName=null;timeoutAction=null;for(const fn of timeoutReleases)fn();timeoutReleases.clear();}
   return Response.json({ok:true});
  }
- if(path==='/__test/gate-manifest'){
-  const {collaborationGateV2}=await import(pathToFileURL(join(root,'dist-workspace/src/workspace-collaboration-gate-v2.js')));
-  return Response.json(collaborationGateV2());
+ if(path==='/__test/gate-recovery'&&request.method==='POST'){
+  const ownerPath=process.env.PEERWORK_TEST_GATE_OWNER_IDENTITY;
+  if(!ownerPath)return new Response(null,{status:404});
+  const {workspace_id}=await request.json();
+  const {nodeIdentityFromNative}=await import(pathToFileURL(join(root,'dist-workspace/tests/fixtures/workspace-owner-checkpoint-fixture.js')));
+  const {pgActorId,PG_PROFILE}=await import(pathToFileURL(join(root,'dist-workspace/src/workspace-postgres-kernel.js')));
+  const {collaborationGateWorkbenchBundle}=await import(pathToFileURL(join(root,'dist-workspace/src/workspace-collaboration-gate-bundle.js')));
+  const key=nodeIdentityFromNative(ownerPath);
+  const kid=createPublicKey(key).export({format:'jwk'}).x;
+  const owner={key,kid,actor:pgActorId(kid)};
+  const body={profile:PG_PROFILE,bundle:collaborationGateWorkbenchBundle(),bootstrap_grant:{
+   actions:['gate.bind_source','gate.seal','gate.intake','gate.seal_and_intake'],protocol_roles:['AUTHOR'],
+  }};
+  const {result}=await f.submit(f.command('structure.adopt',body,{workspace_id},owner),owner);
+  return Response.json(result,{status:result.error?.http_status??200});
  }
  if(path==='/__test/counts')return Response.json({...counts,instance_resolve:instanceResolve,lease_replies:leaseReplies,compact_wire:socketTraffic(),scope_wire:scopeTraffic,pulse_wire:pulseTraffic,encrypted_wire:encryptedTraffic,...(captureDisclosure?{last_disclosure:lastDisclosure}:{}),unique_commands:commandIds.size,resident_worker_running:residentWorker!==null&&residentWorker.exitCode===null,
   workspaces:Number((await f.store.pool.query(`SELECT count(*) n FROM "${f.schema}".workspaces`)).rows[0].n),

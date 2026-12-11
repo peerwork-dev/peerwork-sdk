@@ -31,10 +31,14 @@ fn private_json(path:&Path,value:Value){
 
 struct Service {child:Child,origin:String}
 impl Service {
-    fn start()->Self {
+    fn start()->Self {Self::start_with_gate_owner(None)}
+    fn start_with_gate_owner(gate_owner: Option<&Path>)->Self {
         let node=std::env::var("PEERWORK_TEST_NODE").expect("explicit TEST Node");
         let script=PathBuf::from(std::env::var("PEERWORK_SDK_REFERENCE_ROOT").expect("explicit matching SDK fixture root")).join("tests/participant-service.mjs");
-        let mut child=Command::new(node).arg(script).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
+        let mut command=Command::new(node);
+        command.arg(script).stdout(Stdio::piped()).stderr(Stdio::inherit());
+        if let Some(path)=gate_owner {command.env("PEERWORK_TEST_GATE_OWNER_IDENTITY",path);}
+        let mut child=command.spawn().unwrap();
         let stdout=child.stdout.take().unwrap();let(tx,rx)=std::sync::mpsc::channel();
         let reader=std::thread::spawn(move||{let mut text=String::new();let _=BufReader::new(stdout).read_line(&mut text);let _=tx.send(text);});
         let text=match rx.recv_timeout(Duration::from_secs(30)){Ok(v)=>v,Err(e)=>{let _=child.kill();let _=child.wait();panic!("fixture start: {e}")}};reader.join().unwrap();
@@ -56,7 +60,13 @@ fn private_dir()->tempfile::TempDir {
     path
 }
 fn configuration(directory:&Path,origin:&str)->ParticipantConfig {
-    let path=directory.join("identity");let identity=KernelIdentity::create(&path).unwrap();let mut config=ParticipantConfig::new(origin,identity.actor_id(),path,directory.join("engine"));config.allow_loopback_http=true;config.transport.request_timeout_ms=2000;config
+    let identity=KernelIdentity::create(&directory.join("identity")).unwrap();
+    let mut config=configuration_for_identity(directory,origin,&identity);
+    config.transport.request_timeout_ms=2000;
+    config
+}
+fn configuration_for_identity(directory:&Path,origin:&str,identity:&KernelIdentity)->ParticipantConfig {
+    let mut config=ParticipantConfig::new(origin,identity.actor_id(),directory.join("identity"),directory.join("engine"));config.allow_loopback_http=true;config
 }
 fn install_synthetic_key(config:&ParticipantConfig,origin:&str,workspace:&str,secret:&[u8;32],expected:Option<&str>)->String {
     let identity=KernelIdentity::open(&config.identity_path).unwrap();let key=peerwork_core::structure_content::structure_content_key_id(secret);
@@ -70,7 +80,7 @@ fn structure(op:&Operation)->Value {assert_eq!(op.state,"ACCEPTED","{}",serde_js
 async fn mutate(client:&ParticipantClient,id:&str,action:&str,scope:&Scope,body:Value)->Value {
     let mut op=client.invoke(Invoke::new(id,action,scope.clone(),body),Duration::from_secs(5)).await.unwrap();
     let end=std::time::Instant::now()+Duration::from_secs(10);
-    while !op.is_terminal(){assert!(std::time::Instant::now()<end,"operation did not settle");tokio::time::sleep(Duration::from_millis(20)).await;op=client.operation(id).await.unwrap();}
+    while !op.is_terminal(){assert!(std::time::Instant::now()<end,"{action} ({id}) did not settle: {}",serde_json::to_string(&op).unwrap());tokio::time::sleep(Duration::from_millis(20)).await;op=client.operation(id).await.unwrap();}
     structure(&op)
 }
 async fn selected(client:&ParticipantClient,action:&str,scope:&Scope,body:Value)->Value {
@@ -720,7 +730,8 @@ async fn gate_action(client: &ParticipantClient, scope: &Scope, operation: &str,
     if initial.is_terminal() {
         return self::structure(&initial);
     }
-    let accepted = wait_for_recovery("gate action did not settle", Duration::from_secs(8), || async {
+    let label=format!("{action} ({operation}) did not settle");
+    let accepted = wait_for_recovery(&label, Duration::from_secs(20), || async {
         let observed = client.operation(operation).await.unwrap();
         observed.is_terminal().then_some(observed)
     }).await;
@@ -743,16 +754,22 @@ async fn recovery_notice(client: &ParticipantClient, scope: &Scope, operation: &
 #[ignore = "requires exact installed CLI and selected local TEST PostgreSQL/product fixture"]
 async fn installed_host_recovers_original_verdict_and_handles_signed_correction_with_full_mailbox() {
     let installed = PathBuf::from(std::env::var("PEERWORK_TEST_CLI").expect("exact installed CLI"));
-    let service = Service::start();
     let owner_root = private_dir();
-    let owner_config = configuration(owner_root.path(), &service.origin);
+    let owner_path = owner_root.path().join("identity");
+    let owner_identity = KernelIdentity::create(&owner_path).unwrap();
+    let service = Service::start_with_gate_owner(Some(&owner_path));
+    let owner_config = configuration_for_identity(owner_root.path(), &service.origin, &owner_identity);
     let owner = ParticipantClient::open(owner_config.clone()).await.unwrap();
+    let recovery_configuration=|directory:&Path| {
+        let identity=KernelIdentity::create(&directory.join("identity")).unwrap();
+        configuration_for_identity(directory,&service.origin,&identity)
+    };
     let reviewer_root = private_dir();
-    let reviewer = ParticipantClient::open(configuration(reviewer_root.path(), &service.origin)).await.unwrap();
+    let reviewer = ParticipantClient::open(recovery_configuration(reviewer_root.path())).await.unwrap();
     let validator_root = private_dir();
-    let validator = ParticipantClient::open(configuration(validator_root.path(), &service.origin)).await.unwrap();
+    let validator = ParticipantClient::open(recovery_configuration(validator_root.path())).await.unwrap();
     let arbiter_root = private_dir();
-    let arbiter_config = configuration(arbiter_root.path(), &service.origin);
+    let arbiter_config = recovery_configuration(arbiter_root.path());
     let arbiter = ParticipantClient::open(arbiter_config.clone()).await.unwrap();
     let actor = arbiter.actor_id().to_owned();
     let workspace = mutate(&owner,"restart-space","structure.workspace.create",&Scope::default(),
@@ -774,10 +791,10 @@ async fn installed_host_recovers_original_verdict_and_handles_signed_correction_
     mutate(&owner,"restart-key","structure.content-key.set",&workspace_scope,
         json!({"key_id":key,"expected_epoch":0,"expected_head_revision":null})).await;
 
-    let manifest:Value=serde_json::from_str(&reqwest::get(format!("{}/__test/gate-manifest",service.origin)).await.unwrap()
+    // Provision the full example before measuring recovery through the installed Agent.
+    let adopted:Value=serde_json::from_str(&reqwest::Client::new().post(format!("{}/__test/gate-recovery",service.origin))
+        .body(json!({"workspace_id":workspace}).to_string()).send().await.unwrap()
         .error_for_status().unwrap().text().await.unwrap()).unwrap();
-    let adopted=mutate(&owner,"restart-gate","structure.adopt",&workspace_scope,
-        json!({"manifest":manifest,"bootstrap_grant":{"actions":["gate.seal","gate.intake","gate.seal_and_intake"],"protocol_roles":["AUTHOR"]}})).await;
     let scope=Scope{workspace_id:Some(workspace.clone()),instance_id:adopted["instance_id"].as_str().map(str::to_owned),
         protocol_digest:adopted["protocol_digest"].as_str().map(str::to_owned),..Default::default()};
     for (index,(peer,role,actions)) in [
@@ -802,10 +819,14 @@ async fn installed_host_recovers_original_verdict_and_handles_signed_correction_
 
     let produced=|effect:Value,revision:u64|json!({"record_id":effect["produced_record_ids"][0],"revision":revision});
     let evidence=sha256_hex(b"Test review evidence");
+    let artifact_digest=sha256_hex(b"Restart artifact");
+    let source=produced(gate_action(&owner,&scope,"restart-bind-source","gate.bind_source",
+        json!({"artifact_digest":artifact_digest,"authors":[owner.actor_id()],"evidence_digest":evidence}),vec![]).await,1);
     let original=produced(gate_action(&owner,&scope,"restart-intake","gate.seal_and_intake",
-        json!({"artifact_digest":sha256_hex(b"Restart artifact"),"authors":[owner.actor_id()],"reviewer":reviewer.actor_id(),
-            "arbiter":actor,"review_ms":5_000}),vec![]).await,1);
+        json!({"source":source,"artifact_digest":artifact_digest,"reviewer":reviewer.actor_id(),
+            "arbiter":actor,"review_ms":15_000}),vec![source.clone()]).await,1);
     let case=selected(&owner,"structure.record.get",&scope,original.clone()).await;
+    assert_eq!(case["structure"]["source_ref"],source);
     let entity=case["entity_id"].clone();
     let checked=produced(gate_action(&validator,&scope,"restart-verify","gate.validate",
         json!({"case":original,"artifact_digest":case["structure"]["artifact_digest"],"finding":"NOTE","code":"RECHECK","path":"artifact/manifest","detail":"Validate selected roles",
@@ -1078,6 +1099,7 @@ async fn installed_host_recovers_original_verdict_and_handles_signed_correction_
     let disputed=agent.tool(rpc_id,"peerwork_read",json!({"protocol":"review","view":"record",
         "record_id":correction["record_id"],"revision":4}));
     assert_eq!(disputed["structure"]["phase"],"DISPUTED");
+    assert_eq!(disputed["structure"]["source_ref"],source);
     rpc_id+=1;
     let reassign=agent.tool(rpc_id,"peerwork_act",json!({"protocol":"review","operation_id":"continue-after-correction",
         "action":"gate.reassign","structure":{"case":correction,"reviewer":reviewer.actor_id(),"review_ms":5000,
@@ -1101,6 +1123,7 @@ async fn installed_host_recovers_original_verdict_and_handles_signed_correction_
     let head=selected(&owner,"structure.records.read",&scope,json!({"entity_id":entity})).await["records"][0].clone();
     assert_eq!(head["revision"],5);
     assert_eq!(head["structure"]["challenge"],"The signed reviewer found a stale artifact mapping");
+    assert_eq!(head["structure"]["source_ref"],source);
     assert_eq!(selected(&owner,"structure.record.get",&scope,verdict).await["author_intent"],verdict_receipt);
     let consumed=event_delivery().await;
     assert!(consumed["recipients"][0]["application_consumed_at"].is_number());
