@@ -319,6 +319,56 @@ process.stdout.write(JSON.stringify({text:'Synthetic installed summary',open_ite
             assert_eq!(check()["state"],"IDLE");
             eprintln!("INSTALLED_SUMMARY_LOOP_ADVANCED_ONCE_PASS");
         }
+        let policy=mutate(&restored,"enable-limited-room-body","structure.conversation.retention.set",&scope,
+            json!({"expected_revision":0,"enabled":true})).await;
+        assert_eq!(policy["retention_policy"]["revision"],1);
+        let policy=selected(&restored,"structure.conversation.retention.get",&scope,json!({"reply_to":null})).await;
+        assert_eq!(policy["retention_policy"]["enabled"],true);
+        service.config(json!({"drop_action":"structure.conversation.post"})).await;
+        let mut mcp=start_mcp();
+        let lost=mcp.tool(2,"peerwork_post",json!({"workspace":"team","operation_id":"installed-limited-post",
+            "text":"Encrypted text to expire","retain_for_ms":60_000,"wait_ms":1000}));
+        assert_ne!(lost["state"],"ACCEPTED","fixture dropped the committed reply: {lost}");
+        mcp.finish();
+        service.config(json!({"offline":false})).await;
+        mcp=start_mcp();
+        let original=json!({"workspace":"team","operation_id":"installed-limited-post"});
+        let mut recovered=mcp.tool(2,"peerwork_recover",original.clone());
+        let deadline=std::time::Instant::now()+Duration::from_secs(8);
+        let mut observation=20_u64;
+        while recovered["state"]!="ACCEPTED" {
+            assert!(matches!(recovered["state"].as_str(),Some("PENDING"|"RUNNING")),"{recovered}");
+            assert!(std::time::Instant::now()<deadline,"{recovered}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            recovered=mcp.tool(observation,"peerwork_status",original.clone());
+            observation+=1;
+        }
+        assert_eq!(recovered["command_id"],lost["command_id"]);
+        let history=mcp.tool(3,"peerwork_chat",json!({"workspace":"team","limit":8}));
+        let limited=history["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(limited["body"]["text"],"Encrypted text to expire");
+        let thread=&limited["conversation"]["thread_root"];
+        let audience=&limited["conversation"]["audience_digest"];
+        let command_id=limited["body"]["source_command_id"].clone();
+        let message_id=limited["message_id"].clone();
+        let summary=mcp.tool(4,"peerwork_post",json!({"workspace":"team","operation_id":"installed-limited-summary",
+            "text":"Disposition recorded","thread_root":thread,"wait_ms":5000,
+            "summary":{"audience_digest":audience,"previous_summary_id":null,"covered_message_ids":[message_id],"open_items":[]}}));
+        assert_eq!(summary["state"],"ACCEPTED","{summary}");
+        service.config(json!({"clock_offset_ms":60_100,"expire_conversation_body":true})).await;
+        let history=mcp.tool(5,"peerwork_chat",json!({"workspace":"team","thread_root":thread,"limit":8}));
+        let expired=&history["messages"][0];
+        assert_eq!(expired["message_id"],message_id);
+        assert_eq!(expired["body"]["state"],"EXPIRED");
+        assert_eq!(expired["body"]["source_command_id"],command_id);
+        assert!(expired["body"]["text"].is_null());
+        assert_eq!(history["messages"][1]["body"]["text"],"Disposition recorded");
+        let exact=mcp.tool(6,"peerwork_recover",json!({"workspace":"team","operation_id":"installed-limited-post"}));
+        assert_eq!(exact["command_id"],recovered["command_id"]);
+        assert_eq!(exact["result"],recovered["result"]);
+        mcp.finish();
+        service.config(json!({"clock_offset_ms":0})).await;
+        eprintln!("INSTALLED_MCP_DETACHED_BODY_EXPIRY_AND_ORIGINAL_RECOVERY_PASS");
         let stop=Command::new(&cli).args(["runtime","admin",ready["admin_endpoint"].as_str().unwrap(),"stop"]).output().unwrap();assert!(stop.status.success(),"{}",String::from_utf8_lossy(&stop.stdout));runtime.finish();
         eprintln!("INSTALLED_STDIO_MCP_GROUP_AND_SAME_INTENT_RESTART_PASS");
         if let Ok(adapter_path)=std::env::var("PEERWORK_CODEX_CONTROL_CONFIG") {

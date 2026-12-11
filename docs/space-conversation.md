@@ -188,3 +188,20 @@ the runtime opened every source and the preceding summary when one exists.
 `IDLE` means the audience has no new range, and `SOURCE_UNAVAILABLE` means a
 required source body could not be opened. The next read follows the latest
 accepted coverage.
+
+### Optional expiry for an encrypted discussion body
+
+When a Space owner enables `space-conversation-retention-v1`, an ordinary
+`peerwork_post` can explicitly include `retain_for_ms` between 60,000 and
+7,776,000,000. The signed post binds the duration, policy revision, original
+audience and ciphertext digest. A summary post always uses permanent history.
+Use `peerwork_status` and `peerwork_recover` with the original operation ID
+after an uncertain result. A policy or audience change that prevented acceptance
+requires a fresh selection and a new operation ID.
+
+Expiry waits for a current covering summary and settled delivery. A pinned
+message, explicit hold or open obligation in the summary keeps its body.
+`peerwork_chat` reports `body.state: "EXPIRED"` once the service's signed
+expiry receipt verifies. The original command and acceptance remain verifiable.
+The sender's journal and recipients' independent local copies have their own
+retention. The duration is the earliest eligible cleanup time.

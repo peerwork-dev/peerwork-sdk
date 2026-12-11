@@ -6,8 +6,9 @@ mod host_report;
 mod events;
 #[path = "communication_conversation.rs"]
 mod conversation;
-pub use conversation::{ConversationContext,ConversationInstanceContext,ConversationRecordContext,ConversationContentContext,ConversationDeliveryMode,ConversationSummary,ConversationOpenItem,ConversationOpenKind,NativeMessageContext,VerifiedConversationMessage,space_conversation_id,conversation_thread_id,authored_native_message_content,verify_conversation_message,verify_conversation_message_with_proofs};
-pub use conversation::{FEATURE as CONVERSATION_FEATURE,FORMAT as CONVERSATION_FORMAT};
+pub use conversation::{ConversationContext,ConversationInstanceContext,ConversationRecordContext,ConversationContentContext,ConversationDeliveryMode,ConversationSummary,ConversationOpenItem,ConversationOpenKind,ConversationRetentionIntent,NativeMessageContext,VerifiedConversationMessage,space_conversation_id,conversation_thread_id,authored_native_message_content,authored_native_message_attachment,detach_conversation_content,verify_conversation_message,verify_conversation_message_with_proofs};
+pub use conversation::{FEATURE as CONVERSATION_FEATURE,FORMAT as CONVERSATION_FORMAT,RETENTION_FEATURE as CONVERSATION_RETENTION_FEATURE,RETENTION_MIN_MS,RETENTION_MAX_MS};
+pub(crate) use conversation::verify_detached_conversation_body;
 pub use events::FORMAT as WORKSPACE_EVENT_FORMAT;
 pub(crate) use events::verify_event as verify_workspace_event;
 
@@ -526,7 +527,7 @@ impl VerifiedDelivery {
     }
     pub fn conversation_message(&self) -> Option<&VerifiedConversationMessage> {self.conversation.as_ref()}
     pub fn sealed_message_content(&self) -> Option<&StructureSealedContent> {
-        if let Some(message)=&self.conversation {return Some(message.content());}
+        if let Some(message)=&self.conversation {return message.content();}
         match self.message.as_ref()?.content() {MessageContent::WorkspaceE2ee{body}=>Some(body),_=>None}
     }
     pub fn sequence(&self) -> u64 {

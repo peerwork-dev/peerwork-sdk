@@ -49,7 +49,7 @@ pub fn prepare_signed_command_wire(
     command: &WireValue,
     signing_key: &SigningKey,
     discovery: &ParsedDiscovery,
-    upload_chunk: Option<&[u8]>,
+    attachment: Option<&[u8]>,
 ) -> Result<SignedPreparedCommand, PreparedCommandError> {
     let invalid = || PreparedCommandError::Invalid;
     let public = signing_key.verifying_key().to_bytes();
@@ -95,7 +95,7 @@ pub fn prepare_signed_command_wire(
         .ok_or_else(invalid)?;
     let mut body = String::new();
     if path == "/api/workspace/v1/catalog/upload" {
-        let chunk = upload_chunk.ok_or_else(invalid)?;
+        let chunk = attachment.ok_or_else(invalid)?;
         if chunk.is_empty() || chunk.len() > 64 * 1024 {
             return Err(invalid());
         }
@@ -106,8 +106,18 @@ pub fn prepare_signed_command_wire(
         body.push_str("\",\"command\":{\"jws\":\"");
         body.push_str(&jws);
         body.push_str("\"}}");
+    } else if detached_conversation_content(command).is_some() {
+        let ciphertext = attachment.ok_or_else(invalid)?;
+        if !(16..=65_552).contains(&ciphertext.len()) {
+            return Err(invalid());
+        }
+        body.push_str("{\"detached_body\":\"");
+        body.push_str(&base64url(ciphertext));
+        body.push_str("\",\"jws\":\"");
+        body.push_str(&jws);
+        body.push_str("\"}");
     } else {
-        if upload_chunk.is_some() {
+        if attachment.is_some() {
             return Err(invalid());
         }
         body.push_str("{\"jws\":\"");
@@ -129,6 +139,16 @@ pub fn prepare_signed_command_wire(
         http_body,
         proof,
     })
+}
+
+fn detached_conversation_content(command: &WireValue) -> Option<&WireValue> {
+    if string(command, "path").as_deref() != Some("/api/workspace/v1/commands")
+        || string(command, "action_id").as_deref() != Some("structure.conversation.post")
+    {
+        return None;
+    }
+    let content = command.get("body")?.get("content")?;
+    (string(content, "mode").as_deref() == Some("WORKSPACE_E2EE_DETACHED")).then_some(content)
 }
 
 fn validate_catalog_chunk(body: &WireValue, chunk: &[u8]) -> Result<(), ()> {
@@ -532,12 +552,17 @@ pub struct VerifiedPreparedCommand {
     audience_utf16: Vec<u16>,
     workspace_id: Option<String>,
     protocol_digest: Option<String>,
+    detached_body: Option<String>,
 }
 
 impl VerifiedPreparedCommand {
     /// Stable business intent for the explicitly renewable backend mutations.
     /// Only authorization timestamps are excluded. No state, CAS, encrypted
     /// bytes, actor, command ID or source pin can change during renewal.
+    pub fn detached_body(&self) -> Option<&str> {
+        self.detached_body.as_deref()
+    }
+
     pub fn structure_business_intent(&self) -> Option<String> {
         if !crate::structure_execution::is_structure_mutation(&self.action_id) {
             return None;
@@ -648,6 +673,7 @@ pub fn verify_prepared_command_wire(
     let workspace_id = nullable_string(&payload, "workspace_id").ok_or_else(invalid)?;
     let protocol_digest = nullable_string(&payload, "protocol_digest").ok_or_else(invalid)?;
     let body = parse_wire_json_bounded(http_body, 42, 262_144).map_err(|_| invalid())?;
+    let mut detached_body = None;
     let body_jws = if path == "/api/workspace/v1/catalog/upload" {
         if body.object_len() != Some(2) {
             return Err(invalid());
@@ -668,6 +694,14 @@ pub fn verify_prepared_command_wire(
             return Err(invalid());
         }
         string(nested, "jws")
+    } else if let Some(content) = detached_conversation_content(&payload) {
+        if body.object_len() != Some(2) {
+            return Err(invalid());
+        }
+        let encoded = string(&body, "detached_body").ok_or_else(invalid)?;
+        crate::communication::verify_detached_conversation_body(content, &encoded).map_err(|_| invalid())?;
+        detached_body = Some(encoded);
+        string(&body, "jws")
     } else {
         if body.object_len() != Some(1) {
             return Err(invalid());
@@ -696,6 +730,7 @@ pub fn verify_prepared_command_wire(
         audience_utf16: pins.audience_utf16.to_vec(),
         workspace_id,
         protocol_digest,
+        detached_body,
     })
 }
 

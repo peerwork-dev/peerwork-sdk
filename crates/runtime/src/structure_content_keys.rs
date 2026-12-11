@@ -307,10 +307,18 @@ impl StructureContentKeys {
     }
     pub fn open_message(&self,local:&str,author:&peerwork_core::prepared_command::VerifiedStructureAuthorIntent)
         ->Result<Zeroizing<Vec<u8>>,ContentKeyError>{
-        let (context,content)=peerwork_core::communication::authored_native_message_content(author).map_err(|_|ContentKeyError::Integrity)?;
-        let peerwork_core::communication::MessageContent::WorkspaceE2ee{body}=content else{return Err(ContentKeyError::Selection);};
+        self.open_message_attachment(local, author, None)
+    }
+    pub(crate) fn open_message_attachment(&self,local:&str,author:&peerwork_core::prepared_command::VerifiedStructureAuthorIntent,detached:Option<&str>)
+        ->Result<Zeroizing<Vec<u8>>,ContentKeyError>{
+        let (context,content)=peerwork_core::communication::authored_native_message_attachment(author,detached).map_err(|_|ContentKeyError::Integrity)?;
+        let Some(peerwork_core::communication::MessageContent::WorkspaceE2ee{body})=content else{return Err(ContentKeyError::Selection);};
+        self.open_message_body(local,&context,&body)
+    }
+    pub(crate) fn open_message_body(&self,local:&str,context:&peerwork_core::communication::NativeMessageContext,body:&StructureSealedContent)
+        ->Result<Zeroizing<Vec<u8>>,ContentKeyError>{
         let secret=load(&self.db,local,context.workspace_id(),&body.key_id)?;
-        Ok(context.open(&secret,&body)?)
+        Ok(context.open(&secret,body)?)
     }
     pub fn seal_native_message(&self,local:&str,plaintext:&[u8],context:&peerwork_core::communication::NativeMessageContext)
         ->Result<StructureSealedContent,ContentKeyError>{

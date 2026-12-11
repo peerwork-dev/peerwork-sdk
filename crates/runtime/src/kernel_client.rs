@@ -535,7 +535,11 @@ impl KernelClient {
         command_wire: &[u8],
     ) -> Result<PendingKernelIntent, KernelClientError> {
         let command=parse_wire_json_bounded(command_wire,40,180_000).map_err(|_|KernelClientError::InvalidCommand)?;
-        let signed=prepare_signed_command_wire(&command,identity.signing_key(),&self.discovery,None)
+        let id=command.get("command_id").and_then(WireValue::as_string).ok_or(KernelClientError::InvalidCommand)?;
+        let saved=self.journal.verified_pending(&id,identity.key_id(),self.discovery.audience_utf16())?;
+        let bytes=saved.as_ref().and_then(|packet|packet.proof.detached_body())
+            .map(peerwork_core::crypto::decode_base64url).transpose().map_err(|_|JournalError::IncompatibleStore)?;
+        let signed=prepare_signed_command_wire(&command,identity.signing_key(),&self.discovery,bytes.as_deref())
             .map_err(|_|KernelClientError::InvalidCommand)?;
         self.journal.renew_structure_authorization(&signed,&self.discovery).map_err(KernelClientError::Store)
     }

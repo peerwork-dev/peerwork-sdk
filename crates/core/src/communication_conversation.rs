@@ -5,6 +5,10 @@ use super::*;
 
 pub const FEATURE: &str = "space-conversation-v1";
 pub const FORMAT: &str = "peerwork.space-conversation.v1";
+pub const RETENTION_FEATURE: &str = "space-conversation-retention-v1";
+const EXPIRY_TYPE: &str = "peerwork.conversation.expiry.v1+jws";
+pub const RETENTION_MIN_MS: u64 = 60_000;
+pub const RETENTION_MAX_MS: u64 = 90 * 86_400_000;
 const CONTENT_FORMAT: &str = "peerwork.conversation-content.v1";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -115,6 +119,76 @@ impl ConversationSummary {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConversationRetentionIntent {
+    pub version: u8,
+    pub policy_revision: u64,
+    pub audience_digest: String,
+    pub duration_ms: u64,
+}
+
+impl ConversationRetentionIntent {
+    fn validate(&self) -> Result<()> {
+        if self.version != 1 || !(1..=MAX_SEQUENCE).contains(&self.policy_revision)
+            || !digest(&self.audience_digest)
+            || !(RETENTION_MIN_MS..=RETENTION_MAX_MS).contains(&self.duration_ms)
+        {
+            return Err(CommunicationError);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DetachedHeader {
+    algorithm: String,
+    key_id: String,
+    nonce: String,
+    aad_digest: String,
+    ciphertext_digest: String,
+}
+
+pub fn detach_conversation_content(sealed: &StructureSealedContent) -> Result<(serde_json::Value, Vec<u8>)> {
+    let bytes = sealed.decoded_ciphertext().map_err(|_| CommunicationError)?;
+    let header = DetachedHeader {
+        algorithm: sealed.algorithm.clone(), key_id: sealed.key_id.clone(),
+        nonce: sealed.nonce.clone(), aad_digest: sealed.aad_digest.clone(),
+        ciphertext_digest: sha256_hex(&bytes),
+    };
+    Ok((json!({"mode":"WORKSPACE_E2EE_DETACHED","body":header}), bytes))
+}
+
+pub(crate) fn verify_detached_conversation_body(content: &WireValue, encoded: &str) -> Result<Vec<u8>> {
+    if encoded.len() > 87403 {
+        return Err(CommunicationError);
+    }
+    let header = detached_header(content)?;
+    let bytes = decode_base64url(encoded).map_err(|_| CommunicationError)?;
+    if !(16..=65_552).contains(&bytes.len()) || base64url(&bytes) != encoded
+        || sha256_hex(&bytes) != header.ciphertext_digest
+    {
+        return Err(CommunicationError);
+    }
+    Ok(bytes)
+}
+
+fn detached_header(content: &WireValue) -> Result<DetachedHeader> {
+    exact(content, &["mode", "body"])?;
+    if text(content, "mode")? != "WORKSPACE_E2EE_DETACHED" {
+        return Err(CommunicationError);
+    }
+    let header: DetachedHeader = wire(content.get("body").ok_or(CommunicationError)?)?;
+    if header.algorithm != "A256GCM" || !token(&header.key_id) || header.nonce.len() != 16
+        || decode_base64url(&header.nonce).is_err() || !digest(&header.aad_digest)
+        || !digest(&header.ciphertext_digest)
+    {
+        return Err(CommunicationError);
+    }
+    Ok(header)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConversationContentContext {
     pub workspace_id: String,
@@ -127,6 +201,7 @@ pub struct ConversationContentContext {
     pub mentions: Vec<String>,
     pub delivery_mode: Option<ConversationDeliveryMode>,
     pub summary: Option<ConversationSummary>,
+    pub retention: Option<ConversationRetentionIntent>,
 }
 fn optional_token(v: &WireValue,name: &str) -> Result<Option<String>> {
     match v.get(name) {None|Some(WireValue::Null)=>Ok(None),Some(_)=>Ok(Some(token_field(v,name)?))}
@@ -139,12 +214,13 @@ impl ConversationContentContext {
             || !matches!(command.get("exact_input_refs"),Some(WireValue::Array(v)) if v.is_empty()) {return Err(CommunicationError);}
         let b=command.get("body").ok_or(CommunicationError)?;
         let WireValue::Object(fields)=b else{return Err(CommunicationError);};
-        if fields.iter().any(|(k,_)|!["profile","conversation_id","audience","thread_root","reply_to","context","mentions","content","delivery_mode","summary"].iter().any(|n|k.iter().copied().eq(n.encode_utf16())))
+        if fields.iter().any(|(k,_)|!["profile","conversation_id","audience","thread_root","reply_to","context","mentions","content","delivery_mode","summary","retention"].iter().any(|n|k.iter().copied().eq(n.encode_utf16())))
             || text(b,"profile")?!=PROFILE || text(b,"audience")?!="SPACE_MEMBERS" {return Err(CommunicationError);}
         let value=Self{workspace_id:token_field(command,"workspace_id")?,actor_id:token_field(command,"actor_id")?,command_id:token_field(command,"command_id")?,conversation_id:token_field(b,"conversation_id")?,
             thread_root:optional_token(b,"thread_root")?,reply_to:optional_token(b,"reply_to")?,context:match b.get("context"){None|Some(WireValue::Null)=>None,Some(v)=>Some(wire(v)?)},
             delivery_mode:b.get("delivery_mode").map(wire).transpose()?,
             summary:b.get("summary").map(wire).transpose()?,
+            retention:b.get("retention").map(wire).transpose()?,
             mentions:match b.get("mentions"){None=>Vec::new(),Some(_)=>array(b,"mentions",32)?.iter().map(|v|v.as_string().ok_or(CommunicationError)).collect::<Result<_>>()?}};
         value.canonical_aad().map_err(|_|CommunicationError)?;Ok(value)
     }
@@ -171,6 +247,13 @@ impl ConversationContentContext {
             }
             aad["summary"] = json!(summary);
         }
+        if let Some(retention) = &self.retention {
+            retention.validate().map_err(|_| invalid())?;
+            if self.summary.is_some() {
+                return Err(invalid());
+            }
+            aad["retention"] = json!(retention);
+        }
         canonical(&aad,Path::SecureArtifact).map_err(|_|invalid())
     }
     pub fn message_id(&self) -> Result<String> {id(json!(["peerwork.message.v1",self.workspace_id,self.actor_id,self.command_id]))}
@@ -195,22 +278,103 @@ impl NativeMessageContext {
     pub fn seal(&self,key:&[u8;32],plaintext:&[u8])->std::result::Result<StructureSealedContent,StructureContentError>{seal_content_with_aad(key,plaintext,&self.canonical_aad()?)}
     pub fn open(&self,key:&[u8;32],sealed:&StructureSealedContent)->std::result::Result<Zeroizing<Vec<u8>>,StructureContentError>{open_content_with_aad(key,sealed,&self.canonical_aad()?)}
 }
-pub fn authored_native_message_content(author:&VerifiedStructureAuthorIntent)->Result<(NativeMessageContext,MessageContent)> {
-    if author.action_id()!="structure.conversation.post" {let (context,content)=authored_message_content(author)?;return Ok((NativeMessageContext::Directed(context),content));}
-    let context=ConversationContentContext::from_command(author.command())?;let body=author.command().get("body").ok_or(CommunicationError)?;
-    let content:MessageContent=wire(body.get("content").ok_or(CommunicationError)?)?;
-    let MessageContent::WorkspaceE2ee{body:sealed}=&content else{return Err(CommunicationError);};
-    sealed.decoded_ciphertext().map_err(|_|CommunicationError)?;
-    if sealed.algorithm!="A256GCM" || !token(&sealed.key_id) || sealed.nonce.len()!=16 || decode_base64url(&sealed.nonce).is_err()
-        || sealed.aad_digest!=sha256_hex(context.canonical_aad().map_err(|_|CommunicationError)?.as_bytes()) {return Err(CommunicationError);}
-    Ok((NativeMessageContext::Conversation(context),content))
+pub fn authored_native_message_content(author: &VerifiedStructureAuthorIntent) -> Result<(NativeMessageContext, MessageContent)> {
+    let (context, content) = authored_native_message_attachment(author, None)?;
+    Ok((context, content.ok_or(CommunicationError)?))
+}
+
+pub fn authored_native_message_attachment(
+    author: &VerifiedStructureAuthorIntent,
+    detached: Option<&str>,
+) -> Result<(NativeMessageContext, Option<MessageContent>)> {
+    if author.action_id() != "structure.conversation.post" {
+        if detached.is_some() {
+            return Err(CommunicationError);
+        }
+        let (context, content) = authored_message_content(author)?;
+        return Ok((NativeMessageContext::Directed(context), Some(content)));
+    }
+    let context = ConversationContentContext::from_command(author.command())?;
+    let content = author.command().get("body").and_then(|body| body.get("content")).ok_or(CommunicationError)?;
+    let aad = sha256_hex(context.canonical_aad().map_err(|_| CommunicationError)?.as_bytes());
+    if context.retention.is_some() {
+        let header = detached_header(content)?;
+        if header.aad_digest != aad {
+            return Err(CommunicationError);
+        }
+        let Some(encoded) = detached else { return Ok((NativeMessageContext::Conversation(context), None)); };
+        verify_detached_conversation_body(content, encoded)?;
+        let (ciphertext, ciphertext_chunks) = if encoded.len() <= crate::structure_content::CIPHERTEXT_CHUNK_BYTES {
+            (encoded.to_owned(), Vec::new())
+        } else {
+            let chunks = encoded.as_bytes().chunks(crate::structure_content::CIPHERTEXT_CHUNK_BYTES)
+                .map(|chunk| std::str::from_utf8(chunk).expect("verified base64url").to_owned()).collect();
+            (String::new(), chunks)
+        };
+        let body = StructureSealedContent {
+            algorithm: header.algorithm, key_id: header.key_id, nonce: header.nonce,
+            aad_digest: header.aad_digest, ciphertext, ciphertext_chunks,
+        };
+        return Ok((NativeMessageContext::Conversation(context), Some(MessageContent::WorkspaceE2ee { body })));
+    }
+    if detached.is_some() {
+        return Err(CommunicationError);
+    }
+    let content: MessageContent = wire(content)?;
+    let MessageContent::WorkspaceE2ee { body: sealed } = &content else { return Err(CommunicationError); };
+    sealed.decoded_ciphertext().map_err(|_| CommunicationError)?;
+    if sealed.algorithm != "A256GCM" || !token(&sealed.key_id) || sealed.nonce.len() != 16
+        || decode_base64url(&sealed.nonce).is_err() || sealed.aad_digest != aad
+    {
+        return Err(CommunicationError);
+    }
+    Ok((NativeMessageContext::Conversation(context), Some(content)))
+}
+
+fn verify_retention_acceptance(result: &WireValue, command: &WireValue, ctx: &ConversationContentContext) -> Result<()> {
+    let Some(intent) = &ctx.retention else {
+        return if result.get("retention").is_none() { Ok(()) } else { Err(CommunicationError) };
+    };
+    let retention = result.get("retention").ok_or(CommunicationError)?;
+    let content = command.get("body").and_then(|body| body.get("content")).ok_or(CommunicationError)?;
+    let header = detached_header(content)?;
+    let metadata = result.get("conversation").ok_or(CommunicationError)?;
+    exact(retention, &["version", "policy_revision", "audience_digest", "ciphertext_digest", "expires_at"])?;
+    if number(retention, "version")? != 1 || number(retention, "policy_revision")? != intent.policy_revision
+        || text(retention, "audience_digest")? != intent.audience_digest
+        || text(metadata, "audience_digest")? != intent.audience_digest
+        || text(retention, "ciphertext_digest")? != header.ciphertext_digest
+        || number(result, "accepted_at")?.checked_add(intent.duration_ms) != Some(number(retention, "expires_at")?)
+        || sha256_hex(ctx.canonical_aad().map_err(|_| CommunicationError)?.as_bytes()) != header.aad_digest
+    {
+        return Err(CommunicationError);
+    }
+    Ok(())
+}
+
+fn verify_expiry(value: &WireValue, result: &WireValue, audience: &[u16], key: &str) -> Result<()> {
+    let expiry = verify_typed(&text(value, "body_expiry")?, EXPIRY_TYPE, key)?;
+    exact(&expiry, &["version", "audience", "workspace_id", "message_id", "intent_digest",
+        "ciphertext_digest", "expires_at", "expired_at", "sequence"])?;
+    let retention = result.get("retention").ok_or(CommunicationError)?;
+    let expires = number(retention, "expires_at")?;
+    if number(&expiry, "version")? != 1 || !text(&expiry, "audience")?.encode_utf16().eq(audience.iter().copied())
+        || expiry.get("workspace_id") != result.get("workspace_id") || expiry.get("message_id") != value.get("message_id")
+        || expiry.get("intent_digest") != value.get("intent_digest")
+        || expiry.get("ciphertext_digest") != retention.get("ciphertext_digest")
+        || number(&expiry, "expires_at")? != expires || number(&expiry, "expired_at")? < expires
+        || number(&expiry, "sequence")? == 0
+    {
+        return Err(CommunicationError);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
 pub struct VerifiedConversationMessage {
     author: VerifiedStructureAuthorIntent,
     context: ConversationContentContext,
-    content: StructureSealedContent,
+    content: Option<StructureSealedContent>,
     message_id: String,
     sequence: u64,
     thread_root: String,
@@ -219,7 +383,7 @@ pub struct VerifiedConversationMessage {
 impl VerifiedConversationMessage {
     pub fn author(&self)->&VerifiedStructureAuthorIntent {&self.author}
     pub fn context(&self)->&ConversationContentContext {&self.context}
-    pub fn content(&self)->&StructureSealedContent {&self.content}
+    pub fn content(&self)->Option<&StructureSealedContent> {self.content.as_ref()}
     pub fn message_id(&self)->&str {&self.message_id}
     pub fn sequence(&self)->u64 {self.sequence}
     pub fn thread_root(&self)->&str {&self.thread_root}
@@ -277,10 +441,24 @@ fn verify_pin_message(head:&WireValue,audience:&[u16],workspace:&str,key:&str,pr
 }
 pub fn verify_conversation_message(value:&WireValue,audience:&[u16],workspace:&str,key:&str)->Result<VerifiedConversationMessage> {verify_conversation_message_with_proofs(value,audience,workspace,key,None)}
 pub fn verify_conversation_message_with_proofs(value:&WireValue,audience:&[u16],workspace:&str,key:&str,proofs:Option<&AuthorProofContext>)->Result<VerifiedConversationMessage> {
-    exact(value,&["state","message_id","sender_actor","sender_membership","accepted_at","command_id","intent_digest","author_intent","conversation","acceptance"])?;
+    let detached = value.get("detached_body").map(|_| text(value, "detached_body")).transpose()?;
+    let expired = value.get("body_expiry").is_some();
+    let mut fields = vec!["state","message_id","sender_actor","sender_membership","accepted_at","command_id","intent_digest","author_intent","conversation","acceptance"];
+    if detached.is_some() { fields.push("detached_body"); }
+    if expired { fields.push("body_expiry"); }
+    exact(value, &fields)?;
     if text(value,"state")?!="ACTIVE" {return Err(CommunicationError);}
     let jws=text(value,"author_intent")?;let author=verify_structure_author_intent_with_proofs(&jws,audience,proofs).map_err(|_|CommunicationError)?;
-    let (NativeMessageContext::Conversation(context),MessageContent::WorkspaceE2ee{body:content})=authored_native_message_content(&author)? else{return Err(CommunicationError);};
+    let (NativeMessageContext::Conversation(context), content) = authored_native_message_attachment(&author, detached.as_deref())?
+        else { return Err(CommunicationError); };
+    if detached.is_some() && expired || context.retention.is_some() != (detached.is_some() || expired) {
+        return Err(CommunicationError);
+    }
+    let content = match content {
+        Some(MessageContent::WorkspaceE2ee { body }) => Some(body),
+        None if expired => None,
+        _ => return Err(CommunicationError),
+    };
     let mid=context.message_id()?;let meta=value.get("conversation").ok_or(CommunicationError)?;metadata(meta,workspace)?;
     if context.workspace_id!=workspace || context.actor_id!=text(value,"sender_actor")? || context.command_id!=text(value,"command_id")?
         || author.intent_digest()!=text(value,"intent_digest")? || mid!=text(value,"message_id")? {return Err(CommunicationError);}
@@ -298,6 +476,8 @@ pub fn verify_conversation_message_with_proofs(value:&WireValue,audience:&[u16],
     if result.get("author_intent").is_some() || !same(result.get("conversation"),Some(meta))? || text(result,"message_id")?!=mid
         || text(result,"status")?!="APPLIED" || text(result,"profile")?!=PROFILE || text(result,"assurance")?!="BACKEND_CURRENT_STATE"
         || result.get("sender_membership")!=value.get("sender_membership") || text(result,"workspace_id")?!=workspace || number(result,"accepted_at")?!=number(value,"accepted_at")? {return Err(CommunicationError);}
+    verify_retention_acceptance(result, author.command(), &context)?;
+    if expired { verify_expiry(value, result, audience, key)?; }
     let mut restored:serde_json::Value=wire(result)?;restored["author_intent"]=json!(jws);
     let response=json!({"command_id":context.command_id,"receipt":text(acceptance,"receipt")?,"result":restored});
     verify_http_response_with_path(response.to_string().as_bytes(),&WireReceiptExpectation{audience_utf16:audience,receipt_key_id:key,actor_id:author.actor_id(),command_id:author.command_id(),intent_digest:author.intent_digest(),workspace_id:Some(workspace),protocol_digest:None},Path::STRUCTURED).map_err(|_|CommunicationError)?;
@@ -317,9 +497,40 @@ pub(super) fn verify_read_with_proofs(result:&WireValue,command:&WireValue,prepa
             if let Some(summary)=&ctx.summary {
                 if text(meta,"audience_digest")?!=summary.audience_digest {return Err(CommunicationError);}
             }
+            verify_retention_acceptance(result, command, &ctx)?;
             let thread=text(meta,"thread_root")?;
             if ctx.context.as_ref().is_some_and(|c|conversation_thread_id(workspace,c).ok().as_deref()!=Some(thread.as_str()))
                 || ctx.context.is_none()&&ctx.reply_to.is_none()&&ctx.thread_root.is_none()&&thread!=ctx.message_id()? {return Err(CommunicationError);}
+        }
+        "structure.conversation.retention.get" => {
+            let policy = result.get("retention_policy").ok_or(CommunicationError)?;
+            exact(policy, &["revision", "enabled"])?;
+            let revision = number(policy, "revision")?;
+            if optional_token(body, "reply_to")? != optional_token(result, "reply_to")?
+                || !digest(&text(result, "audience_digest")?) || flag(policy, "enabled")? && revision == 0
+            {
+                return Err(CommunicationError);
+            }
+            flag(result, "cleanup_enabled")?;
+        }
+        "structure.conversation.retention.set" => {
+            let policy = result.get("retention_policy").ok_or(CommunicationError)?;
+            exact(policy, &["revision", "enabled"])?;
+            if text(result, "status")? != "APPLIED" || flag(policy, "enabled")? != flag(body, "enabled")?
+                || number(body, "expected_revision")?.checked_add(1) != Some(number(policy, "revision")?)
+            {
+                return Err(CommunicationError);
+            }
+        }
+        "structure.conversation.retention.hold" => {
+            let hold = result.get("retention_hold").ok_or(CommunicationError)?;
+            exact(hold, &["message_id", "hold_revision", "held"])?;
+            if text(result, "status")? != "APPLIED" || token_field(hold, "message_id")? != token_field(body, "message_id")?
+                || flag(hold, "held")? != flag(body, "held")?
+                || number(body, "expected_revision")?.checked_add(1) != Some(number(hold, "hold_revision")?)
+            {
+                return Err(CommunicationError);
+            }
         }
         "structure.conversation.get"|"structure.conversation.pin.set"=>{
             let head=result.get("conversation").ok_or(CommunicationError)?;
@@ -422,7 +633,7 @@ mod tests {
     #[test]
     fn conversation_authenticates_author_service_cut_body_and_physical_recipient() {
         let (value,key,audience)=fixture();let workspace="W".repeat(43);let verified=verify_conversation_message(&as_wire(&value),&audience,&workspace,&key).unwrap();
-        let bytes=open_content_with_aad(&[37;32],verified.content(),&verified.context().canonical_aad().unwrap()).unwrap();assert_eq!(bytes.as_slice(),b"Shared verified message");
+        let bytes=open_content_with_aad(&[37;32],verified.content().unwrap(),&verified.context().canonical_aad().unwrap()).unwrap();assert_eq!(bytes.as_slice(),b"Shared verified message");
         let pins=MailboxPins{workspace_id:workspace.clone(),mailbox_id:"M".repeat(43),membership_id:"G".repeat(43),receiver_id:"R".repeat(43),epoch:1,destination_digest:"d".repeat(64),binding_version:1,after_sequence:0,after_control_sequence:None};
         let item=json!({"delivery_id":id(json!(["peerwork.delivery.v1",workspace,pins.mailbox_id,verified.message_id(),null])).unwrap(),"sequence":1,"kind":"MESSAGE","created_at":verified.accepted_at(),"message":value});
         let delivery=super::super::delivery(&as_wire(&item),&audience,&"A".repeat(43),&pins,&key,None).unwrap();assert!(delivery.message().is_none());assert_eq!(delivery.conversation_message().unwrap().message_id(),verified.message_id());assert!(delivery.sealed_message_content().is_some());

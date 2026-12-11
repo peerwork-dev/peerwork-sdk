@@ -100,12 +100,13 @@ impl KernelClient {
         for message in messages {
             // Original source/recipient bindings were checked by receipt_wire.
             let author=verify_structure_author_intent_with_proofs(&required_text(message,"author_intent")?,self.discovery.audience_utf16(),proofs.as_ref()).map_err(|_|KernelClientError::InvalidResult)?;
-            let (context,content)=peerwork_core::communication::authored_native_message_content(&author).map_err(|_|KernelClientError::InvalidResult)?;
-            let routing=match context {peerwork_core::communication::NativeMessageContext::Conversation(v)=>Some(serde_json::json!({"message_kind":"SPACE_CONVERSATION","sender":v.actor_id,"workspace_id":v.workspace_id,"conversation_id":v.conversation_id,"reply_to":v.reply_to,"context":v.context,"mentions":v.mentions,"delivery_mode":v.delivery_mode,"summary":v.summary})),_=>None};
+            let detached=message.get("detached_body").and_then(WireValue::as_string);
+            let (context,content)=peerwork_core::communication::authored_native_message_attachment(&author,detached.as_deref()).map_err(|_|KernelClientError::InvalidResult)?;
+            let routing=match &context {peerwork_core::communication::NativeMessageContext::Conversation(v)=>Some(serde_json::json!({"message_kind":"SPACE_CONVERSATION","sender":v.actor_id,"workspace_id":v.workspace_id,"conversation_id":v.conversation_id,"reply_to":v.reply_to,"context":v.context,"mentions":v.mentions,"delivery_mode":v.delivery_mode,"summary":v.summary})),_=>None};
             let mut body=OpenedMessageBody{message_id:required_text(message,"message_id")?,source_command_id:author.command_id().into(),key_id:None,state:"SOURCE_REFERENCE",text:None,assurance:None,routing};
-            if let peerwork_core::communication::MessageContent::WorkspaceE2ee{body:sealed}=content {
-                body.key_id=Some(sealed.key_id);
-                let bytes=match &keys{None=>Err(ContentKeyError::Missing),Some(Err(_))=>Err(ContentKeyError::Integrity),Some(Ok(keys))=>keys.open_message(local_key,&author)};
+            if let Some(peerwork_core::communication::MessageContent::WorkspaceE2ee{body:sealed})=content {
+                body.key_id=Some(sealed.key_id.clone());
+                let bytes=match &keys{None=>Err(ContentKeyError::Missing),Some(Err(_))=>Err(ContentKeyError::Integrity),Some(Ok(keys))=>keys.open_message_body(local_key,&context,&sealed)};
                 match bytes{
                     Ok(plain)=>match std::str::from_utf8(&plain){Ok(text)=>{body.state="OPENED";body.text=Some(text.into());body.assurance=Some("AUTHOR_SIGNATURE_AND_AEAD");},Err(_)=>body.state="UNSUPPORTED_ENCODING"},
                     Err(ContentKeyError::Missing)=>body.state="KEY_UNAVAILABLE",
@@ -113,6 +114,9 @@ impl KernelClient {
                     Err(ContentKeyError::Content(_))=>body.state="BODY_INVALID",
                     Err(_)=>body.state="KEY_STATE_INVALID",
                 }
+            } else if message.get("body_expiry").is_some() {
+                body.state="EXPIRED";
+                body.assurance=Some("AUTHOR_AND_SERVICE_SIGNATURES");
             }
             opened.push(body);
         }

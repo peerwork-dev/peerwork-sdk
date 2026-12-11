@@ -438,6 +438,13 @@ impl KernelClient {
         let action = request.get("action").and_then(WireValue::as_string).ok_or_else(invalid)?;
         if !is_structure_action(&action) { return Err(invalid()); }
         if action.starts_with("structure.conversation.")&&!self.discovery.protocol_features().contains(&peerwork_core::communication::CONVERSATION_FEATURE.encode_utf16().collect::<Vec<_>>()){return Err(KernelClientError::UnsupportedStructureProfile);}
+        let retained_conversation = action.starts_with("structure.conversation.retention.")
+            || action == "structure.conversation.post" && request.get("body").and_then(|body|body.get("retention")).is_some();
+        if retained_conversation && !self.discovery.protocol_features().contains(
+            &peerwork_core::communication::CONVERSATION_RETENTION_FEATURE.encode_utf16().collect::<Vec<_>>(),
+        ) {
+            return Err(KernelClientError::UnsupportedStructureProfile);
+        }
         if action == "structure.records.read" {
             if let Some(entity) = request.get("body").and_then(|body| body.get("entity_id")) {
                 if entity.as_string().is_none_or(|id| !crate::workspace_urls::token(&id)) {
@@ -689,7 +696,7 @@ impl KernelClient {
     fn prepare_plaintext_message(&mut self,identity:&KernelIdentity,request:&WireValue,command:&mut WireValue,opened_keys:Option<crate::kernel_intents::StructureContentKeys>,cancel:&CancellationToken)
         ->Result<Option<SignedPreparedCommand>,KernelClientError>{
         use crate::kernel_intents::{StructureContentKeys,ContentKeyError};
-        use peerwork_core::{communication::NativeMessageContext,prepared_command::verify_structure_author_intent};
+        use peerwork_core::{communication::{NativeMessageContext,detach_conversation_content},prepared_command::verify_structure_author_intent};
         use zeroize::Zeroizing;
         if cancel.is_cancelled(){return Err(TransportError::Cancelled.into());}
         let text=Zeroizing::new(required_text(request,"plaintext_message")?);
@@ -704,10 +711,16 @@ impl KernelClient {
         if existing.is_none(){
             let crypto_phase=self.transport.phase(crate::transport::ClientPhase::BodySealSign);
             let sealed=keys.seal_native_message(identity.key_id(),text.as_bytes(),&context)?;
-            let content=serde_json::to_vec(&serde_json::json!({"mode":"WORKSPACE_E2EE","body":sealed})).map_err(|_|KernelClientError::InvalidCommand)?;
+            let (content, attachment) = if matches!(&context, NativeMessageContext::Conversation(value) if value.retention.is_some()) {
+                let (header, bytes) = detach_conversation_content(&sealed).map_err(|_| KernelClientError::InvalidCommand)?;
+                (header, Some(bytes))
+            } else {
+                (serde_json::json!({"mode":"WORKSPACE_E2EE","body":sealed}), None)
+            };
+            let content=serde_json::to_vec(&content).map_err(|_|KernelClientError::InvalidCommand)?;
             let content=parse_wire_json_bounded(&content,8,100_000).map_err(|_|KernelClientError::InvalidCommand)?;
             let mut body=command.get("body").cloned().ok_or(KernelClientError::InvalidCommand)?;set(&mut body,"content",content);set(command,"body",body);
-            let signed=prepare_signed_command_wire(command,identity.signing_key(),&self.discovery,None).map_err(|_|KernelClientError::InvalidCommand)?;
+            let signed=prepare_signed_command_wire(command,identity.signing_key(),&self.discovery,attachment.as_deref()).map_err(|_|KernelClientError::InvalidCommand)?;
             drop(crypto_phase);
             if cancel.is_cancelled(){return Err(TransportError::Cancelled.into());}
             let journal_phase=self.transport.phase(crate::transport::ClientPhase::BodyPersist);
@@ -719,11 +732,12 @@ impl KernelClient {
         }
         let saved=self.journal.verified_pending(context.command_id(),identity.key_id(),self.discovery.audience_utf16())?.ok_or(JournalError::IncompatibleStore)?;
         let author=verify_structure_author_intent(&saved.jws,self.discovery.audience_utf16()).map_err(|_|JournalError::IncompatibleStore)?;
-        let original=keys.open_message(identity.key_id(),&author)?;
+        let original=keys.open_message_attachment(identity.key_id(),&author,saved.proof.detached_body())?;
         if original.as_slice()!=text.as_bytes(){return Err(JournalError::IntentConflict.into());}
         let saved_content=author.command().get("body").and_then(|b|b.get("content")).ok_or(JournalError::IntentConflict)?;
         let mut body=command.get("body").cloned().ok_or(KernelClientError::InvalidCommand)?;set(&mut body,"content",saved_content.clone());set(command,"body",body);
-        let candidate=prepare_signed_command_wire(command,identity.signing_key(),&self.discovery,None).map_err(|_|KernelClientError::InvalidCommand)?;
+        let attachment=saved.proof.detached_body().map(peerwork_core::crypto::decode_base64url).transpose().map_err(|_|JournalError::IncompatibleStore)?;
+        let candidate=prepare_signed_command_wire(command,identity.signing_key(),&self.discovery,attachment.as_deref()).map_err(|_|KernelClientError::InvalidCommand)?;
         if !same_request(&saved.proof,candidate.proof())?{return Err(JournalError::IntentConflict.into());}
         Ok(Some(candidate))
     }
@@ -787,7 +801,8 @@ impl KernelClient {
                 // below, before any submission.
                 let fallback;
                 let candidate=if let Some(packet)=prepared.as_ref(){packet}else{
-                    fallback=prepare_signed_command_wire(&command,identity.signing_key(),&self.discovery,None).map_err(|_|KernelClientError::InvalidCommand)?;
+                    let bytes=saved.proof.detached_body().map(peerwork_core::crypto::decode_base64url).transpose().map_err(|_|JournalError::IncompatibleStore)?;
+                    fallback=prepare_signed_command_wire(&command,identity.signing_key(),&self.discovery,bytes.as_deref()).map_err(|_|KernelClientError::InvalidCommand)?;
                     &fallback
                 };
                 if !same_request(&saved.proof,candidate.proof())? {return Err(JournalError::IntentConflict.into());}
@@ -810,7 +825,12 @@ impl KernelClient {
         // Expired candidates still receive freshly verified service time.
         let signed=match prepared {
             Some(packet) if packet.proof().expires_at_ms()>context.server_time_ms()+5_000=>packet,
-            _=>prepare_signed_command_wire(&command,identity.signing_key(),&self.discovery,None).map_err(|_|KernelClientError::InvalidCommand)?,
+            other=>{
+                let detached=other.as_ref().and_then(|packet|packet.proof().detached_body())
+                    .or_else(||saved.as_ref().and_then(|packet|packet.proof.detached_body()));
+                let bytes=detached.map(peerwork_core::crypto::decode_base64url).transpose().map_err(|_|JournalError::IncompatibleStore)?;
+                prepare_signed_command_wire(&command,identity.signing_key(),&self.discovery,bytes.as_deref()).map_err(|_|KernelClientError::InvalidCommand)?
+            },
         };
         if durable {
         if self.journal.verified_pending(&command_id,identity.key_id(),self.discovery.audience_utf16())?.is_none() {

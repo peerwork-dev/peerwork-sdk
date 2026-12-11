@@ -25,6 +25,7 @@ const {signTypedJws}=await import(pathToFileURL(join(root,'dist-workspace/src/wo
 const {COMMUNICATION_STREAM_TYPE}=await import(pathToFileURL(join(root,'dist-workspace/src/workspace-communication-contract.js')));
 const {hash,canonicalStructured}=await import(pathToFileURL(join(root,'dist-workspace/src/workspace-contract.js')));
 const {stepEventDelivery}=await import(pathToFileURL(join(root,'dist-workspace/src/workspace-event-delivery.js')));
+const {stepConversationBodyExpiry}=await import(pathToFileURL(join(root,'dist-workspace/src/workspace-postgres-conversation-retention.js')));
 const f=await postgresFixture();f.clock.now=Date.now();
 let residentWorker=null,workerDirectory=null,workerPort=null;
 async function startResidentWorker(){
@@ -144,6 +145,11 @@ const handle=async (request,env)=>{
   }
   if(options.fence_mailbox!==undefined)await f.store.pool.query(`UPDATE "${f.schema}".communication_mailboxes SET epoch=epoch+1,lease_until=0,ready=false WHERE mailbox_id=$1`,[options.fence_mailbox]);
   if(options.clock_offset_ms!==undefined){clockOffset=options.clock_offset_ms;f.clock.now=Date.now()+clockOffset;}
+  if(options.expire_conversation_body===true){
+   f.kernel.conversationBodyExpiryEnabled=true;
+   const result=await stepConversationBodyExpiry(f.kernel);
+   if(!result.expired)throw Error('synthetic body did not expire');
+  }
   if(options.drop_action!==undefined)dropAction=options.drop_action;
   if(options.reject_next_rebind_mailbox!==undefined)rejectNextRebindMailbox=options.reject_next_rebind_mailbox;
   if(options.delay_name!==undefined)delayName=options.delay_name;
