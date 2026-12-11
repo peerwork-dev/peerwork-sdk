@@ -31,14 +31,10 @@ fn private_json(path:&Path,value:Value){
 
 struct Service {child:Child,origin:String}
 impl Service {
-    fn start()->Self {Self::start_with_gate_owner(None)}
-    fn start_with_gate_owner(gate_owner: Option<&Path>)->Self {
+    fn start()->Self {
         let node=std::env::var("PEERWORK_TEST_NODE").expect("explicit TEST Node");
         let script=PathBuf::from(std::env::var("PEERWORK_SDK_REFERENCE_ROOT").expect("explicit matching SDK fixture root")).join("tests/participant-service.mjs");
-        let mut command=Command::new(node);
-        command.arg(script).stdout(Stdio::piped()).stderr(Stdio::inherit());
-        if let Some(path)=gate_owner {command.env("PEERWORK_TEST_GATE_OWNER_IDENTITY",path);}
-        let mut child=command.spawn().unwrap();
+        let mut child=Command::new(node).arg(script).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
         let stdout=child.stdout.take().unwrap();let(tx,rx)=std::sync::mpsc::channel();
         let reader=std::thread::spawn(move||{let mut text=String::new();let _=BufReader::new(stdout).read_line(&mut text);let _=tx.send(text);});
         let text=match rx.recv_timeout(Duration::from_secs(30)){Ok(v)=>v,Err(e)=>{let _=child.kill();let _=child.wait();panic!("fixture start: {e}")}};reader.join().unwrap();
@@ -60,13 +56,7 @@ fn private_dir()->tempfile::TempDir {
     path
 }
 fn configuration(directory:&Path,origin:&str)->ParticipantConfig {
-    let identity=KernelIdentity::create(&directory.join("identity")).unwrap();
-    let mut config=configuration_for_identity(directory,origin,&identity);
-    config.transport.request_timeout_ms=2000;
-    config
-}
-fn configuration_for_identity(directory:&Path,origin:&str,identity:&KernelIdentity)->ParticipantConfig {
-    let mut config=ParticipantConfig::new(origin,identity.actor_id(),directory.join("identity"),directory.join("engine"));config.allow_loopback_http=true;config
+    let path=directory.join("identity");let identity=KernelIdentity::create(&path).unwrap();let mut config=ParticipantConfig::new(origin,identity.actor_id(),path,directory.join("engine"));config.allow_loopback_http=true;config.transport.request_timeout_ms=2000;config
 }
 fn install_synthetic_key(config:&ParticipantConfig,origin:&str,workspace:&str,secret:&[u8;32],expected:Option<&str>)->String {
     let identity=KernelIdentity::open(&config.identity_path).unwrap();let key=peerwork_core::structure_content::structure_content_key_id(secret);
@@ -754,22 +744,16 @@ async fn recovery_notice(client: &ParticipantClient, scope: &Scope, operation: &
 #[ignore = "requires exact installed CLI and selected local TEST PostgreSQL/product fixture"]
 async fn installed_host_recovers_original_verdict_and_handles_signed_correction_with_full_mailbox() {
     let installed = PathBuf::from(std::env::var("PEERWORK_TEST_CLI").expect("exact installed CLI"));
+    let service = Service::start();
     let owner_root = private_dir();
-    let owner_path = owner_root.path().join("identity");
-    let owner_identity = KernelIdentity::create(&owner_path).unwrap();
-    let service = Service::start_with_gate_owner(Some(&owner_path));
-    let owner_config = configuration_for_identity(owner_root.path(), &service.origin, &owner_identity);
+    let owner_config = configuration(owner_root.path(), &service.origin);
     let owner = ParticipantClient::open(owner_config.clone()).await.unwrap();
-    let recovery_configuration=|directory:&Path| {
-        let identity=KernelIdentity::create(&directory.join("identity")).unwrap();
-        configuration_for_identity(directory,&service.origin,&identity)
-    };
     let reviewer_root = private_dir();
-    let reviewer = ParticipantClient::open(recovery_configuration(reviewer_root.path())).await.unwrap();
+    let reviewer = ParticipantClient::open(configuration(reviewer_root.path(), &service.origin)).await.unwrap();
     let validator_root = private_dir();
-    let validator = ParticipantClient::open(recovery_configuration(validator_root.path())).await.unwrap();
+    let validator = ParticipantClient::open(configuration(validator_root.path(), &service.origin)).await.unwrap();
     let arbiter_root = private_dir();
-    let arbiter_config = recovery_configuration(arbiter_root.path());
+    let arbiter_config = configuration(arbiter_root.path(), &service.origin);
     let arbiter = ParticipantClient::open(arbiter_config.clone()).await.unwrap();
     let actor = arbiter.actor_id().to_owned();
     let workspace = mutate(&owner,"restart-space","structure.workspace.create",&Scope::default(),
@@ -791,10 +775,18 @@ async fn installed_host_recovers_original_verdict_and_handles_signed_correction_
     mutate(&owner,"restart-key","structure.content-key.set",&workspace_scope,
         json!({"key_id":key,"expected_epoch":0,"expected_head_revision":null})).await;
 
-    // Provision the full example before measuring recovery through the installed Agent.
-    let adopted:Value=serde_json::from_str(&reqwest::Client::new().post(format!("{}/__test/gate-recovery",service.origin))
-        .body(json!({"workspace_id":workspace}).to_string()).send().await.unwrap()
+    let bundle:Value=serde_json::from_str(&reqwest::get(format!("{}/__test/gate-bundle",service.origin)).await.unwrap()
         .error_for_status().unwrap().text().await.unwrap()).unwrap();
+    let expected = peerwork_core::protocol_bundle::inspect(&bundle).unwrap();
+    let adopted = mutate(&owner, "restart-adopt-gate", "structure.adopt", &workspace_scope, json!({
+        "bundle": bundle,
+        "bootstrap_grant": {
+            "actions": ["gate.bind_source", "gate.seal", "gate.intake", "gate.seal_and_intake"],
+            "protocol_roles": ["AUTHOR"]
+        }
+    })).await;
+    assert_eq!(adopted["package_digest"], expected["package_digest"]);
+    assert_eq!(adopted["protocol_digest"], expected["protocol_digest"]);
     let scope=Scope{workspace_id:Some(workspace.clone()),instance_id:adopted["instance_id"].as_str().map(str::to_owned),
         protocol_digest:adopted["protocol_digest"].as_str().map(str::to_owned),..Default::default()};
     for (index,(peer,role,actions)) in [
