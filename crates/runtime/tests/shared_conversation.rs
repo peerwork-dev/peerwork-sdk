@@ -538,3 +538,45 @@ async fn installed_delivery_status_follows_verified_writer_conflict_and_same_ses
     eprintln!("EXACT_INSTALLED_VERIFIED_CONFLICT_CURRENT_STATUS_SAME_SESSION_REPLY_CONSUME_PASS");
     owner.close().await.unwrap();
 }
+
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[ignore="requires explicit local TEST PostgreSQL and compiled product fixture"]
+async fn native_protocol_stats_bind_refusals_and_sample_limits(){
+    let service=Service::start();
+    let directory=private_dir();
+    let client=ParticipantClient::open(configuration(directory.path(),&service.origin)).await.unwrap();
+    let space=mutate(&client,"activity-space","structure.workspace.create",&Scope::default(),
+        json!({"name":"Activity coverage"})).await;
+    let workspace=space["workspace_id"].as_str().unwrap().to_owned();
+    let workspace_scope=Scope{workspace_id:Some(workspace.clone()),..Default::default()};
+    let manifest=json!({"name":"activity-native-coverage","display_version":"1","semantics":"peerwork.kernel.v1",
+        "dependencies":[],"initial_state":{},"record_schemas":{},"actions":[{"id":"heartbeat","reads":[],"writes":[],
+            "concurrency":"RECORD_HEADS","revisionEffects":{"control":false,"contentEntities":[]},
+            "inputs":{"fields":{},"required":[],"additionalProperties":false},"variants":[{"when":[],"effects":[]}]}]});
+    let adopted=mutate(&client,"activity-publish","structure.adopt",&workspace_scope,
+        json!({"manifest":manifest,"bootstrap_grant":{"actions":["heartbeat"]}})).await;
+    let scope=Scope{workspace_id:Some(workspace),instance_id:adopted["instance_id"].as_str().map(str::to_owned),
+        protocol_digest:adopted["protocol_digest"].as_str().map(str::to_owned),..Default::default()};
+    let applied=mutate(&client,"activity-signed","structure.action",&scope,json!({"action_id":"heartbeat","structure":{}})).await;
+    assert_eq!(applied["status"],"APPLIED");
+    let mut refused=client.invoke(Invoke::new("activity-refused","structure.action",scope.clone(),
+        json!({"action_id":"heartbeat","structure":{"unexpected":"field"}})),Duration::from_secs(5)).await.unwrap();
+    let until=std::time::Instant::now()+Duration::from_secs(5);
+    while !refused.is_terminal(){
+        assert!(std::time::Instant::now()<until,"{refused:?}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        refused=client.operation("activity-refused").await.unwrap();
+    }
+    assert_eq!(refused.state,"REJECTED_NO_EFFECT");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let query=json!({"group_by":"object","window":"7d","limit":50});
+    let result=selected(&client,"structure.stats.read",&scope,query.clone()).await;
+    assert_eq!(result["coverage"]["observed_submissions"],1);
+    assert_eq!(result["coverage"]["refusal_coverage"],json!({"observed_refusals":1,"visibility":"OWN_DURABLE_OPERATIONS",
+        "as_of_sequence":1,"history":"COMPLETE_VISIBLE_HISTORY","omissions":[]}));
+    assert_eq!(result["rows"],json!([]));
+    service.config(json!({"invalid_activity_bounds":true})).await;
+    let invalid=client.request(Invoke::new("activity-invalid","structure.stats.read",scope,query)).await;
+    assert!(invalid.is_err(),"the service-signed but impossible sample was accepted: {invalid:?}");
+    client.close().await.unwrap();
+}

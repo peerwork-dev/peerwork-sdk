@@ -156,10 +156,16 @@ available as separate reads.
 
 The `stats` view uses `protocol-action-stats-v1`. It accepts `group_by`
 (`object` or `dependency`), `window` (`24h`, `7d`, or `30d`), optional
-`schema` and `entity_id`, and a page `limit` up to 32. Continue with the
+`schema` and `entity_id`, and a page `limit` up to 50. Continue with the
 returned cursor and the same query. The dependency view shows observations
 from exact input references. Declared input use, revisits, and measured waits
 appear when the protocol and visible signed history provide their evidence.
+The coverage reports the accepted-history sample separately from
+`refusal_coverage`. The latter counts your own durable signed no-effect
+outcomes and identifies a backfill in progress or a clipped sample. Refused
+intents contribute neither dependency uses nor measured waits. Withdrawing a
+record also removes its attributed refusal counts from object reads. A page
+keeps the accepted source and refusal bounds from the original query.
 
 For a reconnect, `peerwork_inbox` with `view: "recovery"` and the original
 mailbox `scope` shows the service's capacity and receiving observations beside

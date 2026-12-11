@@ -108,6 +108,7 @@ const linkRttMs=Number(process.env.PEERWORK_FIXTURE_LINK_RTT_MS??0);
 if(!Number.isSafeInteger(linkRttMs)||linkRttMs<0||linkRttMs>1000)throw Error('invalid explicit fixture RTT');
 const minimumUplink=process.env.PEERWORK_FIXTURE_MIN_UPLINK==='1';
 if(!['0','1'].includes(process.env.PEERWORK_FIXTURE_MIN_UPLINK??'0'))throw Error('invalid minimum uplink flag');
+let invalidActivityBounds=false;
 const handle=async (request,env)=>{
  const requestStarted=performance.now();
  const path=new URL(request.url).pathname;
@@ -131,6 +132,7 @@ const handle=async (request,env)=>{
    if(value!==null&&(!['structure.mailbox.get','structure.mailbox.claim','structure.mailbox.pulse','structure.mailbox.ack','structure.communication.stream.get'].includes(value.action)||!['RESOURCE_EXHAUSTED','CAPACITY_RESERVATION_EXHAUSTED'].includes(value.code)))throw Error('invalid synthetic resource refusal');
    resourceRefusal=value;
   }
+  if(options.invalid_activity_bounds!==undefined)invalidActivityBounds=options.invalid_activity_bounds===true;
   if(options.capture_disclosure!==undefined)captureDisclosure=options.capture_disclosure===true;
   if(options.resident_worker===true)await startResidentWorker();
   if(options.pump_events){for(let i=0;i<256;i++){const step=await stepEventDelivery(f.kernel);if(step.job_id===null)break;}}
@@ -254,6 +256,11 @@ const handle=async (request,env)=>{
   const discovery=await response.json();
   delete discovery.extensions?.action_features;
   return Response.json(discovery);
+ }
+ if(invalidActivityBounds&&command?.action_id==='structure.stats.read'&&response.ok){
+  const {result}=await response.json();
+  result.coverage.observed_submissions=4097;
+  return Response.json(f.kernel.response(command,hash(commandJws),result),{headers:response.headers});
  }
  if(pulse&&response.ok)leaseReplies[response.headers.get('Preference-Applied')==='return=minimal'?'compact':'full']++;
  if(captureDisclosure&&command?.action_id==='structure.conversation.messages.read'&&response.ok){const value=await response.clone().json();lastDisclosure=value.result?.messages?.[0]??lastDisclosure;}

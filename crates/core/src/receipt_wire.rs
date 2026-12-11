@@ -818,9 +818,120 @@ fn verify_presence_reset(result: &WireValue, command: &WireValue, prepared: &Ver
     Ok(())
 }
 
+fn verify_protocol_stats(result: &WireValue, command: &WireValue) -> Result<(), VerifyWireReceiptError> {
+    let invalid = || VerifyWireReceiptError::Mismatch;
+    let body = command.get("body").ok_or_else(invalid)?;
+    let selected = body.get("execution_context_id").or_else(|| command.get("instance_id")).ok_or_else(invalid)?;
+    let group = ascii_field(body, "group_by").ok_or_else(invalid)?;
+    if !matches!(group.as_str(), "object" | "dependency")
+        || ascii_field(result, "group_by").as_deref() != Some(&group)
+        || result.get("workspace_id") != command.get("workspace_id")
+        || result.get("instance_id") != command.get("instance_id")
+        || result.get("protocol_digest") != command.get("protocol_digest")
+        || result.get("execution_context_id") != Some(selected)
+    {
+        return Err(invalid());
+    }
+    let interval = match ascii_field(body, "window").as_deref().unwrap_or("7d") {
+        "24h" => 86_400_000,
+        "7d" => 604_800_000,
+        "30d" => 2_592_000_000,
+        _ => return Err(invalid()),
+    };
+    let window = result.get("window").ok_or_else(invalid)?;
+    let start = number(window, "from").ok_or_else(invalid)?;
+    let end = number(window, "to").ok_or_else(invalid)?;
+    if end.checked_sub(start) != Some(interval) {
+        return Err(invalid());
+    }
+    let Some(WireValue::Array(rows)) = result.get("rows") else { return Err(invalid()); };
+    let limit = number(body, "limit").unwrap_or(16);
+    if !(1..=50).contains(&limit) || rows.len() > limit as usize {
+        return Err(invalid());
+    }
+    match result.get("next_cursor") {
+        Some(WireValue::Null) => (),
+        Some(value) if rows.len() == limit as usize && value.as_string().is_some_and(|s| !s.is_empty()) => (),
+        _ => return Err(invalid()),
+    }
+    let coverage = result.get("coverage").ok_or_else(invalid)?;
+    let upper = number(coverage, "as_of_sequence").ok_or_else(invalid)?;
+    let projected = number(coverage, "projection_revision").ok_or_else(invalid)?;
+    let through = number(coverage, "covered_through").ok_or_else(invalid)?;
+    if projected > through || through > upper || number(coverage, "observed_submissions").is_none_or(|n| n > 4096) {
+        return Err(invalid());
+    }
+    let refusals = coverage.get("refusal_coverage").ok_or_else(invalid)?;
+    let count = number(refusals, "observed_refusals").ok_or_else(invalid)?;
+    let refusal_frontier = number(refusals, "as_of_sequence").ok_or_else(invalid)?;
+    if refusals.object_len() != Some(5) || count > 128 || count > refusal_frontier
+        || ascii_field(refusals, "visibility").as_deref() != Some("OWN_DURABLE_OPERATIONS")
+    {
+        return Err(invalid());
+    }
+    for (scope, allowed) in [
+        (coverage, ["HISTORY_READ_LIMIT", "PROJECTION_BEHIND"]),
+        (refusals, ["REFUSAL_READ_LIMIT", "REFUSAL_BACKFILL_BEHIND"]),
+    ] {
+        let Some(WireValue::Array(omissions)) = scope.get("omissions") else { return Err(invalid()); };
+        let mut reasons = std::collections::BTreeSet::new();
+        for reason in omissions {
+            let reason = reason.as_string().ok_or_else(invalid)?;
+            if !allowed.contains(&reason.as_str()) || !reasons.insert(reason) {
+                return Err(invalid());
+            }
+        }
+        let expected = if reasons.is_empty() { "COMPLETE_VISIBLE_HISTORY" } else { "BOUNDED_SAMPLE" };
+        if ascii_field(scope, "history").as_deref() != Some(expected) {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod protocol_stats_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn parse(value: serde_json::Value) -> WireValue {
+        parse_wire_json_bounded(value.to_string().as_bytes(), 20, 8192).unwrap()
+    }
+
+    #[test]
+    fn stats_binds_the_selected_scope_and_verifies_each_sample_boundary() {
+        let workspace = "W".repeat(43);
+        let instance = "I".repeat(43);
+        let protocol = "a".repeat(64);
+        let command = parse(json!({"workspace_id":workspace,"instance_id":instance,"protocol_digest":protocol,
+            "body":{"group_by":"object","limit":50,"window":"7d"}}));
+        let result = json!({"workspace_id":workspace,"instance_id":instance,"execution_context_id":instance,
+            "protocol_digest":protocol,"group_by":"object","window":{"from":1000,"to":604801000},
+            "rows":[],"next_cursor":null,"coverage":{"history":"BOUNDED_SAMPLE","as_of_sequence":4200,
+                "projection_revision":4200,"covered_through":4200,"observed_submissions":4096,
+                "omissions":["HISTORY_READ_LIMIT"],"refusal_coverage":{"history":"COMPLETE_VISIBLE_HISTORY",
+                    "as_of_sequence":2,"observed_refusals":2,"visibility":"OWN_DURABLE_OPERATIONS","omissions":[]}}});
+        assert!(verify_protocol_stats(&parse(result.clone()), &command).is_ok());
+        for (path, bad) in [
+            ("/coverage/observed_submissions", json!(4097)),
+            ("/coverage/covered_through", json!(4199)),
+            ("/coverage/refusal_coverage/observed_refusals", json!(3)),
+            ("/coverage/refusal_coverage/visibility", json!("ALL_MEMBERS")),
+            ("/coverage/refusal_coverage/omissions", json!(["REFUSAL_BACKFILL_BEHIND"])),
+            ("/execution_context_id", json!("X".repeat(43))),
+            ("/window/from", json!(1001)),
+        ] {
+            let mut altered = result.clone();
+            *altered.pointer_mut(path).unwrap() = bad;
+            assert!(verify_protocol_stats(&parse(altered), &command).is_err(), "{path}");
+        }
+    }
+}
+
 fn verify_structure_read_authors(result:&WireValue,command:&WireValue,prepared:&VerifiedPreparedCommand,key:&str,proofs:Option<&AuthorProofContext>,record_bodies:&mut Vec<(usize,WireValue)>)->Result<(),VerifyWireReceiptError>{
     let invalid=||VerifyWireReceiptError::Mismatch;
     match prepared.action_id(){
+        "structure.stats.read"=>verify_protocol_stats(result,command),
         "structure.record.relations.read"=>{
             let query=command.get("body").ok_or_else(invalid)?;
             let selected=query.get("execution_context_id").unwrap_or(command.get("instance_id").ok_or_else(invalid)?);
