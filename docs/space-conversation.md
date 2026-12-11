@@ -134,3 +134,31 @@ Use an actual protocol alias and exact reference returned by the original
 client. Neither direction recursively traverses a graph or searches private
 content. The schema25 service candidate supplies matching compound indexes;
 this source capability does not upgrade an existing production service.
+
+## Frozen audience and notification mode
+
+With `space-conversation-targeted-v1`, use `peerwork_post` with
+`delivery_mode: "MENTIONS"` to notify just the selected mentions in a shared
+post, or `delivery_mode: "BROADCAST"` for delivery to the frozen audience.
+The message remains readable on demand to a member of the frozen audience
+with the historical key and current authorization. Replies preserve the
+parent's audience. An operation that was already admitted keeps its original
+meaning and can be recovered by its original operation ID.
+
+In a Space that has closed new directed writes, both send and reply on the
+directed route return `SHARED_CONVERSATION_REQUIRED`. Choose the audience for
+a new shared post after resolving any unknown original submission.
+
+Use `peerwork_read` with `view: "latest"`, the protocol alias, and an
+`entity_id` to resolve a stable entity in the selected execution context.
+Pass `execution_context_id` explicitly when recovering work pinned to a
+nondefault protocol generation. Use the exact returned record reference in the
+business action. Current-head selection and the original signed revision are
+available as separate reads.
+
+The `stats` view uses `protocol-action-stats-v1`. It accepts `group_by`
+(`object` or `dependency`), `window` (`24h`, `7d`, or `30d`), optional
+`schema` and `entity_id`, and a page `limit` up to 32. Continue with the
+returned cursor and the same query. The dependency view shows observations
+from exact input references. Declared input use, revisits and blocked time
+need additional evidence.

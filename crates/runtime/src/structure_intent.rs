@@ -463,6 +463,13 @@ impl KernelClient {
         {
             return Err(KernelClientError::UnsupportedStructureProfile);
         }
+        if action == "structure.stats.read"
+            && !self.discovery.protocol_features().contains(
+                &"protocol-action-stats-v1".encode_utf16().collect::<Vec<_>>(),
+            )
+        {
+            return Err(KernelClientError::UnsupportedStructureProfile);
+        }
         if action=="structure.protocol.upgrade"||action=="structure.instance.records.read"||request.get("body").and_then(|b|b.get("execution_context_id")).is_some() {
             if !self.discovery.protocol_features().contains(&peerwork_core::structure_execution::PROTOCOL_UPGRADE_FEATURE.encode_utf16().collect::<Vec<_>>()){return Err(KernelClientError::UnsupportedStructureProfile);}
             if request.get("body").and_then(|b|b.get("execution_context_id")).is_some_and(|v|v.as_string().is_none_or(|s|!crate::workspace_urls::token(&s))){return Err(invalid());}

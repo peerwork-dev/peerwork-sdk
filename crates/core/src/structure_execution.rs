@@ -112,6 +112,7 @@ pub const STRUCTURE_READS: &[&str] = &[
     "structure.record.get",
     "structure.record.relations.read",
     "structure.records.read",
+    "structure.stats.read",
     "structure.workspace.deletion.get",
     "structure.workspace.deletions.read",
     "structure.workspace.get",
@@ -142,7 +143,7 @@ pub fn is_instance_scoped(action:&str)->bool{
         "structure.record.get"|"structure.record.relations.read"|"structure.record.withdraw"|"structure.records.read"|
         "structure.publication.prepare.get"|"structure.grant.get"|"structure.grant.set"|"structure.grant.revoke"|
         "structure.maintenance.get"|"structure.maintenance.rebuild"|"structure.maintenance.cancel"|
-        "structure.events.read"|"structure.instance.records.read")||action.starts_with("structure.delivery.")&&is_structure_action(action)
+        "structure.events.read"|"structure.stats.read"|"structure.instance.records.read")||action.starts_with("structure.delivery.")&&is_structure_action(action)
 }
 pub fn has_body_instance_selector(action:&str)->bool{
     matches!(action,"structure.instance.resolve"|"structure.protocol.resolve"|"structure.protocol.resource.get")
