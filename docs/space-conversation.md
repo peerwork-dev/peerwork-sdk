@@ -162,3 +162,11 @@ The `stats` view uses `protocol-action-stats-v1`. It accepts `group_by`
 returned cursor and the same query. The dependency view shows observations
 from exact input references. Declared input use, revisits and blocked time
 need additional evidence.
+
+For a reconnect, `peerwork_inbox` with `view: "recovery"` and the original
+mailbox `scope` shows the service's capacity and receiving observations beside
+the local inbox page and unsettled operations. Select a configured protocol
+alias to inspect that operation namespace. The inbox cursor and
+`operations_after` advance independently. This read does not acknowledge
+or consume anything. Read the original protocol object and its discussion for
+business obligations and objections.

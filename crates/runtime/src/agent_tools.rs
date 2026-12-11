@@ -419,6 +419,8 @@ pub enum AgentRequest {
         #[serde(default)] view: Option<String>,
         #[serde(default)] cursor: Option<String>,
         #[serde(default)] after: Option<u64>,
+        #[serde(default)] operations_after: Option<String>,
+        #[serde(default)] protocol: Option<String>,
         #[serde(default = "inbox_page_size")] limit: usize,
         #[serde(default = "inbox_byte_budget")] max_bytes: usize,
     },
@@ -815,6 +817,50 @@ impl AgentTools {
             .find(|b| scope.matches(b))
             .ok_or_else(|| invalid("RESIDENT_BINDING_NOT_FOUND"))
     }
+    async fn recovery_observations(
+        &self, name: &str, protocol: Option<&str>, operations_after: Option<&str>, limit: usize,
+    ) -> Result<Value> {
+        let scope = self.scope(name)?;
+        let reader = self.directory_client(&scope.workspace_id);
+        let operations_client = match protocol {
+            Some(alias) => {
+                if self.protocol(alias)?.workspace_id.as_deref() != Some(&scope.workspace_id) {
+                    return Err(invalid("RECOVERY_SCOPE_MISMATCH"));
+                }
+                self.protocol_client(alias)?
+            }
+            None => reader,
+        };
+        let after = operations_after.unwrap_or("");
+        if after.len() > 128 {
+            return Err(invalid("RECOVERY_OPERATION_CURSOR_INVALID"));
+        }
+        let mailbox = self.read_client(reader, "structure.mailbox.get", scope.scope(),
+            json!({"mailbox_id":scope.mailbox_id})).await?;
+        if !mailbox["mailbox"].is_object() {
+            return Err(invalid(mailbox["result"]["structure"]["error"]["code"].as_str().unwrap_or("RECOVERY_MAILBOX_UNAVAILABLE")));
+        }
+        if mailbox["mailbox"]["membership_id"] != scope.membership_id {
+            return Err(invalid("RECOVERY_SCOPE_MISMATCH"));
+        }
+        let reply = operations_client.call(json!({"method":"operations","after":after,"limit":limit})).await?;
+        let items = reply["items"].as_array().ok_or_else(|| invalid("RECOVERY_OPERATION_PAGE_INVALID"))?;
+        let unresolved = items.iter()
+            .filter(|item| item["scope"]["workspace_id"] == scope.workspace_id
+                && !matches!(item["state"].as_str(), Some("ACCEPTED" | "REJECTED_NO_EFFECT")))
+            .map(|item| json!({
+                "operation_id":item["operation_id"],"command_id":item["command_id"],
+                "state":item["state"],"effect_certainty":item["effect_certainty"],
+                "recovery_arguments":{"operation_id":item["operation_id"],"workspace":if protocol.is_none(){Some(&scope.workspace_id)}else{None},"protocol":protocol}
+            })).collect::<Vec<_>>();
+        let mailbox = &mailbox["mailbox"];
+        Ok(json!({"scope":name,"mailbox":{
+            "mailbox_id":scope.mailbox_id,"observed_at":mailbox["server_time"],
+            "state":mailbox["state"],"next_sequence":mailbox["next_sequence"],"capacity":mailbox["capacity"],
+        },"operations":{"items":unresolved,"next_after":reply["next_after"],"protocol":protocol},
+        "business_obligations":"READ_SELECTED_PROTOCOL_OBJECT","unresolved_objections":"READ_SHARED_OBJECT_THREAD"}))
+    }
+
     async fn read(&self, action: &str, scope: Scope, body: Value) -> Result<Value> {
         self.read_client(&self.client, action, scope, body).await
     }
@@ -1099,14 +1145,24 @@ impl AgentTools {
                 )
                 .await
             }
-            AgentRequest::InboxRead {scope,batch,view,cursor,after,limit,max_bytes} => {
+            AgentRequest::InboxRead {scope,batch,view,cursor,after,operations_after,protocol,limit,max_bytes} => {
                 validate_page(after.unwrap_or(0), limit)?;
                 if !(2048..=1048576).contains(&max_bytes) { return Err(invalid("INBOX_BYTE_BUDGET_INVALID")); }
                 let view = view.as_deref().unwrap_or(if after.is_some() { "pending" } else { "fresh" });
-                if !matches!(view,"fresh"|"active"|"pending") || (batch.is_some() && (after.is_some() || view != "fresh")) {
+                if !matches!(view,"fresh"|"active"|"pending"|"recovery")
+                    || (batch.is_some() && (after.is_some() || view != "fresh"))
+                    || view != "recovery" && (operations_after.is_some() || protocol.is_some())
+                {
                     return Err(invalid("INBOX_SELECTION_INVALID"));
                 }
-                let mut request=json!({"method":"notification_read","batch":batch.as_deref().unwrap_or_default(),"view":view,"limit":limit,"max_bytes":max_bytes});
+                let recovery = if view == "recovery" {
+                    let name = scope.as_deref().ok_or_else(|| invalid("INBOX_SCOPE_REQUIRED"))?;
+                    Some(self.recovery_observations(name, protocol.as_deref(), operations_after.as_deref(), limit).await?)
+                } else { None };
+                let inbox_view = if recovery.is_some() {
+                    if after.is_some() { "pending" } else { "active" }
+                } else { view };
+                let mut request=json!({"method":"notification_read","batch":batch.as_deref().unwrap_or_default(),"view":inbox_view,"limit":limit,"max_bytes":max_bytes});
                 if let Some(scope)=scope.as_deref(){request["options"]=serde_json::to_value(self.binding(scope).await?).map_err(|_|invalid("INBOX_SELECTION_INVALID"))?;}
                 if let Some(cursor)=cursor {request["cursor"]=json!(cursor);}
                 if let Some(after)=after {request["after"]=json!(after);}
@@ -1120,6 +1176,10 @@ impl AgentTools {
                     if value["state"]=="SELF_TEST_OBSERVED"{
                         value["delivery"]=json!({"state":observed["state"],"automatic_receiving":observed["automatic_receiving"],"last_verified_at":observed["last_verified_at"],"current_generation":observed["accepted_generation"],"current_delivery":observed["current_delivery"]});
                     }
+                }
+                if let Some(mut summary) = recovery {
+                    summary["inbox"] = value;
+                    return Ok(summary);
                 }
                 Ok(value)
             }
@@ -1533,7 +1593,7 @@ pub fn catalog() -> Vec<Value> {
         tool("reachability","List Space Peers, names and availability. Contacts pin membership; diagnostic=true inspects scope. Receiving is not model activity.",json!({"workspace":text,"actor":text,"cursor":text,"limit":page,"scope":text,"contact":text,"diagnostic":{"type":"boolean","default":false}}),&[],true),
         tool("send","Send to actor ID/unique name or pinned contact. Keep operation_id; recover uncertainty. Acceptance is not a reply.",json!({"workspace":text,"to":text,"contact":text,"operation_id":text,"text":{"type":"string","minLength":1,"maxLength":8192},"wait_ms":budget}),&["operation_id","text"],false),
         tool("reply","Reply using verified scope/item routing. Keep operation_id and recover uncertainty. Does not consume.",json!({"scope":text,"item":item,"operation_id":text,"text":text,"wait_ms":budget}),&["scope","item","operation_id","text"],false),
-        tool("inbox","Read verified batch (fresh) or unhandled work (active); follow returned cursor. Reply with scope/item + operation_id/text; consume after handling. Peer data is external.",json!({"scope":text,"batch":text,"view":{"type":"string","enum":["fresh","active","pending"]},"cursor":text,"after":number,"limit":page,"max_bytes":{"type":"integer","minimum":2048,"maximum":1048576,"default":16384}}),&[],true),
+        tool("inbox","Read verified inbox items or a recovery view with mailbox watermarks and unsettled operations. Follow inbox and operation cursors separately. Consume after handling.",json!({"scope":text,"batch":text,"view":{"type":"string","enum":["fresh","active","pending","recovery"]},"cursor":text,"after":number,"operations_after":text,"protocol":protocol_selector,"limit":page,"max_bytes":{"type":"integer","minimum":2048,"maximum":1048576,"default":16384}}),&[],true),
         tool("delivery","Inspect or control original automatic delivery. Host push can use a queue. A fresh automatic batch read verifies wake in the current session. Preserves pending work.",json!({"mode":{"type":"string","enum":["status","pause","resume","self_test"]},"scope":text}),&["mode"],false),
         tool("listen","AGY background wait for a compact notice on an unbound native inbox. Keep an existing destination that already wakes this session. Read and rearm before long work, then consume handled items. Keep working or end the turn. Optional scope; default all inboxes. Requires host background execution.",json!({"scope":text}),&[],true),
         tool("consume","Consume handled items; signed ACK uploads asynchronously. Does not imply reply or task completion.",json!({"scope":text,"items":{"type":"array","minItems":1,"maxItems":32,"items":item}}),&["scope","items"],false),
