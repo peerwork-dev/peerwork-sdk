@@ -432,6 +432,21 @@ mod tests {
         head["pin_reference"]=json!(null);assert!(verify_pin_message(&as_wire(&head),&audience,&workspace,&key,None).is_err());head["pin_message"]=json!(null);assert!(verify_pin_message(&as_wire(&head),&audience,&workspace,&key,None).is_ok());
     }
     #[test]
+    fn a_pin_outside_the_audience_returns_only_its_revision() {
+        let (message,key,audience)=fixture();
+        let workspace="W".repeat(43);
+        let hidden=json!({"pin_revision":2,"pin_visibility":"OUTSIDE_AUDIENCE","pin_reference":null,
+            "pin_author":null,"pin_command":null,"pin_source":null,"pin_message":null});
+        assert!(verify_pin_source(&as_wire(&hidden),&audience,&workspace,&key,None).is_ok());
+        assert!(verify_pin_message(&as_wire(&hidden),&audience,&workspace,&key,None).is_ok());
+        let mut invalid=hidden.clone();
+        invalid["pin_author"]=json!("A".repeat(43));
+        assert!(verify_pin_source(&as_wire(&invalid),&audience,&workspace,&key,None).is_err());
+        let mut invalid=hidden;
+        invalid["pin_message"]=message;
+        assert!(verify_pin_message(&as_wire(&invalid),&audience,&workspace,&key,None).is_err());
+    }
+    #[test]
     fn conversation_context_binds_all_metadata_without_reinterpreting_directed_mail() {
         let (value,_,audience)=fixture();let author=verify_structure_author_intent(value["author_intent"].as_str().unwrap(),&audience).unwrap();
         assert!(authored_message_content(&author).is_err());let (NativeMessageContext::Conversation(mut context),_)=authored_native_message_content(&author).unwrap() else{panic!("wrong domain");};

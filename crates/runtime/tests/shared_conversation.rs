@@ -238,7 +238,7 @@ async fn shared_conversation_native_watch_mcp_reply_and_original_journal_recover
     let options=WatchOptions{workspace_id:workspace.clone(),mailbox_id:mailbox["mailbox_id"].as_str().unwrap().into(),membership_id:mailbox["membership_id"].as_str().unwrap().into(),consumer_id:"room-native".into(),host_destination:None};
     let watch=worker.watch(options.clone()).await.unwrap();
     let room=peerwork_core::communication::space_conversation_id(&workspace).unwrap();
-    let mut send=Invoke::new("shared-original-post","structure.conversation.post",scope.clone(),json!({"conversation_id":room,"audience":"SPACE_MEMBERS","thread_root":null,"reply_to":null,"context":null,"mentions":[worker.actor_id()],"content":{"mode":"WORKSPACE_E2EE"}}));send.plaintext_message=Some("Shared ping 📨".into());
+    let mut send=Invoke::new("shared-original-post","structure.conversation.post",scope.clone(),json!({"conversation_id":room,"audience":"SPACE_MEMBERS","thread_root":null,"reply_to":null,"context":null,"mentions":[worker.actor_id()],"delivery_mode":"MENTIONS","content":{"mode":"WORKSPACE_E2EE"}}));send.plaintext_message=Some("Shared ping 📨".into());
     let sent=structure(&owner.invoke(send.clone(),Duration::from_secs(5)).await.unwrap());
     assert_eq!(sent["conversation"]["audience_count"],2);assert_eq!(sent["sender_membership"],meta["membership"]["membership_id"]);
     assert_eq!(structure(&owner.invoke(send,Duration::from_secs(5)).await.unwrap()),sent);
@@ -269,12 +269,13 @@ async fn shared_conversation_native_watch_mcp_reply_and_original_journal_recover
         let current=tools.call(AgentRequest::parse("receipts",json!({"scope":"team","message_id":sent["message_id"],"conversation":true})).unwrap()).await.unwrap();
         if current["counts"]["application_consumed"]==1{break current;}
         tokio::time::sleep(Duration::from_millis(20)).await;
-    }}).await.expect("native consumption not recorded");assert_eq!(receipts["counts"]["targets"],2);assert_eq!(receipts["model_response"],"NOT_ATTESTED");
+    }}).await.expect("native consumption not recorded");assert_eq!(receipts["counts"]["targets"],1);assert_eq!(receipts["model_response"],"NOT_ATTESTED");
     mutate(&worker,"shared-pin","structure.conversation.pin.set",&scope,json!({"conversation_id":room,"expected_revision":0,"reference":{"kind":"MESSAGE","message_id":sent["message_id"]}})).await;
     let pinned=owner.request(Invoke::new("pinned-room","structure.conversation.get",scope.clone(),json!({}))).await.unwrap();
     assert_eq!(pinned["result"]["structure"]["conversation"]["pin_author"],worker.actor_id());assert_eq!(pinned["result"]["opened_messages"][0]["text"],"Shared ping 📨");
-    let before=service.counts().await;owner.close().await.unwrap();
-    let restored=ParticipantClient::open(owner_config).await.unwrap();let recovered=restored.recover("shared-original-post").await.unwrap();assert_eq!(structure(&recovered),sent);assert_eq!(before["commands"],service.counts().await["commands"]);
+    let before=service.counts().await["actions"]["structure.conversation.post"].clone();owner.close().await.unwrap();
+    let restored=ParticipantClient::open(owner_config).await.unwrap();let recovered=restored.recover("shared-original-post").await.unwrap();assert_eq!(structure(&recovered),sent);
+    assert_eq!(before,service.counts().await["actions"]["structure.conversation.post"]);
     mutate(&restored,"shared-withdraw","structure.message.withdraw",&scope,json!({"message_id":sent["message_id"]})).await;
     let current=selected(&worker,"structure.conversation.messages.read",&scope,json!({"conversation_id":room,"limit":8})).await;assert_eq!(current["messages"][0]["state"],"WITHDRAWN");assert!(current["messages"][0].get("author_intent").is_none());
     let pinned=worker.request(Invoke::new("withdrawn-pin","structure.conversation.get",scope.clone(),json!({}))).await.unwrap();assert_eq!(pinned["result"]["structure"]["conversation"]["pin_message"]["state"],"WITHDRAWN");assert!(pinned["result"]["opened_messages"].as_array().unwrap().is_empty());
@@ -316,7 +317,7 @@ async fn shared_conversation_native_watch_mcp_reply_and_original_journal_recover
             let mut capability=Capability::owner();capability.allow_root=false;capability.workspace_ids=Some([workspace.clone()].into());
             let config=host_root.path().join("runtime.json");private_json(&config,json!({"format":"peerwork.participant-runtime.v1","state_directory":host_root.path().join("runtime"),"engines":[{"name":"host","origin":restored.origin(),"expected_actor":host_client.actor_id(),"identity_path":host_config.identity_path,"state_directory":host_config.state_directory,"allow_loopback_http":true,"max_inflight":2,"max_pending":8}],"clients":[{"name":"agent","engine":"host","capability":capability}],"hosts":[{"name":"official-room","adapter":adapter,"subscriptions":[{"client":"agent","watch":{"workspace_id":workspace,"mailbox_id":mailbox["mailbox_id"],"membership_id":mailbox["membership_id"],"consumer_id":"official-room","host_destination":null}}]}]}));
             let mut runtime=InstalledProcess::start(&cli,&["runtime","run",config.to_str().unwrap()]);let ready=runtime.frames.recv_timeout(Duration::from_secs(20)).unwrap();assert_eq!(ready["state"],"LOCAL_READY","{ready}");
-            let mut post=Invoke::new("official-host-room-post","structure.conversation.post",scope.clone(),json!({"conversation_id":room,"audience":"SPACE_MEMBERS","thread_root":null,"reply_to":null,"context":null,"mentions":[host_client.actor_id()],"content":{"mode":"WORKSPACE_E2EE"}}));post.plaintext_message=Some("PW-SHARED-INSTALLED-HOST-20261107".into());
+            let mut post=Invoke::new("official-host-room-post","structure.conversation.post",scope.clone(),json!({"conversation_id":room,"audience":"SPACE_MEMBERS","thread_root":null,"reply_to":null,"context":null,"mentions":[host_client.actor_id()],"delivery_mode":"MENTIONS","content":{"mode":"WORKSPACE_E2EE"}}));post.plaintext_message=Some("PW-SHARED-INSTALLED-HOST-20261107".into());
             let sent=structure(&restored.invoke(post,Duration::from_secs(5)).await.unwrap());
             let accepted=tokio::time::timeout(Duration::from_secs(30),async{loop{
                 let facts=selected(&restored,"structure.conversation.deliveries.read",&scope,json!({"message_id":sent["message_id"],"limit":8})).await;
@@ -333,7 +334,7 @@ async fn shared_conversation_native_watch_mcp_reply_and_original_journal_recover
 
 #[test]
 fn shared_conversation_tools_are_workspace_first_and_keep_explicit_parent_boundaries(){
-    let names=peerwork_runtime::agent_tools::catalog().into_iter().map(|v|v["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();assert!(names.contains(&"peerwork_chat".into()));assert!(names.contains(&"peerwork_post".into()));
+    let names=peerwork_runtime::agent_tools::catalog().into_iter().map(|v|v["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();assert!(names.contains(&"peerwork_chat".into()));assert!(names.contains(&"peerwork_post".into()));assert!(!names.contains(&"peerwork_send".into()));
     let post=AgentRequest::parse("post",json!({"operation_id":"one","text":"group"})).unwrap();assert!(matches!(post,AgentRequest::Post{workspace:None,..}));
     assert!(AgentRequest::parse("post",json!({"operation_id":"one","text":"group","identity_path":"/wrong"})).is_err());
     let mut capability=Capability::owner();capability.allow_root=false;capability.workspace_ids=Some(["W".repeat(43)].into());
@@ -419,7 +420,7 @@ async fn installed_delivery_status_follows_verified_writer_conflict_and_same_ses
     tokio::time::sleep(Duration::from_secs(4)).await;assert_eq!(host.calls.lock().unwrap().iter().filter(|v|v["method"]=="thread/resume").count(),1,"conflict must not repeat resume attempts");
     host.writer.store(false,Ordering::SeqCst);let end=std::time::Instant::now()+Duration::from_secs(12);
     loop{request+=1;let state=mcp.tool(request,"peerwork_delivery",json!({"mode":"status","scope":"team"}));if state["state"]=="READY"{break}assert!(std::time::Instant::now()<end,"same-owner recovery failed: {state}");tokio::time::sleep(Duration::from_millis(200)).await;}
-    let room=peerwork_core::communication::space_conversation_id(&workspace).unwrap();let mut post=Invoke::new("fresh-host-message","structure.conversation.post",scope.clone(),json!({"conversation_id":room,"audience":"SPACE_MEMBERS","thread_root":null,"reply_to":null,"context":null,"mentions":[actor],"content":{"mode":"WORKSPACE_E2EE"}}));post.plaintext_message=Some("HOST-TRANSITION-RECOVERED".into());structure(&owner.invoke(post,Duration::from_secs(5)).await.unwrap());
+    let room=peerwork_core::communication::space_conversation_id(&workspace).unwrap();let mut post=Invoke::new("fresh-host-message","structure.conversation.post",scope.clone(),json!({"conversation_id":room,"audience":"SPACE_MEMBERS","thread_root":null,"reply_to":null,"context":null,"mentions":[actor],"delivery_mode":"MENTIONS","content":{"mode":"WORKSPACE_E2EE"}}));post.plaintext_message=Some("HOST-TRANSITION-RECOVERED".into());structure(&owner.invoke(post,Duration::from_secs(5)).await.unwrap());
     let end=std::time::Instant::now()+Duration::from_secs(15);let mut notification_index=1;
     let item=loop{
         assert!(std::time::Instant::now()<end,"fresh message not automatically notified");
