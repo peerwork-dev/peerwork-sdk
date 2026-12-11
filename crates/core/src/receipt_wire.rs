@@ -469,7 +469,7 @@ fn verify_action_conflict(details:&WireValue,command:&WireValue)->Result<(),Veri
     let body=command.get("body").ok_or_else(invalid)?;
     if ascii_field(command,"action_id").as_deref()!=Some("structure.action")
         ||body.get("revision_conflict_details")!=Some(&WireValue::Bool(true))
-        ||details.object_len()!=Some(4){return Err(invalid());}
+        ||!matches!(details.object_len(),Some(4|7)){return Err(invalid());}
     let context=ascii_field(body,"execution_context_id").or_else(||ascii_field(command,"instance_id"));
     if context.is_none()||ascii_field(details,"execution_context_id")!=context{return Err(invalid());}
     let revision=|field| match details.get(field) {
@@ -478,6 +478,28 @@ fn verify_action_conflict(details:&WireValue,command:&WireValue)->Result<(),Veri
     };
     let expected=revision("expected_revision")?;
     let actual=revision("actual_revision")?;
+    if details.object_len()==Some(7) {
+        let field = |name| match details.get(name) {
+            Some(WireValue::Null) => Ok(None),
+            Some(_) => ascii_field(details,name).filter(|id| valid_token(id)).map(Some).ok_or_else(invalid),
+            None => Err(invalid()),
+        };
+        let entity=field("entity_id")?;
+        let expected_id=field("expected_record_id")?;
+        let actual_id=field("actual_record_id")?;
+        if ascii_field(details,"conflict_scope").as_deref()!=Some("RECORD_HEAD")
+            || entity.is_none() || expected.is_some()!=expected_id.is_some() || actual.is_some()!=actual_id.is_some()
+            || (expected==actual&&expected_id==actual_id)
+        {
+            return Err(invalid());
+        }
+        if let (Some(id), Some(revision)) = (expected_id,expected) {
+            let Some(WireValue::Array(inputs))=command.get("exact_input_refs") else { return Err(invalid()); };
+            if !inputs.iter().any(|input|ascii_field(input,"record_id").as_deref()==Some(id.as_str())&&number(input,"revision")==Some(revision)) {
+                return Err(invalid());
+            }
+        }
+    }
     let valid=match ascii_field(details,"conflict_scope").as_deref(){
         Some("INSTANCE_CONTROL")=>expected.is_some()&&actual.is_some()&&expected!=actual&&expected==number(command,"expected_instance_revision"),
         Some("EXECUTION_BINDING")=>actual.is_some()&&expected==number(body,"expected_binding_revision"),

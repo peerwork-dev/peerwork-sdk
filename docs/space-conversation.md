@@ -169,3 +169,16 @@ alias to inspect that operation namespace. The inbox cursor and
 `operations_after` advance independently. This read does not acknowledge
 or consume anything. Read the original protocol object and its discussion for
 business obligations and objections.
+
+Supply a `thread_root` when the inbox recovery view should include signed
+summary references and their open tasks or objections. The view reports the
+summaries that the original runtime verified and opened in its bounded page.
+It also returns the thread's own history continuation.
+
+To submit a summary, use `peerwork_post` with its original `thread_root`,
+`delivery_mode: "MENTIONS"`, empty mentions and a `summary` object. Include the
+original `audience_digest`, the `previous_summary_id` or null on first use, the
+ordered `covered_message_ids`, and `open_items` containing exact message IDs
+and a `TODO` or `OBJECTION` kind. The authorized audience reads the encrypted
+summary on demand. A conflicting writer returns `CONVERSATION_SUMMARY_STALE`.
+The summary and its selected originals have separate author proofs.

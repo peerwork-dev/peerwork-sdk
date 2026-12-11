@@ -76,6 +76,45 @@ pub enum ConversationDeliveryMode {
     Broadcast,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ConversationOpenKind { Todo, Objection }
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConversationOpenItem {
+    pub kind: ConversationOpenKind,
+    pub message_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConversationSummary {
+    pub audience_digest: String,
+    pub previous_summary_id: Option<String>,
+    pub covered_message_ids: Vec<String>,
+    pub open_items: Vec<ConversationOpenItem>,
+}
+
+impl ConversationSummary {
+    pub fn validate(&self) -> Result<()> {
+        let mut open = std::collections::BTreeSet::new();
+        if self.audience_digest.len() != 64
+            || !self.audience_digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || self.previous_summary_id.as_ref().is_some_and(|id| !token(id))
+            || !(1..=32).contains(&self.covered_message_ids.len())
+            || self.covered_message_ids.iter().any(|id| !token(id))
+            || self.covered_message_ids.iter().collect::<std::collections::BTreeSet<_>>().len() != self.covered_message_ids.len()
+            || self.open_items.len() > 32
+            || self.open_items.iter().any(|item| !token(&item.message_id)
+                || !open.insert((matches!(item.kind, ConversationOpenKind::Todo), &item.message_id)))
+        {
+            return Err(CommunicationError);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConversationContentContext {
     pub workspace_id: String,
@@ -87,6 +126,7 @@ pub struct ConversationContentContext {
     pub context: Option<ConversationContext>,
     pub mentions: Vec<String>,
     pub delivery_mode: Option<ConversationDeliveryMode>,
+    pub summary: Option<ConversationSummary>,
 }
 fn optional_token(v: &WireValue,name: &str) -> Result<Option<String>> {
     match v.get(name) {None|Some(WireValue::Null)=>Ok(None),Some(_)=>Ok(Some(token_field(v,name)?))}
@@ -99,11 +139,12 @@ impl ConversationContentContext {
             || !matches!(command.get("exact_input_refs"),Some(WireValue::Array(v)) if v.is_empty()) {return Err(CommunicationError);}
         let b=command.get("body").ok_or(CommunicationError)?;
         let WireValue::Object(fields)=b else{return Err(CommunicationError);};
-        if fields.iter().any(|(k,_)|!["profile","conversation_id","audience","thread_root","reply_to","context","mentions","content","delivery_mode"].iter().any(|n|k.iter().copied().eq(n.encode_utf16())))
+        if fields.iter().any(|(k,_)|!["profile","conversation_id","audience","thread_root","reply_to","context","mentions","content","delivery_mode","summary"].iter().any(|n|k.iter().copied().eq(n.encode_utf16())))
             || text(b,"profile")?!=PROFILE || text(b,"audience")?!="SPACE_MEMBERS" {return Err(CommunicationError);}
         let value=Self{workspace_id:token_field(command,"workspace_id")?,actor_id:token_field(command,"actor_id")?,command_id:token_field(command,"command_id")?,conversation_id:token_field(b,"conversation_id")?,
             thread_root:optional_token(b,"thread_root")?,reply_to:optional_token(b,"reply_to")?,context:match b.get("context"){None|Some(WireValue::Null)=>None,Some(v)=>Some(wire(v)?)},
             delivery_mode:b.get("delivery_mode").map(wire).transpose()?,
+            summary:b.get("summary").map(wire).transpose()?,
             mentions:match b.get("mentions"){None=>Vec::new(),Some(_)=>array(b,"mentions",32)?.iter().map(|v|v.as_string().ok_or(CommunicationError)).collect::<Result<_>>()?}};
         value.canonical_aad().map_err(|_|CommunicationError)?;Ok(value)
     }
@@ -120,6 +161,15 @@ impl ConversationContentContext {
             "conversation_id":self.conversation_id,"audience":"SPACE_MEMBERS","thread_root":self.thread_root,"reply_to":self.reply_to,"context":self.context,"mentions":self.mentions});
         if let Some(mode) = self.delivery_mode {
             aad["delivery_mode"] = json!(mode);
+        }
+        if let Some(summary) = &self.summary {
+            summary.validate().map_err(|_| invalid())?;
+            if self.thread_root.is_none() || self.reply_to.is_some() || !self.mentions.is_empty()
+                || self.delivery_mode != Some(ConversationDeliveryMode::Mentions)
+            {
+                return Err(invalid());
+            }
+            aad["summary"] = json!(summary);
         }
         canonical(&aad,Path::SecureArtifact).map_err(|_|invalid())
     }
@@ -235,6 +285,9 @@ pub fn verify_conversation_message_with_proofs(value:&WireValue,audience:&[u16],
     if context.thread_root.as_ref().is_some_and(|s|s!=&thread)
         || context.context.as_ref().is_some_and(|c|conversation_thread_id(workspace,c).ok().as_deref()!=Some(thread.as_str()))
         || context.context.is_none() && context.reply_to.is_none() && context.thread_root.is_none() && thread!=mid {return Err(CommunicationError);}
+    if let Some(summary)=&context.summary {
+        if text(meta,"audience_digest")?!=summary.audience_digest {return Err(CommunicationError);}
+    }
     let acceptance=value.get("acceptance").ok_or(CommunicationError)?;exact(acceptance,&["receipt","result"])?;
     let result=acceptance.get("result").ok_or(CommunicationError)?;
     if result.get("author_intent").is_some() || !same(result.get("conversation"),Some(meta))? || text(result,"message_id")?!=mid
@@ -256,6 +309,9 @@ pub(super) fn verify_read_with_proofs(result:&WireValue,command:&WireValue,prepa
             let ctx=ConversationContentContext::from_command(command)?;let meta=result.get("conversation").ok_or(CommunicationError)?;metadata(meta,workspace)?;
             if text(result,"message_id")?!=ctx.message_id()? || text(result,"status")?!="APPLIED" {return Err(CommunicationError);}
             if ctx.thread_root.as_ref().is_some_and(|s|Some(s.as_str())!=meta.get("thread_root").and_then(WireValue::as_string).as_deref()) {return Err(CommunicationError);}
+            if let Some(summary)=&ctx.summary {
+                if text(meta,"audience_digest")?!=summary.audience_digest {return Err(CommunicationError);}
+            }
             let thread=text(meta,"thread_root")?;
             if ctx.context.as_ref().is_some_and(|c|conversation_thread_id(workspace,c).ok().as_deref()!=Some(thread.as_str()))
                 || ctx.context.is_none()&&ctx.reply_to.is_none()&&ctx.thread_root.is_none()&&thread!=ctx.message_id()? {return Err(CommunicationError);}
@@ -396,6 +452,28 @@ mod tests {
         assert!(open_content_with_aad(&[37; 32], &sealed, &broadcast.canonical_aad().unwrap()).is_err());
 
         command["body"]["delivery_mode"] = json!(null);
+        assert!(ConversationContentContext::from_command(&as_wire(&command)).is_err());
+    }
+
+    #[test]
+    fn encrypted_summary_binds_coverage_and_open_objections() {
+        let (value, _, audience) = fixture();
+        let author = verify_structure_author_intent(value["author_intent"].as_str().unwrap(), &audience).unwrap();
+        let mut command:serde_json::Value=wire(author.command()).unwrap();
+        command["body"]["thread_root"]=json!("T".repeat(43));
+        command["body"]["delivery_mode"]=json!("MENTIONS");
+        command["body"]["summary"]=json!({
+            "audience_digest":"a".repeat(64),"previous_summary_id":null,"covered_message_ids":["M".repeat(43)],
+            "open_items":[{"kind":"OBJECTION","message_id":"M".repeat(43)}]
+        });
+        let original=ConversationContentContext::from_command(&as_wire(&command)).unwrap();
+        let aad=original.canonical_aad().unwrap();
+        let sealed=seal_content_with_aad(&[37;32],b"An objection remains open",&aad).unwrap();
+        assert_eq!(open_content_with_aad(&[37;32],&sealed,&aad).unwrap().as_slice(),b"An objection remains open");
+        command["body"]["summary"]["open_items"]=json!([]);
+        let rewritten=ConversationContentContext::from_command(&as_wire(&command)).unwrap();
+        assert!(open_content_with_aad(&[37;32],&sealed,&rewritten.canonical_aad().unwrap()).is_err());
+        command["body"]["summary"]["covered_message_ids"]=json!(["M".repeat(43),"M".repeat(43)]);
         assert!(ConversationContentContext::from_command(&as_wire(&command)).is_err());
     }
 
