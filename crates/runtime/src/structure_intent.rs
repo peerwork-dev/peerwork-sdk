@@ -13,6 +13,8 @@ use peerwork_core::{
 use rand_core::{OsRng, RngCore};
 use std::time::{Duration, Instant};
 
+const SHARED_WRITES_FEATURE: &str = "space-shared-writes-v2";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StructureIntentOutcome {
     Accepted(KernelAcceptedResult),
@@ -105,18 +107,57 @@ impl KernelClient {
     }
     /// One indexed observation of the original operation, with full nested
     /// signature validation. No mutation replay or history replay is needed.
-    pub(crate) async fn read_saved_structure_result(&mut self,identity:&KernelIdentity,authority:&str,command_id:&str,cancel:&CancellationToken)->Result<KernelAcceptedResult,KernelClientError>{
-        tokio::time::timeout(Duration::from_secs(5),async{
-            let saved=self.journal.verified_pending(command_id,identity.key_id(),self.discovery.audience_utf16())?.ok_or(KernelClientError::IntentNotFound)?;
-            let query=serde_json::json!({"action":"structure.operation.get","workspace_id":saved.proof.workspace_id(),"body":{"command_id":command_id,"business_intent_digest":saved.proof.structure_business_intent().ok_or(KernelClientError::InvalidCommand)?}});
-            let observed=Box::pin(self.execute_structure_intent(identity,authority,query.to_string().as_bytes(),cancel)).await?;
-            let StructureIntentOutcome::Accepted(observed)=observed else{return Err(KernelClientError::InvalidResult);};
-            let value=parse_wire_json_bounded(observed.structure_result_json.as_deref().ok_or(KernelClientError::InvalidResult)?.as_bytes(),32,1024*1024).map_err(|_|KernelClientError::InvalidResult)?;
-            let original=value.get("response").ok_or(KernelClientError::InvalidResult)?;
-            let wire=canonical_wire_value(original,CanonicalPath::STRUCTURED).map_err(|_|KernelClientError::InvalidResult)?;
-            let proof=self.journal.record_verified_response(&saved,wire.as_bytes(),self.discovery.receipt_public_key())?;
-            KernelAcceptedResult::from_verified(proof,&saved.proof,None)
-        }).await.map_err(|_|KernelClientError::Transport(TransportError::Timeout))?
+    pub(crate) async fn read_saved_structure_result(
+        &mut self,
+        identity: &KernelIdentity,
+        authority: &str,
+        command_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<KernelAcceptedResult, KernelClientError> {
+        self.lookup_saved_structure_result(identity, authority, command_id, cancel)
+            .await?
+            .ok_or(KernelClientError::InvalidResult)
+    }
+
+    async fn lookup_saved_structure_result(
+        &mut self,
+        identity: &KernelIdentity,
+        authority: &str,
+        command_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<KernelAcceptedResult>, KernelClientError> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let saved = self.journal
+                .verified_pending(command_id, identity.key_id(), self.discovery.audience_utf16())?
+                .ok_or(KernelClientError::IntentNotFound)?;
+            let digest = saved.proof.structure_business_intent().ok_or(KernelClientError::InvalidCommand)?;
+            let query = serde_json::json!({
+                "action": "structure.operation.get",
+                "workspace_id": saved.proof.workspace_id(),
+                "body": {"command_id": command_id, "business_intent_digest": digest}
+            });
+            let observed = Box::pin(self.execute_structure_intent(
+                identity, authority, query.to_string().as_bytes(), cancel,
+            )).await?;
+            let StructureIntentOutcome::Accepted(observed) = observed else {
+                return Err(KernelClientError::InvalidResult);
+            };
+            let body = observed.structure_result_json.as_deref().ok_or(KernelClientError::InvalidResult)?;
+            let value = parse_wire_json_bounded(body.as_bytes(), 32, 1024 * 1024)
+                .map_err(|_| KernelClientError::InvalidResult)?;
+            if value.get("status").and_then(WireValue::as_string).as_deref() == Some("NOT_FOUND")
+                && value.get("response").is_none()
+            {
+                return Ok(None);
+            }
+            let original = value.get("response").ok_or(KernelClientError::InvalidResult)?;
+            let wire = canonical_wire_value(original, CanonicalPath::STRUCTURED)
+                .map_err(|_| KernelClientError::InvalidResult)?;
+            let proof = self.journal.record_verified_response(
+                &saved, wire.as_bytes(), self.discovery.receipt_public_key(),
+            )?;
+            KernelAcceptedResult::from_verified(proof, &saved.proof, None).map(Some)
+        }).await.map_err(|_| KernelClientError::Transport(TransportError::Timeout))?
     }
 
     /// Follow an admitted backend job from a fresh local journal. This observes
@@ -459,7 +500,7 @@ impl KernelClient {
             &"space-conversation-targeted-v1".encode_utf16().collect::<Vec<_>>(),
         );
         if action == "structure.conversation.post" && !self.discovery.protocol_features().contains(
-            &"space-shared-writes-v2".encode_utf16().collect::<Vec<_>>(),
+            &SHARED_WRITES_FEATURE.encode_utf16().collect::<Vec<_>>(),
         ) {
             return Err(KernelClientError::UnsupportedStructureProfile);
         }
@@ -793,6 +834,10 @@ impl KernelClient {
         // The final signed packet still performs complete core validation.
         let command_id=required_text(&command,"command_id")?;
         let saved=if durable{self.journal.verified_pending(&command_id,identity.key_id(),self.discovery.audience_utf16())?}else{None};
+        let observe_retired_private = saved.as_ref()
+            .is_some_and(|saved| saved.proof.action_id() == "structure.message.send")
+            && self.discovery.protocol_features().iter()
+                .any(|feature| feature.iter().copied().eq(SHARED_WRITES_FEATURE.encode_utf16()));
         if let Some(saved)=&saved {
             *persisted=true;
             if let Some(proof)=self.journal.accepted_response(saved,self.discovery.receipt_public_key())? {
@@ -847,6 +892,20 @@ impl KernelClient {
         *persisted=true;
         if let Some(proof)=self.journal.accepted_response(&current,self.discovery.receipt_public_key())? {
             return Ok(StructureIntentOutcome::Accepted(KernelAcceptedResult::from_verified(proof,&current.proof,None)?));
+        }
+        if observe_retired_private {
+            // The cutover retains private receipts under the original authority.
+            // A verified absence can still receive a signed no-effect refusal
+            // through the original operation. Lookup failure leaves it pending.
+            let authority = required_text(&command, "authority")?;
+            match Box::pin(self.lookup_saved_structure_result(identity, &authority, &command_id, cancel)).await {
+                Ok(Some(result)) => return Ok(StructureIntentOutcome::Accepted(result)),
+                Ok(None) => (),
+                Err(KernelClientError::Transport(TransportError::Cancelled)) => {
+                    return Ok(pending(&command_id, "CANCELLED", "RECOVERY", true));
+                }
+                Err(_) => return Ok(pending(&command_id, "OUTCOME_UNKNOWN", "RECOVERY", true)),
+            }
         }
         if current.proof.expires_at_ms() <= context.server_time_ms()+5_000 {
             if !is_structure_mutation(current.proof.action_id()) {

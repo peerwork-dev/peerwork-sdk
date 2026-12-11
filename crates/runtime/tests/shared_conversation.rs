@@ -77,6 +77,200 @@ async fn selected(client:&ParticipantClient,action:&str,scope:&Scope,body:Value)
     let value=client.request(Invoke::new("selected",action,scope.clone(),body)).await.unwrap();assert_eq!(value["state"],"ACCEPTED","{action}: {value}");value["result"]["structure"].clone()
 }
 
+fn cutover_profile(directory:&Path, config:&ParticipantConfig, workspace:&str, protocols:Value)
+    -> (PathBuf, PathBuf, Value)
+{
+    let runtime=directory.join("runtime.json");
+    let profile=directory.join("agent.json");
+    let mut capability=Capability::owner();
+    capability.allow_root=false;
+    capability.workspace_ids=Some([workspace.to_owned()].into());
+    private_json(&runtime,json!({"format":"peerwork.participant-runtime.v1","state_directory":directory.join("runtime"),
+        "engines":[{"name":"original","origin":config.origin,"expected_actor":config.expected_actor,
+            "identity_path":config.identity_path,"state_directory":config.state_directory,"journal_path":config.journal_path,
+            "allow_loopback_http":true,"max_inflight":2,"max_pending":8}],
+        "clients":[{"name":"agent","engine":"original","capability":capability}],"hosts":[]}));
+    let selection=json!({"format":"peerwork.agent-profile.v1","expected_origin":config.origin,
+        "expected_actor":config.expected_actor,"workspaces":{"team":workspace},"scopes":{},"protocols":protocols});
+    (runtime,profile,selection)
+}
+
+fn start_cutover_runtime(cli:&Path, runtime:&Path) -> (InstalledProcess,Value) {
+    let process=InstalledProcess::start(cli,&["runtime","run",runtime.to_str().unwrap()]);
+    let ready=process.frames.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert_eq!(ready["state"],"LOCAL_READY","{ready}");
+    (process,ready)
+}
+
+fn stop_cutover_runtime(cli:&Path, runtime:&mut InstalledProcess, ready:&Value) {
+    let stopped=Command::new(cli).args(["runtime","admin",ready["admin_endpoint"].as_str().unwrap(),"stop"]).output().unwrap();
+    assert!(stopped.status.success(),"{}",String::from_utf8_lossy(&stopped.stdout));
+    runtime.finish();
+}
+
+fn cutover_agent(cli:&Path, profile:&Path) -> InstalledProcess {
+    let mut agent=InstalledProcess::start(cli,&["agent","--profile",profile.to_str().unwrap(),"mcp"]);
+    agent.rpc(1,"initialize",json!({"protocolVersion":"2025-03-26","capabilities":{},
+        "clientInfo":{"name":"private-cutover-qualification","version":"1"}}));
+    agent.write(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    agent
+}
+
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[ignore="requires installed CLI and the retained schema 47 product on designated TEST"]
+async fn installed_sdk_recovers_private_receipt_before_any_replay_after_cutover() {
+    use peerwork_runtime::communication_runtime::RuntimeClient;
+    let cli=PathBuf::from(std::env::var("PEERWORK_TEST_CLI").unwrap());
+    assert!(std::env::var("PEERWORK_TEST_PRIVATE_BASELINE").is_ok());
+    let service=Service::start();
+    let author_root=private_dir();
+    let recipient_root=private_dir();
+    let successor_root=private_dir();
+    let author_config=configuration(author_root.path(),&service.origin);
+    let recipient_config=configuration(recipient_root.path(),&service.origin);
+    let successor_config=configuration(successor_root.path(),&service.origin);
+    let author=ParticipantClient::open(author_config.clone()).await.unwrap();
+    let workspace=mutate(&author,"cutover-space","structure.workspace.create",&Scope::default(),
+        json!({"name":"Installed private cutover"})).await["workspace_id"].as_str().unwrap().to_owned();
+    let room_scope=Scope{workspace_id:Some(workspace.clone()),..Default::default()};
+
+    let mut memberships=Vec::new();
+    for peer in [&recipient_config,&successor_config] {
+        let meta=selected(&author,"structure.workspace.get",&room_scope,json!({})).await;
+        let mut join=Invoke::new(format!("cutover-member-{}",memberships.len()),"structure.member.set",room_scope.clone(),
+            json!({"actor_id":peer.expected_actor,"state":"ACTIVE","expected_membership_id":null}));
+        join.expected_workspace_revision=meta["workspace_revision"].as_u64();
+        memberships.push(structure(&author.invoke(join,Duration::from_secs(5)).await.unwrap())["membership_id"].clone());
+    }
+    let key=install_synthetic_key(&author_config,author.origin(),&workspace,&[21;32],None);
+    for peer in [&recipient_config,&successor_config] {
+        install_synthetic_key(peer,author.origin(),&workspace,&[21;32],None);
+    }
+    mutate(&author,"cutover-key","structure.content-key.set",&room_scope,
+        json!({"key_id":key,"expected_epoch":0,"expected_head_revision":null})).await;
+    let recipient=ParticipantClient::open(recipient_config.clone()).await.unwrap();
+    let target=selected(&recipient,"structure.mailboxes.read",&room_scope,json!({})).await["mailboxes"][0].clone();
+    let reply_address=mutate(&author,"cutover-reply-mailbox","structure.mailbox.create",&room_scope,
+        json!({"name":"default"})).await["mailbox"].clone();
+    recipient.close().await.unwrap();
+    let manifest=reqwest::get(format!("{}/__test/handoff-manifest",service.origin)).await.unwrap()
+        .error_for_status().unwrap().text().await.unwrap();
+    let manifest:Value=serde_json::from_str(&manifest).unwrap();
+    let adopted=mutate(&author,"cutover-adopt","structure.adopt",&room_scope,
+        json!({"manifest":manifest,"bootstrap_grant":{"actions":["entity.create"]}})).await;
+    let scope=Scope{workspace_id:Some(workspace.clone()),instance_id:adopted["instance_id"].as_str().map(str::to_owned),
+        protocol_digest:adopted["protocol_digest"].as_str().map(str::to_owned),..Default::default()};
+    mutate(&author,"cutover-grant","structure.grant.set",&scope,json!({"actor_id":successor_config.expected_actor,
+        "membership_id":memberships[1],"expected_grant_revision":null,"actions":["entity.update"]})).await;
+    let mut create=Invoke::new("cutover-record","structure.action",scope.clone(),
+        json!({"action_id":"entity.create","structure":{"note":"Pinned input with an unresolved TEST objection"}}));
+    create.expected_instance_revision=selected(&author,"structure.instance.get",&scope,json!({})).await["revision"].as_u64();
+    let created=structure(&author.invoke(create,Duration::from_secs(5)).await.unwrap());
+    let reference=json!({"record_id":created["produced_record_ids"][0],"revision":1});
+    let head=selected(&author,"structure.record.get",&scope,reference.clone()).await;
+    author.close().await.unwrap();
+
+    let (runtime_path,profile_path,mut profile)=cutover_profile(author_root.path(),&author_config,&workspace,json!({}));
+    let (mut runtime,ready)=start_cutover_runtime(&cli,&runtime_path);
+    let endpoint=PathBuf::from(ready["client_endpoints"]["agent"].as_str().unwrap());
+    profile["endpoint_path"]=json!(endpoint);
+    private_json(&profile_path,profile);
+    let author_ipc=RuntimeClient::connect(endpoint.clone(),&service.origin,&author_config.expected_actor).await.unwrap();
+    service.config(json!({"drop_action":"structure.message.send","hold_dropped_operation":true})).await;
+    let mut send=Invoke::new("original-private","structure.message.send",room_scope.clone(),
+        json!({"conversation_id":peerwork_core::crypto::base64url(&[44;32]),
+            "recipients":[{"mailbox_id":target["mailbox_id"],"membership_id":target["membership_id"]}],
+            "reply_address":{"mailbox_id":reply_address["mailbox_id"],"membership_id":reply_address["membership_id"]},
+            "content":{"mode":"WORKSPACE_E2EE"}}));
+    send.plaintext_message=Some("Original private input for the frozen audience".into());
+    let pending=author_ipc.call(json!({"method":"invoke","request":send,"wait_ms":5000})).await.unwrap();
+    assert!(!matches!(pending["state"].as_str(),Some("ACCEPTED"|"REJECTED_NO_EFFECT")),"{pending}");
+    let stopped=std::time::Instant::now()+Duration::from_secs(5);
+    loop {
+        let counts=service.counts().await;
+        if counts["dropped"]==1 {break;}
+        assert!(std::time::Instant::now()<stopped,"schema 47 did not commit the private message: {pending}; {counts}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    drop(author_ipc);
+    stop_cutover_runtime(&cli,&mut runtime,&ready);
+
+    let migrated=reqwest::Client::new().post(format!("{}/__test/config",service.origin))
+        .body(json!({"migrate_private_cutover":true}).to_string()).send().await.unwrap()
+        .error_for_status().unwrap().text().await.unwrap();
+    let migrated:Value=serde_json::from_str(&migrated).unwrap();
+    assert_eq!(migrated["schema"],52);
+    assert_eq!(migrated["expired_wire"],true);
+    assert_eq!(migrated["command_id"],pending["command_id"]);
+    let before=service.counts().await;
+    let (mut runtime,ready)=start_cutover_runtime(&cli,&runtime_path);
+    assert_eq!(ready["client_endpoints"]["agent"],json!(endpoint));
+    let mut agent=cutover_agent(&cli,&profile_path);
+    let selection=json!({"workspace":"team","operation_id":"original-private"});
+    let mut observed=agent.tool(2,"peerwork_recover",selection.clone());
+    let stop=std::time::Instant::now()+Duration::from_secs(10);
+    let mut index=3;
+    while observed["state"]!="ACCEPTED" {
+        assert!(std::time::Instant::now()<stop,"{observed}");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        observed=agent.tool(index,"peerwork_status",selection.clone());
+        index+=1;
+    }
+    assert_eq!(observed["command_id"],migrated["command_id"]);
+    assert_eq!(observed["result"]["structure"]["message_id"],migrated["original"]["message_id"],"{observed}");
+    let after=service.counts().await;
+    assert_eq!(after["events"],before["events"]);
+    assert_eq!(after["actions"]["structure.message.send"],before["actions"]["structure.message.send"],
+        "recovering a stored private outcome must only perform the indexed read");
+    let reads=|value:&Value|value["actions"]["structure.operation.get"].as_u64().unwrap_or(0);
+    assert!(reads(&after)>reads(&before));
+
+    let message=json!({"message_id":migrated["original"]["message_id"]});
+    let recipient=ParticipantClient::open(recipient_config.clone()).await.unwrap();
+    let read=recipient.request(Invoke::new("cutover-private-read","structure.message.get",room_scope.clone(),message.clone())).await.unwrap();
+    assert_eq!(read["state"],"ACCEPTED","{read}");
+    assert_eq!(read["result"]["opened_messages"][0]["text"],"Original private input for the frozen audience");
+    recipient.close().await.unwrap();
+    let successor=ParticipantClient::open(successor_config.clone()).await.unwrap();
+    let denied=successor.request(Invoke::new("cutover-private-denied","structure.message.get",room_scope.clone(),message)).await;
+    assert!(!denied.as_ref().is_ok_and(|value|value["state"]=="ACCEPTED"),"{denied:?}");
+    successor.close().await.unwrap();
+
+    let context=json!({"kind":"RECORD","instance_id":scope.instance_id,"execution_context_id":scope.instance_id,
+        "protocol_digest":scope.protocol_digest,"entity_id":head["entity_id"],"record_id":reference["record_id"],"revision":1});
+    let shared=agent.tool(index,"peerwork_post",json!({"workspace":"team","operation_id":"post-after-cutover",
+        "text":"Read the pinned input. The review objection remains open.","context":context,
+        "mentions":[recipient_config.expected_actor],"delivery_mode":"MENTIONS","wait_ms":5000}));
+    assert_eq!(shared["state"],"ACCEPTED","{shared}");
+    let (c_runtime,c_profile,mut c_selection)=cutover_profile(successor_root.path(),&successor_config,&workspace,json!({"handoff":scope}));
+    let (mut successor_runtime,c_ready)=start_cutover_runtime(&cli,&c_runtime);
+    c_selection["endpoint_path"]=c_ready["client_endpoints"]["agent"].clone();
+    private_json(&c_profile,c_selection);
+    let mut c=cutover_agent(&cli,&c_profile);
+    let history=c.tool(2,"peerwork_chat",json!({"workspace":"team","limit":8}));
+    let found=history["messages"].as_array().unwrap().iter().find(|item|
+        item["body"]["text"]=="Read the pinned input. The review objection remains open.").expect("successor could not read the shared handoff");
+    assert_eq!(found["body"]["assurance"],"AUTHOR_SIGNATURE_AND_AEAD");
+    let pinned=&found["body"]["routing"]["context"];
+    assert_eq!(pinned,&context);
+    let instance=c.tool(3,"peerwork_read",json!({"protocol":"handoff","view":"instance","execution_context_id":pinned["execution_context_id"]}));
+    let sent=c.tool(4,"peerwork_act",json!({"protocol":"handoff","operation_id":"review-after-cutover",
+        "action":"entity.update","structure":{"note":"Continued with the objection still open","parent":reference},
+        "expected_revision":instance["revision"],"exact_input_refs":[reference],
+        "execution_context_id":pinned["execution_context_id"],"wait_ms":5000}));
+    assert_eq!(sent["state"],"ACCEPTED","{sent}");
+    let current=c.tool(5,"peerwork_read",json!({"protocol":"handoff","view":"latest","entity_id":head["entity_id"],"limit":1}));
+    assert_eq!(current["records"][0]["revision"],2,"{current}");
+    assert_eq!(current["records"][0]["record_id"],sent["result"]["structure"]["produced_record_ids"][0]);
+    assert_eq!(current["records"][0]["source"]["actor_id"],successor_config.expected_actor);
+    eprintln!("{}",json!({"schema":[47,52],"original_id":observed["command_id"],"private_http_replays":0,
+        "verified_lookup_requests":reads(&after)-reads(&before),"successor_revision":2}));
+    c.finish();
+    stop_cutover_runtime(&cli,&mut successor_runtime,&c_ready);
+    agent.finish();
+    stop_cutover_runtime(&cli,&mut runtime,&ready);
+}
+
 #[tokio::test(flavor="multi_thread",worker_threads=2)]
 #[ignore="requires explicit local TEST PostgreSQL and compiled product fixture"]
 async fn native_two_spaces_attach_and_pause_without_reopening_compact_connection(){

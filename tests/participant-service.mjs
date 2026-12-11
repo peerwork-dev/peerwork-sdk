@@ -26,8 +26,13 @@ const {COMMUNICATION_STREAM_TYPE}=await import(pathToFileURL(join(root,'dist-wor
 const {hash,canonicalStructured}=await import(pathToFileURL(join(root,'dist-workspace/src/workspace-contract.js')));
 const {stepEventDelivery}=await import(pathToFileURL(join(root,'dist-workspace/src/workspace-event-delivery.js')));
 const {stepConversationBodyExpiry}=await import(pathToFileURL(join(root,'dist-workspace/src/workspace-postgres-conversation-retention.js')));
-const f=await postgresFixture();f.clock.now=Date.now();
+const privateBaseline=process.env.PEERWORK_TEST_PRIVATE_BASELINE;
+const f=privateBaseline
+ ?await (await import('./fixture-private-cutover.mjs')).privateCutoverFixture(privateBaseline,root)
+ :await postgresFixture();
+f.clock.now=Date.now();
 let holdDroppedOperation=false,heldOperation=null;
+let cutoverReceipt=null;
 
 let residentWorker=null,workerDirectory=null,workerPort=null;
 async function startResidentWorker(){
@@ -99,7 +104,7 @@ function socketTraffic(){
 }
 const pulseTraffic={request_bytes:0,response_bytes:0};
 const encryptedTraffic={request_bytes:0,response_bytes:0};
-const app=createPostgresControlApp(f.kernel,{source:()=> '127.0.0.1',compactReceiving});
+const app=(f.control??createPostgresControlApp)(f.kernel,{source:()=> '127.0.0.1',compactReceiving});
 let activeControl=app;
 let rollbackControl=null;
 let offline=false,dropAction=null,delayName=null,delayAction=null,release=null,streamDurationOnce=0;
@@ -129,6 +134,19 @@ const handle=async (request,env)=>{
  const path=new URL(request.url).pathname;
  if(path==='/__test/config'){
   const options=await request.json();
+  if(options.migrate_private_cutover===true){
+   if(!privateBaseline||!heldOperation||!cutoverReceipt||residentWorker)throw Error('private cutover requires the held schema 47 receipt');
+   offline=true;
+   activeControl=await f.migrate();
+   // Advance only the synthetic service clock past the signed submission's
+   // expiry. The SDK must establish a new verified time for selected reads.
+   clockOffset=Math.max(0,cutoverReceipt.expires_at-Date.now()+2_000);
+   f.clock.now=Date.now()+clockOffset;
+   heldOperation=null;
+   offline=false;
+   return Response.json({schema:52,expired_wire:f.clock.now>cutoverReceipt.expires_at,
+    command_id:cutoverReceipt.command_id,original:cutoverReceipt.result});
+  }
   if(options.advertise_action_features!==undefined)advertiseActionFeatures=options.advertise_action_features===true;
   if(options.rollback_control===true){
    const rollbackRoot=process.env.PEERWORK_TEST_ROLLBACK_STRUCTURE_REFERENCE_ROOT;
@@ -355,6 +373,9 @@ const handle=async (request,env)=>{
  if(command?.action_id===dropAction&&response.status===200){
   const result=await response.clone().json();
   if(result.result?.workspace_id&&!result.result.error){
+   if(privateBaseline&&command.action_id==='structure.message.send'){
+    cutoverReceipt={command_id:command.command_id,expires_at:command.expires_at,result:result.result};
+   }
    dropAction=null;counts.dropped++;
    if(holdDroppedOperation)heldOperation={actor_id:command.actor_id,command_id:command.command_id};
    else offline=true;

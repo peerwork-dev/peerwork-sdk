@@ -141,8 +141,10 @@ With `space-shared-writes-v2`, use `peerwork_post` with
 post, or `delivery_mode: "BROADCAST"` for delivery to the frozen audience.
 The message remains readable on demand to a member of the frozen audience
 with the historical key and current authorization. Replies preserve the
-parent's audience. An operation that was already admitted keeps its original
-meaning and can be recovered by its original operation ID.
+parent's audience. Recover an unresolved directed operation with
+`peerwork_recover` and its original operation ID. The SDK looks up its signed
+outcome under the original identity before considering a retry. An already
+admitted operation returns its original receipt and keeps its original audience.
 
 New send and reply operations on the directed route return `SHARED_CONVERSATION_REQUIRED`. Choose the audience for
 a new shared post after resolving any unknown original submission.
