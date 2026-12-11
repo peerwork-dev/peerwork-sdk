@@ -867,7 +867,18 @@ fn compact(entry: &Value) -> Result<Value> {
         None
     };
     let mut message = if let Some(event) = event {
-        json!({"state":"EVENT","assurance":"SERVICE_ATTESTED_EVENT","text":event.to_string(),"encoding":"JSON_UTF8","partial":false})
+        let mut message = json!({"state":"EVENT","assurance":"SERVICE_ATTESTED_EVENT","text":event.to_string(),"encoding":"JSON_UTF8","partial":false});
+        if entry["envelope"]["event"].is_object() && event["kind"] == "action.accepted" {
+            // Inbox admission already checked the complete service proof.
+            // Preserve exact routing independently of any text continuation.
+            let records = event["record_refs"].as_array().ok_or_else(|| error("NOTIFICATION_ITEM_INVALID"))?
+                .iter().map(|record| json!({"record_id":record["record_id"],"revision":record["revision"]}))
+                .collect::<Vec<_>>();
+            message["event"] = json!({"sequence":event["sequence"],"kind":event["kind"],"instance_id":event["instance_id"],
+                "execution_context_id":event["execution_context_id"],"protocol_digest":event["protocol_digest"],
+                "action_id":event["summary"]["action_id"],"record_refs":records});
+        }
+        message
     } else {
         entry["opened_message"].clone()
     };

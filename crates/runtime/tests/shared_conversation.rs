@@ -486,7 +486,7 @@ impl Drop for DeliveryHost {fn drop(&mut self){self.stop.store(true,std::sync::a
 
 #[tokio::test(flavor="multi_thread",worker_threads=2)]
 #[ignore="requires exact installed CLI and selected local TEST PostgreSQL/product fixture"]
-async fn installed_delivery_status_follows_verified_writer_conflict_and_same_session_recovery(){
+async fn installed_delivery_waits_for_the_selected_host_owner_and_recovers_the_same_session(){
     use std::sync::atomic::Ordering;
     let cli=PathBuf::from(std::env::var("PEERWORK_TEST_CLI").expect("exact installed CLI"));
     let service=Service::start();let owner_root=private_dir();let peer_root=private_dir();
@@ -512,9 +512,11 @@ async fn installed_delivery_status_follows_verified_writer_conflict_and_same_ses
     let live=loop{request+=1;let state=mcp.tool(request,"peerwork_delivery",json!({"mode":"status","scope":"team"}));if state["state"]=="READY"{break state}assert!(std::time::Instant::now()<end,"current receiving prerequisites did not settle: {state}");tokio::time::sleep(Duration::from_millis(100)).await;};
     let verified=live["destinations"][0]["last_verified_at"].clone();assert!(verified.is_number());
     host.writer.store(true,Ordering::SeqCst);let end=std::time::Instant::now()+Duration::from_secs(15);
-    loop{request+=1;let state=mcp.tool(request,"peerwork_delivery",json!({"mode":"status","scope":"team"}));if state["code"]=="HOST_SESSION_OWNERSHIP_CONFLICT"{assert_eq!(state["state"],"BLOCKED");assert_eq!(state["destinations"][0]["last_verified_at"],verified);assert_eq!(state["observations"][0]["receiver"]["receiver_link_verified"],true);break}assert!(std::time::Instant::now()<end,"host conflict not reflected: {state}");tokio::time::sleep(Duration::from_millis(200)).await;}
-    request+=1;let context=mcp.tool(request,"peerwork_context",json!({}));assert_eq!(context["delivery_status"]["scopes"]["team"]["state"],"BLOCKED");assert_eq!(context["delivery_status"]["scopes"]["team"]["code"],"HOST_SESSION_OWNERSHIP_CONFLICT");
-    tokio::time::sleep(Duration::from_secs(4)).await;assert_eq!(host.calls.lock().unwrap().iter().filter(|v|v["method"]=="thread/resume").count(),1,"conflict must not repeat resume attempts");
+    loop{request+=1;let state=mcp.tool(request,"peerwork_delivery",json!({"mode":"status","scope":"team"}));if state["code"]=="HOST_SESSION_NOT_LOADED"{assert_eq!(state["state"],"BLOCKED");assert_eq!(state["destinations"][0]["last_verified_at"],verified);assert_eq!(state["observations"][0]["receiver"]["receiver_link_verified"],true);break}assert!(std::time::Instant::now()<end,"unloaded host not reflected: {state}");tokio::time::sleep(Duration::from_millis(200)).await;}
+    request+=1;let context=mcp.tool(request,"peerwork_context",json!({}));assert_eq!(context["delivery_status"]["scopes"]["team"]["state"],"BLOCKED");assert_eq!(context["delivery_status"]["scopes"]["team"]["code"],"HOST_SESSION_NOT_LOADED");
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(host.calls.lock().unwrap().iter().all(|call|call["method"]!="thread/resume"),
+        "an attached runtime must observe the original owner without trying to load its thread");
     host.writer.store(false,Ordering::SeqCst);let end=std::time::Instant::now()+Duration::from_secs(12);
     loop{request+=1;let state=mcp.tool(request,"peerwork_delivery",json!({"mode":"status","scope":"team"}));if state["state"]=="READY"{break}assert!(std::time::Instant::now()<end,"same-owner recovery failed: {state}");tokio::time::sleep(Duration::from_millis(200)).await;}
     let room=peerwork_core::communication::space_conversation_id(&workspace).unwrap();let mut post=Invoke::new("fresh-host-message","structure.conversation.post",scope.clone(),json!({"conversation_id":room,"audience":"SPACE_MEMBERS","thread_root":null,"reply_to":null,"context":null,"mentions":[actor],"delivery_mode":"MENTIONS","content":{"mode":"WORKSPACE_E2EE"}}));post.plaintext_message=Some("HOST-TRANSITION-RECOVERED".into());structure(&owner.invoke(post,Duration::from_secs(5)).await.unwrap());
@@ -535,7 +537,7 @@ async fn installed_delivery_status_follows_verified_writer_conflict_and_same_ses
     request+=1;let reply=mcp.tool(request,"peerwork_reply",json!({"scope":"team","item":item,"operation_id":"host-transition-reply","text":"SIGNED-HOST-TRANSITION-REPLY","wait_ms":5000}));assert_eq!(reply["state"],"ACCEPTED");
     request+=1;mcp.tool(request,"peerwork_consume",json!({"scope":"team","items":[item]}));mcp.finish();
     let stop=Command::new(&cli).args(["runtime","admin",ready["admin_endpoint"].as_str().unwrap(),"stop"]).output().unwrap();assert!(stop.status.success());runtime.finish();
-    eprintln!("EXACT_INSTALLED_VERIFIED_CONFLICT_CURRENT_STATUS_SAME_SESSION_REPLY_CONSUME_PASS");
+    eprintln!("EXACT_INSTALLED_OWNER_OBSERVATION_SAME_SESSION_REPLY_CONSUME_PASS");
     owner.close().await.unwrap();
 }
 
@@ -579,4 +581,406 @@ async fn native_protocol_stats_bind_refusals_and_sample_limits(){
     let invalid=client.request(Invoke::new("activity-invalid","structure.stats.read",scope,query)).await;
     assert!(invalid.is_err(),"the service-signed but impossible sample was accepted: {invalid:?}");
     client.close().await.unwrap();
+}
+
+async fn wait_for_recovery<T, F, Fut>(label: &str, time: Duration, mut sample: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<T>>,
+{
+    tokio::time::timeout(time, async {
+        loop {
+            if let Some(value) = sample().await {
+                return value;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }).await.unwrap_or_else(|_| panic!("{label}"))
+}
+
+async fn gate_action(client: &ParticipantClient, scope: &Scope, operation: &str,
+    action: &str, structure: Value, references: Vec<Value>) -> Value
+{
+    let mut request = Invoke::new(operation, "structure.action", scope.clone(),
+        json!({"action_id":action,"structure":structure}));
+    request.exact_input_refs = serde_json::from_value(json!(references)).unwrap();
+    let initial = client.invoke(request, Duration::from_secs(5)).await.unwrap();
+    if initial.is_terminal() {
+        return self::structure(&initial);
+    }
+    let accepted = wait_for_recovery("gate action did not settle", Duration::from_secs(8), || async {
+        let observed = client.operation(operation).await.unwrap();
+        observed.is_terminal().then_some(observed)
+    }).await;
+    self::structure(&accepted)
+}
+
+async fn recovery_notice(client: &ParticipantClient, scope: &Scope, operation: &str,
+    receiver: &str, text: String) -> String
+{
+    let workspace = scope.workspace_id.as_ref().unwrap();
+    let room = peerwork_core::communication::space_conversation_id(workspace).unwrap();
+    let mut request = Invoke::new(operation, "structure.conversation.post", scope.clone(),
+        json!({"conversation_id":room,"audience":"SPACE_MEMBERS","thread_root":null,"reply_to":null,
+            "context":null,"mentions":[receiver],"delivery_mode":"MENTIONS","content":{"mode":"WORKSPACE_E2EE"}}));
+    request.plaintext_message = Some(text);
+    structure(&client.invoke(request, Duration::from_secs(5)).await.unwrap())["message_id"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires exact installed CLI and selected local TEST PostgreSQL/product fixture"]
+async fn installed_host_recovers_original_verdict_and_handles_signed_correction_with_full_mailbox() {
+    let installed = PathBuf::from(std::env::var("PEERWORK_TEST_CLI").expect("exact installed CLI"));
+    let service = Service::start();
+    let owner_root = private_dir();
+    let owner_config = configuration(owner_root.path(), &service.origin);
+    let owner = ParticipantClient::open(owner_config.clone()).await.unwrap();
+    let reviewer_root = private_dir();
+    let reviewer = ParticipantClient::open(configuration(reviewer_root.path(), &service.origin)).await.unwrap();
+    let validator_root = private_dir();
+    let validator = ParticipantClient::open(configuration(validator_root.path(), &service.origin)).await.unwrap();
+    let arbiter_root = private_dir();
+    let arbiter_config = configuration(arbiter_root.path(), &service.origin);
+    let arbiter = ParticipantClient::open(arbiter_config.clone()).await.unwrap();
+    let actor = arbiter.actor_id().to_owned();
+    let workspace = mutate(&owner,"restart-space","structure.workspace.create",&Scope::default(),
+        json!({"name":"Resident restart and late signed correction"})).await["workspace_id"].as_str().unwrap().to_owned();
+    let workspace_scope = Scope{workspace_id:Some(workspace.clone()),..Default::default()};
+    let meta = async || selected(&owner, "structure.workspace.get", &workspace_scope, json!({})).await;
+    let mut memberships = Vec::new();
+    for peer in [&reviewer,&validator,&arbiter] {
+        let mut join=Invoke::new(format!("enroll-{}",peer.actor_id()),"structure.member.set",workspace_scope.clone(),
+            json!({"actor_id":peer.actor_id(),"state":"ACTIVE","expected_membership_id":null}));
+        join.expected_workspace_revision=meta().await["workspace_revision"].as_u64();
+        memberships.push(structure(&owner.invoke(join,Duration::from_secs(5)).await.unwrap())["membership_id"].clone());
+    }
+    let collaboration_revision=meta().await["collaboration"]["revision"].clone();
+    mutate(&owner,"restart-presence","structure.workspace.collaboration.set",&workspace_scope,
+        json!({"expected_revision":collaboration_revision,"show_presence":true})).await;
+    let key=install_synthetic_key(&owner_config,owner.origin(),&workspace,&[54;32],None);
+    install_synthetic_key(&arbiter_config,arbiter.origin(),&workspace,&[54;32],None);
+    mutate(&owner,"restart-key","structure.content-key.set",&workspace_scope,
+        json!({"key_id":key,"expected_epoch":0,"expected_head_revision":null})).await;
+
+    let manifest:Value=serde_json::from_str(&reqwest::get(format!("{}/__test/gate-manifest",service.origin)).await.unwrap()
+        .error_for_status().unwrap().text().await.unwrap()).unwrap();
+    let adopted=mutate(&owner,"restart-gate","structure.adopt",&workspace_scope,
+        json!({"manifest":manifest,"bootstrap_grant":{"actions":["gate.seal","gate.intake","gate.seal_and_intake"],"protocol_roles":["AUTHOR"]}})).await;
+    let scope=Scope{workspace_id:Some(workspace.clone()),instance_id:adopted["instance_id"].as_str().map(str::to_owned),
+        protocol_digest:adopted["protocol_digest"].as_str().map(str::to_owned),..Default::default()};
+    for (index,(peer,role,actions)) in [
+        (&reviewer,"REVIEWER",json!(["gate.review","gate.challenge"])),
+        (&validator,"VALIDATOR",json!(["gate.validate"])),
+        (&arbiter,"ARBITER",json!(["gate.verdict","gate.reassign"])),
+    ].into_iter().enumerate() {
+        mutate(&owner,&format!("restart-role-{role}"),"structure.grant.set",&scope,
+            json!({"actor_id":peer.actor_id(),"membership_id":memberships[index],"expected_grant_revision":null,
+                "protocol_roles":[role],"actions":actions})).await;
+    }
+    let mailbox=selected(&arbiter,"structure.mailboxes.read",&workspace_scope,json!({})).await["mailboxes"][0].clone();
+    let mailbox_id=mailbox["mailbox_id"].as_str().unwrap().to_owned();
+    let binding=json!({"workspace_id":workspace,"mailbox_id":mailbox_id,"membership_id":mailbox["membership_id"]});
+    let options=json!({"workspace_id":workspace,"mailbox_id":mailbox_id,"membership_id":mailbox["membership_id"],
+        "consumer_id":"original-review-host","host_destination":null});
+    mutate(&arbiter,"restart-subscribe","structure.communication.subscription.set",&workspace_scope,
+        json!({"subscription_id":"S".repeat(43),"mailbox_id":mailbox_id,"instance_id":scope.instance_id,
+            "protocol_digest":scope.protocol_digest,"expected_revision":null,"state":"ACTIVE","actions":["gate.challenge"],
+            "kinds":["action.accepted"],"include_self":false})).await;
+    arbiter.close().await.unwrap();
+
+    let produced=|effect:Value,revision:u64|json!({"record_id":effect["produced_record_ids"][0],"revision":revision});
+    let evidence=sha256_hex(b"Test review evidence");
+    let original=produced(gate_action(&owner,&scope,"restart-intake","gate.seal_and_intake",
+        json!({"artifact_digest":sha256_hex(b"Restart artifact"),"authors":[owner.actor_id()],"reviewer":reviewer.actor_id(),
+            "arbiter":actor,"review_ms":5_000}),vec![]).await,1);
+    let case=selected(&owner,"structure.record.get",&scope,original.clone()).await;
+    let entity=case["entity_id"].clone();
+    let checked=produced(gate_action(&validator,&scope,"restart-verify","gate.validate",
+        json!({"case":original,"finding":"NOTE","code":"RECHECK","path":"artifact/manifest","detail":"Validate selected roles",
+            "evidence_digest":evidence}),vec![original.clone()]).await,1);
+    let prior=produced(gate_action(&reviewer,&scope,"restart-review","gate.review",
+        json!({"case":original,"verification":checked}),vec![original,checked]).await,2);
+
+    service.config(json!({"resident_worker":true})).await;
+    let host=DeliveryHost::start();
+    let mut capability=Capability::owner();capability.allow_root=false;capability.workspace_ids=Some([workspace.clone()].into());
+    let config=arbiter_root.path().join("runtime.json");
+    private_json(&config,json!({"format":"peerwork.participant-runtime.v1","state_directory":arbiter_root.path().join("runtime"),
+        "engines":[{"name":"arbiter","origin":service.origin,"expected_actor":actor,"identity_path":arbiter_config.identity_path,
+            "state_directory":arbiter_config.state_directory,"allow_loopback_http":true,"max_inflight":2,"max_pending":8}],
+        "clients":[{"name":"agent","engine":"arbiter","capability":capability}],
+        "hosts":[{"name":"review","adapter":{"kind":"codex","endpoint":host.endpoint,"thread_id":"qualified-thread",
+            "expected_session_id":"qualified-session"},"subscriptions":[{"client":"agent","watch":options}]}]}));
+    let start_runtime=||{
+        let runtime=InstalledProcess::start(&installed,&["runtime","run",config.to_str().unwrap()]);
+        let ready=runtime.frames.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert_eq!(ready["state"],"LOCAL_READY","{ready}");
+        (runtime,ready)
+    };
+    let open_agent=|ready:&Value,generation:u8|{
+        let profile=arbiter_root.path().join(format!("agent-{generation}.json"));
+        private_json(&profile,json!({"format":"peerwork.agent-profile.v1","endpoint_path":ready["client_endpoints"]["agent"],
+            "expected_origin":service.origin,"expected_actor":actor,"workspaces":{"team":workspace},
+            "scopes":{"team":binding},"protocols":{"review":scope}}));
+        let mut mcp=InstalledProcess::start(&installed,&["agent","--profile",profile.to_str().unwrap(),"mcp"]);
+        mcp.rpc(1,"initialize",json!({"protocolVersion":"2025-11-25","capabilities":{},
+            "clientInfo":{"name":"resident-restart-qualification","version":"1"}}));
+        mcp.write(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+        mcp
+    };
+    let (mut runtime,ready)=start_runtime();
+    let mut agent=open_agent(&ready,1);
+    let initial_test=wait_for_recovery("original host did not receive its self-test",Duration::from_secs(20),||async{
+        host.batch(0)
+    }).await;
+    assert_eq!(agent.tool(2,"peerwork_inbox",json!({"batch":initial_test}))["state"],"SELF_TEST_OBSERVED");
+    let directory=async || {
+        selected(&owner,"structure.mailboxes.read",&workspace_scope,json!({"actor_id":actor})).await["mailboxes"][0].clone()
+    };
+    let bound=wait_for_recovery("sender did not see the ready original mailbox",Duration::from_secs(15),||async{
+        let read=directory().await;
+        (read["state"]=="RECEIVER_READY").then_some(read)
+    }).await;
+    let mut rpc_id=10;
+    let gap_id=recovery_notice(&owner,&workspace_scope,"restart-gap",&actor,"Keep this original gap".into()).await;
+    let large_text="B".repeat(60_000);
+    let release_id=recovery_notice(&owner,&workspace_scope,"restart-release",&actor,large_text.clone()).await;
+    let later_id=recovery_notice(&owner,&workspace_scope,"restart-later",&actor,"Consume this later item first".into()).await;
+    let end=std::time::Instant::now()+Duration::from_secs(15);
+    let (gap,release,later)=loop {
+        rpc_id+=1;
+        let page=agent.tool(rpc_id,"peerwork_inbox",json!({"scope":"team","view":"pending","after":0,"limit":16,"max_bytes":524288}));
+        let lookup=|id:&str|page["items"].as_array().and_then(|entries|entries.iter().find(|entry|entry["message"]["message_id"]==id))
+            .map(|entry|entry["item"].clone());
+        if let (Some(gap),Some(release),Some(later))=(lookup(&gap_id),lookup(&release_id),lookup(&later_id)){break (gap,release,later);}
+        assert!(std::time::Instant::now()<end,"original gap, release and later notification did not arrive: {}",page["state"]);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert!(gap["sequence"].as_u64().unwrap()<later["sequence"].as_u64().unwrap());
+    let receipts=async |message_id:&str| {
+        selected(&owner,"structure.conversation.deliveries.read",&workspace_scope,json!({"message_id":message_id})).await["deliveries"][0].clone()
+    };
+    rpc_id+=1;
+    agent.tool(rpc_id,"peerwork_consume",json!({"scope":"team","items":[later]}));
+    wait_for_recovery("the initial out-of-order consumption did not reach the service",Duration::from_secs(10),||async{
+        receipts(&later_id).await["application_consumed_at"].is_number().then_some(())
+    }).await;
+    assert!(receipts(&gap_id).await["application_consumed_at"].is_null());
+
+    service.config(json!({"drop_action":"structure.action","hold_dropped_operation":true})).await;
+    rpc_id+=1;
+    let lost=agent.tool(rpc_id,"peerwork_act",json!({"protocol":"review","operation_id":"original-verdict",
+        "action":"gate.verdict","structure":{"case":prior,"evidence_digest":evidence},"exact_input_refs":[prior],"wait_ms":1500}));
+    assert_ne!(lost["state"],"ACCEPTED","{lost}");
+    wait_for_recovery("the test did not lose a committed mutation reply",Duration::from_secs(5),||async{
+        (service.counts().await["dropped"]==1).then_some(())
+    }).await;
+    agent.finish();
+    let interrupted=std::time::Instant::now();
+    runtime.child.kill().unwrap();
+    let exit=runtime.child.wait().unwrap();
+    assert!(!exit.success());
+    let original_commit=selected(&owner,"structure.records.read",&scope,json!({"entity_id":entity})).await["records"][0].clone();
+    assert_eq!(original_commit["structure"]["phase"],"ACCEPTED_WITH_NOTES");
+    let original_command=original_commit["source"]["command_id"].clone();
+    assert_eq!(lost["command_id"],original_command);
+    let verdict=json!({"record_id":original_commit["record_id"],"revision":original_commit["revision"]});
+    let verdict_receipt=selected(&owner,"structure.record.get",&scope,verdict.clone()).await["author_intent"].clone();
+    assert!(verdict_receipt.is_string());
+    let before_correction=directory().await["next_sequence"].as_u64().unwrap();
+    let signed_correction=gate_action(&reviewer,&scope,"signed-offline-correction","gate.challenge",
+        json!({"case":verdict,"detail":"The signed reviewer found a stale artifact mapping","evidence_digest":evidence}),
+        vec![verdict.clone()]).await;
+    let event_sequence=signed_correction["event_sequence"].clone();
+    assert!(event_sequence.is_number());
+    let correction=produced(signed_correction,4);
+    let event_delivery=async || {
+        selected(&owner,"structure.communication.event.get",&workspace_scope,json!({"event_sequence":event_sequence})).await
+    };
+    let dispatched=wait_for_recovery("the Worker did not queue the correction while the host was stopped",Duration::from_secs(12),||async{
+        let event=event_delivery().await;
+        event["recipients"][0]["delivery_id"].is_string().then_some(event)
+    }).await;
+    let correction_delivery=dispatched["recipients"][0]["delivery_id"].clone();
+    let correction_frontier=directory().await["next_sequence"].as_u64().unwrap();
+    eprintln!("RESTART_CORRECTION_SIGNED_OFFLINE at mailbox frontier {correction_frontier}");
+
+    let before_fill=directory().await["capacity"].clone();
+    let before_items=before_fill["pending_items"].as_u64().unwrap();
+    recovery_notice(&owner,&workspace_scope,"restart-load-first",&actor,large_text.clone()).await;
+    let one=wait_for_recovery("the worker did not deliver the calibration notification",Duration::from_secs(10),||async{
+        let capacity=directory().await["capacity"].clone();
+        (capacity["pending_items"].as_u64().unwrap()>before_items &&
+            capacity["pending_bytes"].as_u64().unwrap()>before_fill["pending_bytes"].as_u64().unwrap()+50_000).then_some(capacity)
+    }).await;
+    // Use the production limit and an observed delivery charge to select a
+    // bounded workload that can fill the remaining mailbox capacity.
+    let one_bytes=one["pending_bytes"].as_u64().unwrap();
+    recovery_notice(&owner,&workspace_scope,"restart-load-second",&actor,large_text.clone()).await;
+    let two=wait_for_recovery("the mailbox did not receive the second calibration notification",Duration::from_secs(10),||async{
+        let at=directory().await["capacity"].clone();
+        (at["pending_bytes"].as_u64().unwrap()>one_bytes+50_000).then_some(at)
+    }).await;
+    let used=two["pending_bytes"].as_u64().unwrap();
+    let per_message=used-one_bytes;
+    let maximum=two["byte_limit"].as_u64().unwrap();
+    assert_eq!(maximum,8*1024*1024);
+    assert!(per_message>60_000);
+    let remaining=(maximum-used)/per_message;
+    let mut deferred=String::new();
+    for number in 0..=remaining+4 {
+        deferred=recovery_notice(&owner,&workspace_scope,&format!("restart-load-{number}"),&actor,large_text.clone()).await;
+    }
+    let full=wait_for_recovery("sender did not see a full and offline mailbox",Duration::from_secs(24),||async{
+        let read=directory().await;
+        let capacity=&read["capacity"];
+        (read["state"]=="OFFLINE" && capacity["warning"]=="CRITICAL" &&
+            maximum-capacity["pending_bytes"].as_u64().unwrap()<per_message).then_some(read)
+    }).await;
+    let pending=selected(&owner,"structure.conversation.deliveries.read",&workspace_scope,json!({"message_id":deferred})).await;
+    assert_eq!(pending["counts"]["pending"],1);
+    assert!(pending["deliveries"][0]["delivery_id"].is_null());
+    let waiting_event=event_delivery().await;
+    let waiting_peer=&waiting_event["recipients"][0];
+    assert_eq!(waiting_peer["actor_id"],actor);
+    assert_eq!(waiting_peer["blocker"],"RECEIVER_OFFLINE");
+    eprintln!("RESTART_CORRECTION_FULL_OFFLINE {}",full["capacity"]);
+    service.config(json!({"resident_worker":false})).await;
+
+    let mut wake_index=host.calls.lock().unwrap().iter()
+        .filter(|request|matches!(request["method"].as_str(),Some("turn/start"|"turn/steer"))).count();
+    let restarted_at=std::time::Instant::now();
+    let (mut runtime,restarted)=start_runtime();
+    let mut agent=open_agent(&restarted,2);
+    rpc_id+=1;
+    let restart_view=agent.tool(rpc_id,"peerwork_inbox",json!({"scope":"team","view":"recovery","protocol":"review",
+        "after":gap["sequence"].as_u64().unwrap()-1,"limit":8,"max_bytes":524288}));
+    let pending_ops=restart_view["operations"]["items"].as_array().unwrap();
+    assert!(pending_ops.iter().any(|operation|operation["operation_id"]=="original-verdict"&&operation["command_id"]==original_command),
+        "{:?}",restart_view["operations"]);
+    assert_eq!(restart_view["mailbox"]["capacity"],full["capacity"]);
+    assert!(restart_view["inbox"]["items"].as_array().unwrap().iter().any(|entry|entry["item"]==gap));
+    rpc_id+=1;
+    let consumed_page=agent.tool(rpc_id,"peerwork_inbox",json!({"scope":"team","view":"pending",
+        "after":later["sequence"].as_u64().unwrap()-1,"limit":1,"max_bytes":524288}));
+    assert_ne!(consumed_page["items"][0]["item"],later);
+    let restored=wait_for_recovery("same receiver fence did not resume after process death",Duration::from_secs(22),||async{
+        let read=directory().await;
+        (read["receiver_id"]==bound["receiver_id"]&&read["lease_until"]!=bound["lease_until"]&&read["state"]=="RECEIVER_READY").then_some(read)
+    }).await;
+    assert_eq!(restored["binding_version"],bound["binding_version"]);
+    assert_eq!(restored["membership_id"],bound["membership_id"]);
+
+    service.config(json!({"release_held_operation":true})).await;
+    rpc_id+=1;
+    let mut receipt=agent.tool(rpc_id,"peerwork_recover",json!({"protocol":"review","operation_id":"original-verdict"}));
+    let settle=std::time::Instant::now()+Duration::from_secs(10);
+    while receipt["state"]!="ACCEPTED" {
+        assert!(std::time::Instant::now()<settle,"{receipt}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        rpc_id+=1;
+        receipt=agent.tool(rpc_id,"peerwork_status",json!({"protocol":"review","operation_id":"original-verdict"}));
+    }
+    assert_eq!(receipt["command_id"],original_command);
+    assert_eq!(receipt["result"]["structure"]["produced_record_ids"][0],verdict["record_id"]);
+
+    let deadline=std::time::Instant::now()+Duration::from_secs(14);
+    let correction_item=loop {
+        rpc_id+=1;
+        let page=agent.tool(rpc_id,"peerwork_inbox",json!({"scope":"team","view":"pending",
+            "after":before_correction,"limit":8,"max_bytes":524288}));
+        let items=page["items"].as_array().unwrap();
+        if let Some(item)=items.iter().find(|entry|entry["item"]["delivery_id"]==correction_delivery) {
+            assert_eq!(item["message"]["assurance"],"SERVICE_ATTESTED_EVENT");
+            assert_eq!(item["message"]["event"]["record_refs"],json!([correction]),"{}",item["message"]);
+            assert_eq!(item["message"]["event"]["action_id"],"gate.challenge");
+            let found=item["item"].clone();
+            rpc_id+=1;
+            let repeat=agent.tool(rpc_id,"peerwork_inbox",json!({"scope":"team","view":"pending",
+                "after":before_correction,"limit":8,"max_bytes":524288}));
+            assert_eq!(repeat["items"],page["items"]);
+            break found;
+        }
+        if std::time::Instant::now()>=deadline {
+            let visible:Vec<_>=items.iter().map(|entry|json!({"sequence":entry["item"]["sequence"],
+                "state":entry["state"],"event":entry["message"]["event"]["action_id"],
+                "partial":entry["message"]["partial"]})).collect();
+            panic!("offline correction was absent from the restarted page at frontier {correction_frontier}. Items: {visible:?}. Service: {}",event_delivery().await);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    rpc_id+=1;
+    let actionable=agent.tool(rpc_id,"peerwork_inbox",json!({"scope":"team","view":"recovery","protocol":"review",
+        "after":before_correction,"limit":8,"max_bytes":524288}));
+    assert!(actionable["business_obligations"]["pending_record_updates"].as_array().unwrap().contains(&correction_item));
+    let at_receiver=event_delivery().await;
+    assert_eq!(at_receiver["recipients"][0]["delivery_id"],correction_item["delivery_id"]);
+    assert!(at_receiver["recipients"][0]["receiver_stored_at"].is_number());
+    assert!(at_receiver["recipients"][0]["application_consumed_at"].is_null());
+    assert_eq!(at_receiver["model_response"],"NOT_ATTESTED");
+
+    rpc_id+=1;
+    agent.tool(rpc_id,"peerwork_delivery",json!({"scope":"team","mode":"self_test"}));
+    let wake_deadline=std::time::Instant::now()+Duration::from_secs(20);
+    loop {
+        assert!(std::time::Instant::now()<wake_deadline,"the original selected host did not observe a fresh wake");
+        let Some(batch)=host.batch(wake_index) else {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        };
+        wake_index+=1;
+        rpc_id+=1;
+        let observed=agent.rpc(rpc_id,"tools/call",json!({"name":"peerwork_inbox","arguments":{"batch":batch}}));
+        if observed["isError"]==true {
+            assert!(observed.to_string().contains("BATCH_EXPIRED_OR_BINDING_CHANGED"),"{observed}");
+        } else if observed["structuredContent"]["state"]=="SELF_TEST_OBSERVED" {
+            break;
+        }
+    }
+    rpc_id+=1;
+    let disputed=agent.tool(rpc_id,"peerwork_read",json!({"protocol":"review","view":"record",
+        "record_id":correction["record_id"],"revision":4}));
+    assert_eq!(disputed["structure"]["phase"],"DISPUTED");
+    rpc_id+=1;
+    let reassign=agent.tool(rpc_id,"peerwork_act",json!({"protocol":"review","operation_id":"continue-after-correction",
+        "action":"gate.reassign","structure":{"case":correction,"reviewer":reviewer.actor_id(),"review_ms":5000,
+            "evidence_digest":evidence},"exact_input_refs":[correction],"wait_ms":5000}));
+    assert_eq!(reassign["state"],"ACCEPTED","{reassign}");
+    let first_effect=restarted_at.elapsed().as_millis();
+    rpc_id+=1;
+    agent.tool(rpc_id,"peerwork_consume",json!({"scope":"team","items":[release,correction_item]}));
+    let full_bytes=full["capacity"]["pending_bytes"].as_u64().unwrap();
+    let full_items=full["capacity"]["pending_items"].as_u64().unwrap();
+    let released=wait_for_recovery("application consumption did not free the charged mailbox bytes",Duration::from_secs(10),||async{
+        let candidate=directory().await["capacity"].clone();
+        (candidate["pending_items"].as_u64()==Some(full_items-2)).then_some(candidate)
+    }).await;
+    let released_bytes=full_bytes-released["pending_bytes"].as_u64().unwrap();
+    assert!(released_bytes>=per_message);
+    rpc_id+=1;
+    let retained=agent.tool(rpc_id,"peerwork_inbox",json!({"scope":"team","view":"pending",
+        "after":gap["sequence"].as_u64().unwrap()-1,"limit":1,"max_bytes":65536}));
+    assert_eq!(retained["items"][0]["item"],gap);
+    let head=selected(&owner,"structure.records.read",&scope,json!({"entity_id":entity})).await["records"][0].clone();
+    assert_eq!(head["revision"],5);
+    assert_eq!(head["structure"]["challenge"],"The signed reviewer found a stale artifact mapping");
+    assert_eq!(selected(&owner,"structure.record.get",&scope,verdict).await["author_intent"],verdict_receipt);
+    let consumed=event_delivery().await;
+    assert!(consumed["recipients"][0]["application_consumed_at"].is_number());
+    let prior_frontier=directory().await["next_sequence"].as_u64().unwrap();
+    service.config(json!({"resident_worker":true})).await;
+    let resumed=wait_for_recovery("released capacity did not admit a deferred delivery",Duration::from_secs(10),||async{
+        let current=directory().await;
+        (current["next_sequence"].as_u64().unwrap()>prior_frontier).then_some(current)
+    }).await;
+    eprintln!("RESTART_CORRECTION_TEST {}",json!({"offline_and_recovery_ms":interrupted.elapsed().as_millis(),
+        "restart_to_first_effect_ms":first_effect,"full":full["capacity"],"post_consume":released,
+        "bytes_released":released_bytes,"refilled_sequence":resumed["next_sequence"],"gap_sequence":gap["sequence"],"correction_sequence":correction_item["sequence"]}));
+    agent.finish();
+    let stop=Command::new(&installed).args(["runtime","admin",restarted["admin_endpoint"].as_str().unwrap(),"stop"]).output().unwrap();
+    assert!(stop.status.success());
+    runtime.finish();
+    owner.close().await.unwrap();
+    reviewer.close().await.unwrap();
+    validator.close().await.unwrap();
 }

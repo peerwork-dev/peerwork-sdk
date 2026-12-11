@@ -843,7 +843,7 @@ impl AgentTools {
             "mailbox_id":scope.mailbox_id,"observed_at":mailbox["server_time"],
             "state":mailbox["state"],"next_sequence":mailbox["next_sequence"],"capacity":mailbox["capacity"],
         },"operations":{"items":unresolved,"next_after":reply["next_after"],"protocol":protocol},
-        "thread_observations":thread_observations,"business_obligations":"READ_SELECTED_PROTOCOL_OBJECT"}))
+        "thread_observations":thread_observations}))
     }
 
     async fn read(&self, action: &str, scope: Scope, body: Value) -> Result<Value> {
@@ -1072,6 +1072,12 @@ impl AgentTools {
                     }
                 }
                 if let Some(mut summary) = recovery {
+                    let candidates = value["items"].as_array().into_iter().flatten()
+                        .filter(|item| item["state"] == "PENDING" && item["message"]["assurance"] == "SERVICE_ATTESTED_EVENT"
+                            && item["message"]["event"]["record_refs"].as_array().is_some_and(|references| !references.is_empty()))
+                        .map(|item| item["item"].clone()).collect::<Vec<_>>();
+                    summary["business_obligations"] = json!({"coverage":"RETURNED_INBOX_PAGE","pending_record_updates":candidates,
+                        "resolution":"READ_EXACT_RECORD_AND_CURRENT_HEAD"});
                     summary["inbox"] = value;
                     return Ok(summary);
                 }

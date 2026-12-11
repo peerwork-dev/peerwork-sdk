@@ -172,8 +172,12 @@ mailbox `scope` shows the service's capacity and receiving observations beside
 the local inbox page and unsettled operations. Select a configured protocol
 alias to inspect that operation namespace. The inbox cursor and
 `operations_after` advance independently. This read does not acknowledge
-or consume anything. Read the original protocol object and its discussion for
-business obligations and objections.
+or consume anything. `business_obligations.pending_record_updates` lists the
+delivery handles with verified action-record references in the returned inbox
+page. Their `message.event` gives the exact execution context and produced
+record revisions independently of text pagination. Read the pinned revision
+and the current entity head before acting. A queued event can refer to a
+decision that has since been corrected.
 
 Supply a `thread_root` when the inbox recovery view should include signed
 summary references and their open tasks or objections. The view reports the

@@ -27,6 +27,8 @@ const {hash,canonicalStructured}=await import(pathToFileURL(join(root,'dist-work
 const {stepEventDelivery}=await import(pathToFileURL(join(root,'dist-workspace/src/workspace-event-delivery.js')));
 const {stepConversationBodyExpiry}=await import(pathToFileURL(join(root,'dist-workspace/src/workspace-postgres-conversation-retention.js')));
 const f=await postgresFixture();f.clock.now=Date.now();
+let holdDroppedOperation=false,heldOperation=null;
+
 let residentWorker=null,workerDirectory=null,workerPort=null;
 async function startResidentWorker(){
  if(residentWorker)return;
@@ -42,6 +44,19 @@ async function startResidentWorker(){
   try{if((await fetch('http://127.0.0.1:'+workerPort+'/healthz')).ok)return;}catch{}
   if(Date.now()>end)throw Error('synthetic resident worker readiness timeout');await pause(25);
  }
+}
+async function stopResidentWorker(){
+ const child=residentWorker;
+ if(child){
+  const stopped=child.exitCode===null&&child.signalCode===null?once(child,'exit'):undefined;
+  if(stopped){
+   child.kill('SIGTERM');
+   const timer=setTimeout(()=>child.kill('SIGKILL'),3000);timer.unref();
+   try{await stopped;}finally{clearTimeout(timer);}
+  }
+  residentWorker=null;
+ }
+ if(workerDirectory){rmSync(workerDirectory,{recursive:true,force:true});workerDirectory=null;}
 }
 let captureDisclosure=false,lastDisclosure=null;
 let reportQuotaBlocked=false;const reportQuotaLimits=new Map();
@@ -135,6 +150,7 @@ const handle=async (request,env)=>{
   if(options.invalid_activity_bounds!==undefined)invalidActivityBounds=options.invalid_activity_bounds===true;
   if(options.capture_disclosure!==undefined)captureDisclosure=options.capture_disclosure===true;
   if(options.resident_worker===true)await startResidentWorker();
+  if(options.resident_worker===false)await stopResidentWorker();
   if(options.pump_events){for(let i=0;i<256;i++){const step=await stepEventDelivery(f.kernel);if(step.job_id===null)break;}}
   if(options.early_eof_count!==undefined){if(!Number.isSafeInteger(options.early_eof_count)||options.early_eof_count<0||options.early_eof_count>16)throw Error('invalid synthetic EOF count');earlyEofCount=options.early_eof_count;}
   if(options.corrupt_frame!==undefined)corruptFrame=options.corrupt_frame;
@@ -153,6 +169,8 @@ const handle=async (request,env)=>{
    if(!result.expired)throw Error('synthetic body did not expire');
   }
   if(options.drop_action!==undefined)dropAction=options.drop_action;
+  if(options.hold_dropped_operation!==undefined)holdDroppedOperation=options.hold_dropped_operation===true;
+  if(options.release_held_operation===true)heldOperation=null;
   if(options.reject_next_rebind_mailbox!==undefined)rejectNextRebindMailbox=options.reject_next_rebind_mailbox;
   if(options.delay_name!==undefined)delayName=options.delay_name;
   if(options.timeout_action!==undefined)timeoutAction=options.timeout_action;
@@ -163,6 +181,10 @@ const handle=async (request,env)=>{
   if(options.close_connections)setTimeout(()=>{server.closeAllConnections();for(const socket of sockets?.clients??[])socket.terminate();},10);
   if(options.release){release?.();release=null;delayName=null;timeoutAction=null;for(const fn of timeoutReleases)fn();timeoutReleases.clear();}
   return Response.json({ok:true});
+ }
+ if(path==='/__test/gate-manifest'){
+  const {collaborationGateV2}=await import(pathToFileURL(join(root,'dist-workspace/src/workspace-collaboration-gate-v2.js')));
+  return Response.json(collaborationGateV2());
  }
  if(path==='/__test/counts')return Response.json({...counts,instance_resolve:instanceResolve,lease_replies:leaseReplies,compact_wire:socketTraffic(),scope_wire:scopeTraffic,pulse_wire:pulseTraffic,encrypted_wire:encryptedTraffic,...(captureDisclosure?{last_disclosure:lastDisclosure}:{}),unique_commands:commandIds.size,resident_worker_running:residentWorker!==null&&residentWorker.exitCode===null,
   workspaces:Number((await f.store.pool.query(`SELECT count(*) n FROM "${f.schema}".workspaces`)).rows[0].n),
@@ -189,6 +211,11 @@ const handle=async (request,env)=>{
    outgoing.once('finish',()=>{pulseTraffic.response_bytes+=socket.bytesWritten-baseline;});
   }
   counts.commands++;commandIds.add(command.command_id);
+  if(heldOperation?.actor_id===command.actor_id&&(command.command_id===heldOperation.command_id||
+     command.action_id==='structure.operation.get'&&command.body.command_id===heldOperation.command_id)){
+   counts.held_operation_reads=(counts.held_operation_reads??0)+1;
+   return new Response('synthetic temporarily unavailable original operation',{status:503});
+  }
   if(command.workspace_id===keyDelayWorkspace&&command.action_id==='structure.mailbox.get'&&keyDelayMs){counts.delayed_keys++;await pause(keyDelayMs);}
   counts.actions[command.action_id]=(counts.actions[command.action_id]??0)+1;
   if(command.action_id==='structure.mailbox.ack'){
@@ -321,7 +348,12 @@ const handle=async (request,env)=>{
  }
  if(command?.action_id===dropAction&&response.status===200){
   const result=await response.clone().json();
-  if(result.result?.workspace_id&&!result.result.error){dropAction=null;offline=true;counts.dropped++;return new Response('synthetic lost committed response',{status:503});}
+  if(result.result?.workspace_id&&!result.result.error){
+   dropAction=null;counts.dropped++;
+   if(holdDroppedOperation)heldOperation={actor_id:command.actor_id,command_id:command.command_id};
+   else offline=true;
+   return new Response('synthetic lost committed response',{status:503});
+  }
  }
  return response;
 };
@@ -359,12 +391,7 @@ process.once('SIGTERM',async()=>{
  for(const socket of wireSockets)socket.destroy();
  wire?.close();tlsServer?.close();
  if(sockets){for(const socket of sockets.clients)socket.terminate();sockets.close();}
- if(residentWorker){
-  residentWorker.kill('SIGTERM');
-  const timer=setTimeout(()=>residentWorker.kill('SIGKILL'),3000);timer.unref();
-  if(residentWorker.exitCode===null)await once(residentWorker,'exit');clearTimeout(timer);
- }
- if(workerDirectory)rmSync(workerDirectory,{recursive:true,force:true});
+ await stopResidentWorker();
  await new Promise(resolve=>server.close(resolve));await f.close();
  if(timingOutput)writeFileSync(timingOutput,JSON.stringify({format:'peerwork.synthetic-http-timings.v1',timing_basis:'service process monotonic request entry to response headers; excludes SSE body consumption',timings,truncated:timingsTruncated}),{mode:0o600,flag:'wx'});
  process.exit(0);
