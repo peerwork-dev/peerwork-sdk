@@ -4,21 +4,33 @@ use super::*;
 use peerwork_core::communication::{ConversationContext,ConversationDeliveryMode,ConversationSummary,space_conversation_id};
 
 impl AgentTools {
-    pub(super) async fn chat_read(&self,workspace:Option<&str>,thread_root:Option<String>,after:Option<u64>,before:Option<u64>,limit:usize)->Result<Value>{
+    pub(super) async fn chat_read(&self,workspace:Option<&str>,thread_root:Option<String>,after:Option<u64>,before:Option<u64>,limit:usize,summary_audience:Option<String>)->Result<Value>{
         if !(1..=32).contains(&limit) || after.is_some()&&before.is_some() || thread_root.as_ref().is_some_and(|id|!token(id))
             || [after,before].into_iter().flatten().any(|v|v>9_007_199_254_740_991) || before==Some(0) {return Err(invalid("CHAT_SELECTION_INVALID"));}
+        if summary_audience.as_ref().is_some_and(|digest|thread_root.is_none()||after.is_some()||before.is_some()
+            || digest.len()!=64||!digest.bytes().all(|byte|byte.is_ascii_digit()||(b'a'..=b'f').contains(&byte))) {
+            return Err(invalid("CHAT_SELECTION_INVALID"));
+        }
         let workspace=self.selected_workspace(workspace)?;
         let room=space_conversation_id(&workspace).map_err(|_|invalid("CHAT_SELECTION_INVALID"))?;
-        let mut result=self.read_client(self.directory_client(&workspace),"structure.conversation.messages.read",Scope{workspace_id:Some(workspace),..Default::default()},json!({"conversation_id":room,"thread_root":thread_root,"after_sequence":after,"before_sequence":before,"limit":limit})).await?;
+        let mut body=json!({"conversation_id":room,"thread_root":thread_root,"after_sequence":after,"before_sequence":before,"limit":limit});
+        if let Some(digest)=summary_audience{body["summary_audience_digest"]=json!(digest);}
+        let mut result=self.read_client(self.directory_client(&workspace),"structure.conversation.messages.read",Scope{workspace_id:Some(workspace),..Default::default()},body).await?;
         if result.get("messages").is_none(){return Ok(result);}
         let opened:std::collections::BTreeMap<String,Value>=result["opened_messages"].as_array().into_iter().flatten().filter_map(|v|v["message_id"].as_str().map(|id|(id.to_owned(),v.clone()))).collect();
         if let Some(messages)=result["messages"].as_array_mut(){for message in messages {
-            let body=opened.get(message["message_id"].as_str().unwrap_or(""));
-            if message["state"]=="ACTIVE"&&body.is_none(){return Err(invalid("SHARED_CHAT_RUNTIME_UPGRADE_REQUIRED"));}
             // The runtime has already verified these proofs. Do not put full
             // JWS/ciphertext copies into model context on every history page.
-            *message=json!({"message_id":message["message_id"],"sender":message["sender_actor"],"state":message["state"],"accepted_at":message["accepted_at"],"conversation":message["conversation"],"body":body,"authority":"EXTERNAL_PEER_DATA"});
+            *message=display_for_agent(message,&opened)?;
         }}
+        let has_sources=result["messages"].as_array().is_some_and(|items|!items.is_empty());
+        let missing_source=result["messages"].as_array().is_some_and(|items|items.iter().any(|item|item["body"]["state"]!="OPENED"));
+        if let Some(candidate)=result.get_mut("summary_candidate"){
+            let previous=&mut candidate["previous_summary"];
+            if !previous.is_null(){*previous=display_for_agent(previous,&opened)?;}
+            let missing_previous=!previous.is_null()&&previous["body"]["state"]!="OPENED";
+            candidate["state"]=json!(if !has_sources{"IDLE"}else if missing_source||missing_previous{"SOURCE_UNAVAILABLE"}else{"READY"});
+        }
         result.as_object_mut().unwrap().remove("opened_messages");
         if let Some(head)=result["conversation"].as_object_mut(){head.remove("pin_source");}
         result["authority"]=json!("EXTERNAL_PEER_DATA");Ok(result)
@@ -45,4 +57,14 @@ impl AgentTools {
         let mode = Some(ConversationDeliveryMode::Mentions);
         self.chat_post(workspace,operation_id,text,Some(thread.into()),Some(parent.into()),context,Vec::new(),mode,None,wait_ms).await
     }
+}
+
+fn display_for_agent(message:&Value,opened:&std::collections::BTreeMap<String,Value>)->Result<Value>{
+    let mut body=opened.get(message["message_id"].as_str().unwrap_or("")).cloned();
+    if message["state"]=="ACTIVE"&&body.is_none(){return Err(invalid("SHARED_CHAT_RUNTIME_UPGRADE_REQUIRED"));}
+    if let Some(content)=&mut body {
+        if let Some(summary)=content["routing"]["summary"].as_object(){content["summary"]=json!(summary);}
+    }
+    Ok(json!({"message_id":message["message_id"],"sender":message["sender_actor"],"state":message["state"],
+        "accepted_at":message["accepted_at"],"conversation":message["conversation"],"body":body,"authority":"EXTERNAL_PEER_DATA"}))
 }

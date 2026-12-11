@@ -87,7 +87,12 @@ impl KernelClient {
         let proofs=AuthorProofContext::from_container(&data).map_err(|_|KernelClientError::InvalidResult)?;
         let messages=if action=="structure.message.get"{vec![data.get("message").ok_or(KernelClientError::InvalidResult)?]}
             else if action=="structure.conversation.get" {data.get("conversation").and_then(|v|v.get("pin_message")).filter(|v|v.get("state").and_then(WireValue::as_string).as_deref()==Some("ACTIVE")).into_iter().collect()}
-            else if action=="structure.conversation.messages.read" {let Some(WireValue::Array(items))=data.get("messages") else{return Err(KernelClientError::InvalidResult);};if items.len()>32{return Err(KernelClientError::InvalidResult);}items.iter().filter(|v|v.get("state").and_then(WireValue::as_string).as_deref()==Some("ACTIVE")).collect()}
+            else if action=="structure.conversation.messages.read" {
+                let Some(WireValue::Array(items))=data.get("messages") else{return Err(KernelClientError::InvalidResult);};
+                if items.len()>32{return Err(KernelClientError::InvalidResult);}
+                let previous=data.get("summary_candidate").and_then(|selection|selection.get("previous_summary"));
+                items.iter().chain(previous).filter(|v|v.get("state").and_then(WireValue::as_string).as_deref()==Some("ACTIVE")).collect()
+            }
             else{let Some(WireValue::Array(items))=data.get("items")else{return Err(KernelClientError::InvalidResult);};if items.len()>32{return Err(KernelClientError::InvalidResult);}items.iter().filter_map(|v|v.get("message")).collect()};
         let path=self.content_key_store_path();
         let keys=if path.is_file(){Some(StructureContentKeys::open(&path,self.content_config()))}else{None};
@@ -96,7 +101,7 @@ impl KernelClient {
             // Original source/recipient bindings were checked by receipt_wire.
             let author=verify_structure_author_intent_with_proofs(&required_text(message,"author_intent")?,self.discovery.audience_utf16(),proofs.as_ref()).map_err(|_|KernelClientError::InvalidResult)?;
             let (context,content)=peerwork_core::communication::authored_native_message_content(&author).map_err(|_|KernelClientError::InvalidResult)?;
-            let routing=match context {peerwork_core::communication::NativeMessageContext::Conversation(v)=>Some(serde_json::json!({"message_kind":"SPACE_CONVERSATION","sender":v.actor_id,"workspace_id":v.workspace_id,"conversation_id":v.conversation_id,"reply_to":v.reply_to,"context":v.context,"mentions":v.mentions})),_=>None};
+            let routing=match context {peerwork_core::communication::NativeMessageContext::Conversation(v)=>Some(serde_json::json!({"message_kind":"SPACE_CONVERSATION","sender":v.actor_id,"workspace_id":v.workspace_id,"conversation_id":v.conversation_id,"reply_to":v.reply_to,"context":v.context,"mentions":v.mentions,"delivery_mode":v.delivery_mode,"summary":v.summary})),_=>None};
             let mut body=OpenedMessageBody{message_id:required_text(message,"message_id")?,source_command_id:author.command_id().into(),key_id:None,state:"SOURCE_REFERENCE",text:None,assurance:None,routing};
             if let peerwork_core::communication::MessageContent::WorkspaceE2ee{body:sealed}=content {
                 body.key_id=Some(sealed.key_id);

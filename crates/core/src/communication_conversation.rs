@@ -333,6 +333,29 @@ pub(super) fn verify_read_with_proofs(result:&WireValue,command:&WireValue,prepa
             if text(head,"conversation_id")?!=text(body,"conversation_id")? || text(head,"conversation_id")?!=space_conversation_id(workspace)? || text(head,"workspace_id")?!=workspace || text(head,"message_format")?!=FORMAT {return Err(CommunicationError);}
             let frontier=number(head,"sequence")?;let messages=array(result,"messages",32)?;let limit=body.get("limit").map(|_|number(body,"limit")).transpose()?.unwrap_or(20);
             if messages.len() as u64>limit {return Err(CommunicationError);}
+            let requested_audience=body.get("summary_audience_digest").map(|_|text(body,"summary_audience_digest")).transpose()?;
+            if let Some(selected_audience)=requested_audience.as_deref() {
+                let candidate=result.get("summary_candidate").ok_or(CommunicationError)?;
+                exact(candidate,&["thread_root","audience_digest","previous_summary","previous_summary_id","covered_message_ids"])?;
+                let thread=token_field(body,"thread_root")?;
+                if !digest(selected_audience)||text(candidate,"audience_digest")?!=selected_audience||text(candidate,"thread_root")?!=thread
+                    || result.get("next_after_sequence")!=Some(&WireValue::Null)||result.get("next_before_sequence")!=Some(&WireValue::Null) {return Err(CommunicationError);}
+                let previous=candidate.get("previous_summary").ok_or(CommunicationError)?;
+                if previous==&WireValue::Null {
+                    if candidate.get("previous_summary_id")!=Some(&WireValue::Null){return Err(CommunicationError);}
+                }else{
+                    let metadata=previous.get("conversation").ok_or(CommunicationError)?;
+                    if text(metadata,"thread_root")?!=thread||text(metadata,"audience_digest")?!=selected_audience||number(metadata,"sequence")?>frontier
+                        || !same(previous.get("message_id"),candidate.get("previous_summary_id"))? {return Err(CommunicationError);}
+                    if text(previous,"state")?=="ACTIVE" {
+                        if verify_conversation_message_with_proofs(previous,prepared.audience_utf16(),workspace,key,proofs)?.context().summary.is_none(){return Err(CommunicationError);}
+                    }else{verify_message_snapshot(previous,prepared.audience_utf16(),workspace,key,proofs)?;}
+                }
+                let ids=array(candidate,"covered_message_ids",32)?;
+                if ids.len()!=messages.len()||ids.iter().zip(messages).any(|(id,message)|message.get("message_id")!=Some(id)||candidate.get("previous_summary_id")==Some(id)){
+                    return Err(CommunicationError);
+                }
+            }else if result.get("summary_candidate").is_some(){return Err(CommunicationError);}
             let mut previous=0;
             for message in messages {
                 let meta=message.get("conversation").ok_or(CommunicationError)?;metadata(meta,workspace)?;let sequence=number(meta,"sequence")?;
@@ -340,6 +363,13 @@ pub(super) fn verify_read_with_proofs(result:&WireValue,command:&WireValue,prepa
                     || body.get("before_sequence").filter(|v|!matches!(v,WireValue::Null)).is_some_and(|_|number(body,"before_sequence").is_ok_and(|n|sequence>=n))
                     || optional_token(body,"thread_root")?.is_some_and(|t|meta.get("thread_root").and_then(WireValue::as_string).as_deref()!=Some(t.as_str())) {return Err(CommunicationError);}
                 previous=sequence;
+                if let Some(audience)=requested_audience.as_deref(){
+                    if text(meta,"audience_digest")?!=audience{return Err(CommunicationError);}
+                    if text(message,"state")?=="ACTIVE" {
+                        if verify_conversation_message_with_proofs(message,prepared.audience_utf16(),workspace,key,proofs)?.context().summary.is_some(){return Err(CommunicationError);}
+                        continue;
+                    }
+                }
                 verify_message_snapshot(message,prepared.audience_utf16(),workspace,key,proofs)?;
             }
             flag(result,"more")?;

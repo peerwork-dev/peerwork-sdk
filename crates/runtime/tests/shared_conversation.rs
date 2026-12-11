@@ -298,6 +298,27 @@ async fn shared_conversation_native_watch_mcp_reply_and_original_journal_recover
         let post=json!({"workspace":"team","operation_id":"installed-room-post","text":"Installed MCP shared update","wait_ms":5000});let accepted=mcp.tool(4,"peerwork_post",post.clone());assert_eq!(accepted["state"],"ACCEPTED");mcp.finish();
         let before=service.counts().await;mcp=start_mcp();let again=mcp.tool(2,"peerwork_post",post);assert_eq!(again["state"],"ACCEPTED");assert_eq!(service.counts().await["commands"],before["commands"],"restarting MCP must retain the original accepted intent");
         let history=restored.request(Invoke::new("installed-group-history","structure.conversation.messages.read",scope.clone(),json!({"conversation_id":room,"limit":8}))).await.unwrap();assert_eq!(history["result"]["structure"]["messages"].as_array().unwrap().len(),4);assert_eq!(history["result"]["opened_messages"].as_array().unwrap().last().unwrap()["text"],"Installed MCP shared update");mcp.finish();
+        if let Ok(summary_loop)=std::env::var("PEERWORK_TEST_SUMMARY_LOOP") {
+            let source=history["result"]["structure"]["messages"].as_array().unwrap().last().unwrap();
+            let program=worker_root.path().join("summarizer.mjs");
+            std::fs::write(&program,r#"import {readFileSync} from 'node:fs';
+const input=JSON.parse(readFileSync(0,'utf8'));
+if(input.format!=='peerwork.summary-input.v1'||input.messages.length!==1)process.exit(1);
+process.stdout.write(JSON.stringify({text:'Synthetic installed summary',open_items:[{kind:'TODO',message_id:input.messages[0].message_id}]}));"#).unwrap();
+            let node=std::env::var("PEERWORK_TEST_NODE").unwrap();
+            let loop_config=worker_root.path().join("summary-loop.json");
+            private_json(&loop_config,json!({"peerwork":cli,"profile":profile,"journal":worker_root.path().join("summary-loop.sqlite"),"summarizer":[node,program],
+                "targets":[{"workspace":"team","thread_root":source["conversation"]["thread_root"],
+                    "audience_digest":source["conversation"]["audience_digest"]}]}));
+            let check=||{
+                let out=Command::new(&node).arg(&summary_loop).arg(&loop_config).arg("--once").output().unwrap();
+                assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
+                serde_json::from_slice::<Value>(&out.stdout).unwrap()
+            };
+            assert_eq!(check()["state"],"ACCEPTED");
+            assert_eq!(check()["state"],"IDLE");
+            eprintln!("INSTALLED_SUMMARY_LOOP_ADVANCED_ONCE_PASS");
+        }
         let stop=Command::new(&cli).args(["runtime","admin",ready["admin_endpoint"].as_str().unwrap(),"stop"]).output().unwrap();assert!(stop.status.success(),"{}",String::from_utf8_lossy(&stop.stdout));runtime.finish();
         eprintln!("INSTALLED_STDIO_MCP_GROUP_AND_SAME_INTENT_RESTART_PASS");
         if let Ok(adapter_path)=std::env::var("PEERWORK_CODEX_CONTROL_CONFIG") {
@@ -329,6 +350,32 @@ async fn shared_conversation_native_watch_mcp_reply_and_original_journal_recover
             eprintln!("INSTALLED_SHARED_ROOM_OFFICIAL_CODEX_HOST_ACCEPTED_PASS");
         }
     }
+    let mut source=Invoke::new("summary-original","structure.conversation.post",scope.clone(),json!({
+        "conversation_id":room,"audience":"SPACE_MEMBERS","thread_root":null,"reply_to":null,"context":null,
+        "delivery_mode":"MENTIONS","mentions":[],"content":{"mode":"WORKSPACE_E2EE"}}));
+    source.plaintext_message=Some("The artifact has an unresolved objection.".into());
+    let original=structure(&restored.invoke(source,Duration::from_secs(5)).await.unwrap());
+    let thread=original["conversation"]["thread_root"].clone();
+    let audience=original["conversation"]["audience_digest"].clone();
+    let mut selection=AgentSelection::for_client(&restored);
+    selection.workspaces.insert("team".into(),workspace.clone());
+    let tools=AgentTools::from_client(restored.clone(),selection).unwrap();
+    let candidate_args=json!({"workspace":"team","thread_root":thread,"summary_audience_digest":audience,"limit":8});
+    let candidate=tools.call(AgentRequest::parse("chat",candidate_args.clone()).unwrap()).await.unwrap();
+    assert_eq!(candidate["summary_candidate"]["state"],"READY");
+    assert_eq!(candidate["summary_candidate"]["covered_message_ids"],json!([original["message_id"]]));
+    assert_eq!(candidate["messages"][0]["body"]["text"],"The artifact has an unresolved objection.");
+    assert!(!candidate.to_string().contains("author_intent"));
+    let authored=tools.call(AgentRequest::parse("post",json!({"workspace":"team","operation_id":"signed-summary",
+        "thread_root":thread,"text":"Review remains open.","wait_ms":5000,
+        "summary":{"audience_digest":audience,"previous_summary_id":null,
+            "covered_message_ids":[original["message_id"]],"open_items":[{"kind":"OBJECTION","message_id":original["message_id"]}]}})).unwrap()).await.unwrap();
+    assert_eq!(authored["state"],"ACCEPTED");
+    let idle=tools.call(AgentRequest::parse("chat",candidate_args).unwrap()).await.unwrap();
+    assert_eq!(idle["summary_candidate"]["state"],"IDLE");
+    assert_eq!(idle["summary_candidate"]["previous_summary"]["body"]["summary"]["open_items"][0]["kind"],"OBJECTION");
+    assert!(!idle.to_string().contains("ciphertext"));
+    drop(tools);
     restored.close().await.unwrap();
 }
 

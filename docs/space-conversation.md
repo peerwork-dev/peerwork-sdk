@@ -181,3 +181,10 @@ ordered `covered_message_ids`, and `open_items` containing exact message IDs
 and a `TODO` or `OBJECTION` kind. The authorized audience reads the encrypted
 summary on demand. A conflicting writer returns `CONVERSATION_SUMMARY_STALE`.
 The summary and its selected originals have separate author proofs.
+
+Use `peerwork_chat` with `thread_root`, `summary_audience_digest`, and a bounded
+`limit` to obtain the next coverage and the preceding summary. `READY` means
+the runtime opened every source and the preceding summary when one exists.
+`IDLE` means the audience has no new range, and `SOURCE_UNAVAILABLE` means a
+required source body could not be opened. The next read follows the latest
+accepted coverage.
