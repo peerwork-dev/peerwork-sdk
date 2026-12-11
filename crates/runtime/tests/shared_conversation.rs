@@ -824,7 +824,7 @@ async fn installed_host_recovers_original_verdict_and_handles_signed_correction_
         json!({"artifact_digest":artifact_digest,"authors":[owner.actor_id()],"evidence_digest":evidence}),vec![]).await,1);
     let original=produced(gate_action(&owner,&scope,"restart-intake","gate.seal_and_intake",
         json!({"source":source,"artifact_digest":artifact_digest,"reviewer":reviewer.actor_id(),
-            "arbiter":actor,"review_ms":15_000}),vec![source.clone()]).await,1);
+            "arbiter":actor,"review_ms":45_000}),vec![source.clone()]).await,1);
     let case=selected(&owner,"structure.record.get",&scope,original.clone()).await;
     assert_eq!(case["structure"]["source_ref"],source);
     let entity=case["entity_id"].clone();
@@ -833,6 +833,12 @@ async fn installed_host_recovers_original_verdict_and_handles_signed_correction_
             "evidence_digest":evidence}),vec![original.clone()]).await,1);
     let prior=produced(gate_action(&reviewer,&scope,"restart-review","gate.review",
         json!({"case":original,"verification":checked}),vec![original,checked]).await,2);
+
+    // Expire the signed review window before timing or starting the resident receiver.
+    let review_deadline=case["structure"]["review_deadline"].as_u64().unwrap();
+    let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+    let remaining=Duration::from_millis(review_deadline).saturating_sub(now);
+    tokio::time::sleep(remaining+Duration::from_millis(1)).await;
 
     service.config(json!({"resident_worker":true})).await;
     let host=DeliveryHost::start();
