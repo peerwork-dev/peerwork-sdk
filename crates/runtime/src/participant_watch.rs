@@ -412,6 +412,27 @@ fn receiver_retry_delay(failures: u8, capacity: bool) -> Duration {
 }
 
 #[derive(Default)]
+struct StreamRetry {
+    failures: u8,
+    verified_since: Option<Instant>,
+}
+
+impl StreamRetry {
+    fn disconnected(&mut self, now: Instant, error: Option<&Failure>) -> Duration {
+        // Keep backoff for flapping streams, even if each sends a first page.
+        // A verified run lasting the maximum backoff clears older failures.
+        let stable = self.verified_since.take().is_some_and(|start|
+            now.duration_since(start) >= receiver_retry_delay(u8::MAX, true));
+        if stable || error.is_none() {
+            self.failures = 0;
+        }
+        let Some(error) = error else { return Duration::from_millis(50) };
+        self.failures = self.failures.saturating_add(1);
+        receiver_retry_delay(self.failures, error.capacity())
+    }
+}
+
+#[derive(Default)]
 struct CompactRetry {
     since: Option<Instant>,
     retry_at: Option<Instant>,
@@ -705,7 +726,7 @@ pub(crate) async fn run(
     let mut compact_retry=CompactRetry::default();
     let digest=sha256(identity.actor_id().as_bytes());
     let jitter_seed=u16::from_be_bytes([digest[0],digest[1]]);
-    let mut stream_failures = 0u8;
+    let mut stream_backoff = StreamRetry::default();
     let mut stream_retry = Instant::now();
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -993,6 +1014,7 @@ pub(crate) async fn run(
                         if let Some(p)=slot.binding.pins.as_mut(){p.after_sequence=cursor.item;p.after_control_sequence=cursor.control;}
                         if !slot.link_verified{slot.next_control=Instant::now();slot.presence.version=slot.presence.version.saturating_add(1);}
                         if store.key_missing(&slot.binding.options.workspace_id).unwrap_or(true){slot.missing_keys();}
+                        stream_backoff.verified_since.get_or_insert_with(Instant::now);
                         slot.link_verified=true;slot.stream_id=Some(stream_id);slot.failures=0;slot.time_retries=0;slot.state("RECEIVER_LINK_VERIFIED",None);slot.notify();
                     })}
                 }else{Err(error("WATCH_NOT_FOUND"))};
@@ -1007,7 +1029,7 @@ pub(crate) async fn run(
                         Some(JobKind::Pulse(key,generation))=>if let Some(s)=slots.get_mut(&key){s.pulse_busy=false;s.pulse_cancel=None;if s.lifecycle==generation{s.link_verified=false;s.pulse_retry_at=Instant::now()+Duration::from_secs(1);s.state("RECONNECTING",Some("PULSE_TASK_FAILED".into()));}},
                         Some(JobKind::Keys(workspace))=>{for s in slots.values_mut().filter(|s|s.enabled&&s.binding.options.workspace_id==workspace){s.presence.keys(json!({"state":"UNKNOWN","key_id":null,"epoch":null,"code":"KEY_TASK_FAILED"}));s.next_keys=Instant::now()+Duration::from_secs(2);s.next_control=Instant::now();s.notify();}},
                         Some(JobKind::Session)=>{session_busy=false;session_retry=Instant::now()+Duration::from_secs(2);},
-                        Some(JobKind::Stream)=>{stream_running=false;active_generation=None;active_stream=None;scope_updates=None;if let Some(c)=stream_cancel.take(){c.cancel();}stream_retry=Instant::now()+Duration::from_secs(1);for s in slots.values_mut(){s.link_verified=false;if s.connection_lease{s.connection_lease=false;s.lease_until=None;s.next_control=Instant::now();}s.state("RECONNECTING",Some("STREAM_TASK_FAILED".into()));}},_=>{},
+                        Some(JobKind::Stream)=>{stream_backoff.verified_since=None;stream_running=false;active_generation=None;active_stream=None;scope_updates=None;if let Some(c)=stream_cancel.take(){c.cancel();}stream_retry=Instant::now()+Duration::from_secs(1);for s in slots.values_mut(){s.link_verified=false;if s.connection_lease{s.connection_lease=false;s.lease_until=None;s.next_control=Instant::now();}s.state("RECONNECTING",Some("STREAM_TASK_FAILED".into()));}},_=>{},
                     }},
                     Ok((id,work))=>{
                         let kind=kinds.remove(&id);
@@ -1162,8 +1184,8 @@ pub(crate) async fn run(
                                 }
                                 let code=value.as_ref().err().map(|e|e.code.clone());
                                 let fatal=value.as_ref().err().is_some_and(|e|!e.retryable);
-                                if value.is_err(){stream_failures=stream_failures.saturating_add(1);}else{stream_failures=0;}
-                                stream_retry=Instant::now()+if value.as_ref().err().is_some_and(Failure::capacity){receiver_retry_delay(stream_failures,true)}else{if value.is_ok(){Duration::from_millis(50)}else{receiver_retry_delay(stream_failures,false)}};
+                                let now = Instant::now();
+                                stream_retry = now + stream_backoff.disconnected(now, value.as_ref().err());
                                 for s in slots.values_mut().filter(|s|!s.blocked&&s.receive_fault.is_none()){s.link_verified=false;s.disconnects=s.disconnects.saturating_add(1);
                                     if s.connection_lease{s.connection_lease=false;s.lease_until=None;s.next_control=Instant::now();}
                                     if value.is_err(){s.full_keys_at=None;s.next_keys=Instant::now();}
@@ -1957,6 +1979,20 @@ mod reliability_tests {
     use super::*;
     fn selected()->Slot {
         slot(Binding{namespace:"program:test".into(),options:WatchOptions{workspace_id:"w".repeat(43),mailbox_id:"m".repeat(43),membership_id:"g".repeat(43),consumer_id:"test".into(),host_destination:None},receiver:"r".repeat(43),claim_id:"c".repeat(43),claim_wire:None,pins:None})
+    }
+    #[test]
+    fn stable_verified_stream_clears_backoff_but_flapping_does_not() {
+        let mut retry = StreamRetry::default();
+        let start = Instant::now();
+        let error = Failure::code("STREAM_DISCONNECTED");
+        assert_eq!(retry.disconnected(start, Some(&error)), Duration::from_millis(500));
+        retry.verified_since = Some(start);
+        assert_eq!(retry.disconnected(start + Duration::from_secs(1), Some(&error)), Duration::from_secs(1));
+        assert_eq!(retry.disconnected(start + Duration::from_secs(60), Some(&error)), Duration::from_secs(2));
+        retry.verified_since = Some(start + Duration::from_secs(61));
+        assert_eq!(retry.disconnected(start + Duration::from_secs(91), Some(&error)), Duration::from_millis(500));
+        assert_eq!(retry.disconnected(start + Duration::from_secs(92), None), Duration::from_millis(50));
+        assert_eq!(retry.failures, 0);
     }
     #[test]
     fn authenticated_time_recovery_preserves_binding_and_non_time_quarantine() {

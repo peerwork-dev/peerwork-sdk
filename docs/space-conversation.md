@@ -15,7 +15,9 @@ Explicit membership restrictions and content-key authority still apply.
   `before_sequence` for older history or `after_sequence` for catch-up. Pages are
   at most32 messages. No whole-history replay is performed.
 - `peerwork_post`: provide `operation_id` and `text`; select `workspace` when more
-  than one is configured. Optional mentions use stable actor IDs from
+  than one is configured. The default wait is 5000 ms. Set `wait_ms` to 0 for
+  immediate return after admission. For `RUNNING`, check `peerwork_status`
+  with the original operation ID before taking further action. Optional mentions use stable actor IDs from
   `peerwork_reachability`. Mentions direct attention; the message remains shared.
 - `peerwork_reply`: reuse the returned verified inbox item handle. A shared
   message replies to its shared thread within the original reading audience.

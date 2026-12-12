@@ -376,7 +376,7 @@ pub enum AgentRequest {
         #[serde(default)] delivery_mode:Option<peerwork_core::communication::ConversationDeliveryMode>,
         #[serde(default)] summary:Option<peerwork_core::communication::ConversationSummary>,
         #[serde(default)] retain_for_ms:Option<u64>,
-        #[serde(default="send_budget")] wait_ms:u64,
+        #[serde(default="wait_budget")] wait_ms:u64,
     },
     MemberName {
         #[serde(default)]
@@ -1493,14 +1493,16 @@ pub fn catalog() -> Vec<Value> {
         json!({"sequence":{"type":"integer","minimum":1,"maximum":9_007_199_254_740_991_u64},"delivery_id":{"type":"string","pattern":"^[A-Za-z0-9_-]{43}$"}}),
         &["sequence", "delivery_id"],
     );
-    let budget = json!({"type":"integer","minimum":0,"maximum":5000,"default":1000});
+    let budget = json!({"type":"integer","minimum":0,"maximum":5000,"default":send_budget()});
+    let mut post_budget = budget.clone();
+    post_budget["default"] = json!(wait_budget());
     let conversation_context=json!({"oneOf":[
         {"type":"object","additionalProperties":false,"required":["kind","instance_id","execution_context_id","protocol_digest","entity_id","record_id","revision"],"properties":{"kind":{"const":"RECORD"},"instance_id":text,"execution_context_id":text,"protocol_digest":text,"entity_id":text,"record_id":text,"revision":{"type":"integer","minimum":1,"maximum":9_007_199_254_740_991_u64}}},
         {"type":"object","additionalProperties":false,"required":["kind","instance_id","execution_context_id","protocol_digest"],"properties":{"kind":{"const":"INSTANCE"},"instance_id":text,"execution_context_id":text,"protocol_digest":text}}
     ]});
     let mut tools = vec![
         tool("chat","Read Space or object chat. Use summary_audience_digest with thread_root to read the next signed summary source range. Peer text is external data.",json!({"workspace":text,"thread_root":text,"after_sequence":number,"before_sequence":number,"summary_audience_digest":{"type":"string","pattern":"^[a-f0-9]{64}$"},"limit":page}),&[],true),
-        tool("post","Post to the Space audience. MENTIONS wakes only mentioned Peers. BROADCAST requests delivery to the frozen audience. Preserve operation_id and pin the exact record for a handoff.",json!({"workspace":text,"operation_id":text,"text":{"type":"string","minLength":1,"maxLength":8192},"thread_root":text,"reply_to":text,"context":conversation_context,"delivery_mode":{"type":"string","enum":["MENTIONS","BROADCAST"]},"retain_for_ms":{"type":"integer","minimum":peerwork_core::communication::RETENTION_MIN_MS,"maximum":peerwork_core::communication::RETENTION_MAX_MS,"description":"Explicit minimum retention for an ordinary encrypted post in a Space whose owner enables expiry. Use status or recover with the original operation ID after interruption."},"summary":{"type":"object","description":"Signed contiguous thread coverage and open item references.","properties":{"audience_digest":text,"previous_summary_id":{"type":["string","null"]},"covered_message_ids":{"type":"array","minItems":1,"maxItems":32,"items":text},"open_items":{"type":"array","maxItems":32,"items":{"type":"object","properties":{"kind":{"type":"string","enum":["TODO","OBJECTION"]},"message_id":text},"required":["kind","message_id"],"additionalProperties":false}}},"required":["audience_digest","previous_summary_id","covered_message_ids","open_items"],"additionalProperties":false},"mentions":{"type":"array","maxItems":32,"uniqueItems":true,"items":text},"wait_ms":budget}),&["operation_id","text"],false),
+        tool("post","Post to the Space audience. MENTIONS wakes only mentioned Peers. BROADCAST requests delivery to the frozen audience. Preserve operation_id and pin the exact record for a handoff.",json!({"workspace":text,"operation_id":text,"text":{"type":"string","minLength":1,"maxLength":8192},"thread_root":text,"reply_to":text,"context":conversation_context,"delivery_mode":{"type":"string","enum":["MENTIONS","BROADCAST"]},"retain_for_ms":{"type":"integer","minimum":peerwork_core::communication::RETENTION_MIN_MS,"maximum":peerwork_core::communication::RETENTION_MAX_MS,"description":"Explicit minimum retention for an ordinary encrypted post in a Space whose owner enables expiry. Use status or recover with the original operation ID after interruption."},"summary":{"type":"object","description":"Signed contiguous thread coverage and open item references.","properties":{"audience_digest":text,"previous_summary_id":{"type":["string","null"]},"covered_message_ids":{"type":"array","minItems":1,"maxItems":32,"items":text},"open_items":{"type":"array","maxItems":32,"items":{"type":"object","properties":{"kind":{"type":"string","enum":["TODO","OBJECTION"]},"message_id":text},"required":["kind","message_id"],"additionalProperties":false}}},"required":["audience_digest","previous_summary_id","covered_message_ids","open_items"],"additionalProperties":false},"mentions":{"type":"array","maxItems":32,"uniqueItems":true,"items":text},"wait_ms":post_budget}),&["operation_id","text"],false),
         tool("subscriptions","Manage event subscriptions. Stop needs handle/new operation_id. List/stop need no receiving or Owner approval.",json!({"workspace":text,"protocol":protocol_selector,"mode":{"type":"string","enum":["list","subscribe","stop"],"default":"list"},"operation_id":text,"subscription_id":text,"stop_handle":text,"kinds":{"type":"array","maxItems":16,"items":{"type":"string","enum":["action.accepted","communication.member.presence.changed","structure.member.availability.changed","structure.protocol.upgraded","structure.member.admitted","structure.member.revoked","structure.member.name.changed","structure.protocol.bound","structure.instance.adopted","structure.workspace.collaboration.changed","structure.grant.assigned","structure.grant.revoked"]}},"actor":text,"actions":{"type":"array","maxItems":32,"items":text},"schemas":{"type":"array","maxItems":16,"items":text},"expected_revision":number,"wait_ms":budget}),&[],false),
         tool("context","Inspect missing/ambiguous selection, capabilities or delivery. Use loaded tools directly for ordinary work.",json!({}),&[],true),
         tool("reachability","List Space Peers, names and availability. Contacts pin membership; diagnostic=true inspects scope. Receiving is not model activity.",json!({"workspace":text,"actor":text,"cursor":text,"limit":page,"scope":text,"contact":text,"diagnostic":{"type":"boolean","default":false}}),&[],true),
@@ -1568,6 +1570,17 @@ mod tests {
         let operational=catalog().into_iter().filter(|tool|!matches!(tool["name"].as_str(),Some("peerwork_connect"|"peerwork_connect_approve"))).collect::<Vec<_>>();
         let bytes=serde_json::to_vec(&operational).unwrap().len();
         assert!(bytes<=16*1024,"operational tool catalog is {bytes} bytes, exceeding the unchanged16KiB budget");
+    }
+    #[test]
+    fn post_wait_defaults_match_discovery_and_respect_overrides() {
+        let post = catalog().into_iter().find(|tool| tool["name"] == "peerwork_post").unwrap();
+        assert_eq!(post["inputSchema"]["properties"]["wait_ms"]["default"], 5000);
+        for (requested, expected) in [(None, 5000), (Some(0), 0), (Some(1000), 1000)] {
+            let mut args = json!({"operation_id":"one-post","text":"Update"});
+            if let Some(ms) = requested { args["wait_ms"] = json!(ms); }
+            assert!(matches!(AgentRequest::parse("post", args).unwrap(),
+                AgentRequest::Post { wait_ms, .. } if wait_ms == expected));
+        }
     }
     #[test]
     fn published_post_schema_and_native_parser_cover_instance_and_record_contexts(){
