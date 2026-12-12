@@ -159,7 +159,8 @@ async fn attached_mcp_observes_original_pending_id_without_installation_or_mailb
         assert_eq!(response["id"], id);
         if id == 1 {
             let tools = response["result"]["tools"].as_array().unwrap();
-            assert!(tools.iter().any(|t| t["name"] == "peerwork_send"));
+            assert!(tools.iter().any(|t| t["name"] == "peerwork_post"));
+            assert!(tools.iter().all(|t| t["name"] != "peerwork_send"));
             assert!(tools.iter().all(|t| t["name"] != "peerwork_connect" && t["name"] != "peerwork_connect_approve"));
         } else {
             assert_eq!(response["result"]["isError"], false, "{response}");
