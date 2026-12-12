@@ -151,6 +151,17 @@ async fn revision_conflict_is_verified_and_recovered_by_original_id() {
     let appended=accepted(reopened.execute_structure_intent(&identity,&authority,action.to_string().as_bytes(),&cancel).await.unwrap());
     assert_eq!(appended.outcome_state(),"ACCEPTED");
     assert_eq!(appended.produced_record_ids.len(),1);
+    let data:Value=serde_json::from_str(appended.structure_result_json.as_ref().unwrap()).unwrap();
+    assert_eq!(data["produced_records"][0]["record_id"],appended.produced_record_ids[0]);
+    assert_eq!(data["produced_records"][0]["schema"],"note");
+    for view in ["revision","summary"] {
+        let read=json!({"action":"structure.instance.get","workspace_id":workspace,
+            "instance_id":adopted.instance_id,"protocol_digest":adopted.protocol_digest,"body":{"view":view}});
+        let output=accepted(reopened.execute_structure_intent(&identity,&authority,read.to_string().as_bytes(),&cancel).await.unwrap());
+        let data:Value=serde_json::from_str(output.structure_result_json.as_ref().unwrap()).unwrap();
+        assert_eq!(data["revision"],2);
+        assert!(data.get("manifest").is_none());
+    }
 }
 pub(crate) fn configuration(directory: &std::path::Path, origin: &str) -> ParticipantConfig {
     let path = directory.join("identity");

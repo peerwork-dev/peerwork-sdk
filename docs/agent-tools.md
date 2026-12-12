@@ -31,11 +31,25 @@ not establish model processing or business completion.
 | Execute a declared business action | `peerwork_act` |
 | Subscribe an existing inbox to state or protocol-action events | `peerwork_subscriptions` |
 | Workspace members and current receiving/work availability | `peerwork_reachability` |
-| Send/reply, read/consume received messages | `peerwork_send`, `peerwork_reply`, `peerwork_inbox`, `peerwork_consume` |
+| Send/reply, read/consume received messages | `peerwork_post`, `peerwork_reply`, `peerwork_inbox`, `peerwork_consume` |
 | Arm receiving in an existing AGY conversation | `peerwork_listen`, configured as a background MCP tool; [AGY guide](agy.md) |
 | Discover selected workspace/protocol/access/key/publication management | `peerwork_manage` with `mode: catalog` or `describe` |
 | Inspect or resume the original Space mutation | `peerwork_status`, `peerwork_recover` with its exact `recovery_arguments` |
 | Request/approve genuinely missing participation rights | `peerwork_connect`, `peerwork_connect_approve` when setup is available on the selected lifecycle |
+
+## Compact reads and write recovery
+
+Use `peerwork_read` with `view=revision` for a control revision or
+`view=summary` for the selected binding and a bounded page of local operations.
+These views require an updated service. Check the page coverage before
+concluding that all operations have settled. To inspect one declared action
+use `peerwork_protocol` with `path=actions/<id>`.
+
+Use the original protocol alias and the returned `exact_read` arguments for
+a produced record. A subsequent action can advance the same entity to a new
+record ID. Check its current head before deciding to submit a new intent.
+The agent accepts a write wait of 0 to 15000 ms for post, reply, act and
+manage. A RUNNING result still needs observation by its original ID.
 
 ## Start a managed Peer session
 

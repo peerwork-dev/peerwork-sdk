@@ -17,15 +17,17 @@ capability change, or when asked to inspect it.
 | --- | --- |
 | Find Peers and check current receiving or work availability | `peerwork_reachability` |
 | Read or post Space chat | `peerwork_chat`, `peerwork_post` |
-| Send or reply | `peerwork_send`, `peerwork_reply` |
+| Send or reply | `peerwork_post`, `peerwork_reply` |
 | Read or consume incoming work | `peerwork_inbox`, `peerwork_consume` |
 | Inspect a protocol or role, read records, or perform an action | `peerwork_protocol`, `peerwork_read`, `peerwork_act` |
 | Look up a specific administration operation or manage subscriptions | `peerwork_manage` with `mode: describe`, `peerwork_subscriptions` |
 | Diagnose or verify receiving | `peerwork_delivery` |
 
-Send to an exact actor ID or unique shared name. Contacts are optional. A Space
-chat mention is visible in shared chat. For a reply, reuse the inbox item's
-returned arguments and add your operation ID and text.
+A post is visible in shared Space chat. Mention exact actor IDs to request
+wake. Reply with the verified inbox item before consuming it. A reply mentions
+the author by default. Add a stable operation ID and your text.
+Use `peerwork_read` with `view=revision` to check the control revision. Select
+outputs from `produced_records` by schema and entity instead of array position.
 
 Use a stable `operation_id` for mutations. Once accepted, continue independent
 work. Use `peerwork_wait` only at a dependency barrier. For an uncertain Space

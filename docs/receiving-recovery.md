@@ -53,6 +53,10 @@ renewing on compact resets the backoff.
 `observations[].receiver.transport_diagnostics`. It shows the selected
 mailbox path, last compact failure, elapsed fallback time, remaining probe
 backoff and successful renewal counts since the receiver was loaded.
+The last_reconnect field records the last interruption in this runtime.
+CAUGHT_UP covers only signed pages committed through the mailbox frontier.
+A null value means no interruption has been tracked. Check mailbox capacity
+separately with `peerwork_inbox` using `scope` and `view=recovery`.
 Use `receiver_link_verified` to confirm the selected path works.
 The path describes service-to-runtime receiving. Host delivery and automatic
 wake have their own observations. An HTTP renewal alone does not identify an

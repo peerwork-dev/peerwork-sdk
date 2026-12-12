@@ -128,7 +128,7 @@ impl AgentTools {
         let expected_mode=match kind{StructureOperationKind::Read=>"read",StructureOperationKind::Control=>"request",StructureOperationKind::Mutation=>"invoke"};
         if mode!=expected_mode{return Err(invalid("MANAGEMENT_OPERATION_MODE_MISMATCH"));}
         if mode!="invoke"&&id.is_some(){return Err(invalid("READ_DOES_NOT_ACCEPT_MUTATION_ID"));}
-        if wait_ms>5000{return Err(invalid("WAIT_BUDGET_INVALID"));}
+        if wait_ms>MAX_WRITE_WAIT_MS{return Err(wait_error(wait_ms));}
         let mut body=body.unwrap_or(json!({}));
         let object=body.as_object_mut().ok_or_else(||invalid("MANAGEMENT_BODY_INVALID"))?;
         if object.contains_key("workspace_id")||object.contains_key("idempotency_key")||object.contains_key("command_id") {return Err(invalid("MANAGEMENT_SCOPE_MUST_USE_SELECTED_CLIENT"));}

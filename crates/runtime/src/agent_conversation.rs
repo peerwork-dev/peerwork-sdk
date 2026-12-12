@@ -50,6 +50,15 @@ impl AgentTools {
             return Err(invalid("CHAT_RETENTION_INVALID"));
         }
         let room=space_conversation_id(workspace).map_err(|_|invalid("CHAT_POST_INVALID"))?;
+        if let (Some(root), Some(bound)) = (&thread_root, &context) {
+            let expected = peerwork_core::communication::conversation_thread_id(workspace,bound)
+                .map_err(|_| invalid("CONVERSATION_CONTEXT_INVALID"))?;
+            if *root != expected {
+                let mut error = invalid("THREAD_CONTEXT_MISMATCH");
+                error.details = Some(json!({"expected_thread_root":expected,"field":"thread_root"}));
+                return Err(error);
+            }
+        }
         let mut body=json!({"conversation_id":room,"audience":"SPACE_MEMBERS","thread_root":thread_root,"reply_to":reply_to,"context":context,"mentions":mentions,"content":{"mode":"WORKSPACE_E2EE"}});
         body["delivery_mode"] = json!(delivery_mode.unwrap_or(ConversationDeliveryMode::Mentions));
         if let Some(summary)=summary {
