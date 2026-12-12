@@ -434,6 +434,17 @@ fn verify_structure_terminal(result:&WireValue,command:&WireValue,prepared:&Veri
     for key in ["code","recovery"]{let value=ascii_field(error,key).ok_or_else(invalid)?;if value.is_empty()||value.len()>100||!value.bytes().all(|b|b.is_ascii_uppercase()||b.is_ascii_digit()||b==b'_'){return Err(invalid());}}
     if error.get("http_status").is_some()&&number(error,"http_status").is_none_or(|v|!(400..=599).contains(&v)){return Err(invalid());}
     if let Some(details)=error.get("details") {
+        if !committed && phase=="EXECUTION" && ascii_field(error,"code").as_deref()==Some("RECORD_REVISION_NOT_FOUND") {
+            let body=command.get("body").ok_or_else(invalid)?;
+            let actual=number(details,"actual_revision").ok_or_else(invalid)?;
+            if prepared.action_id()!="structure.record.get" || body.get("revision_details")!=Some(&WireValue::Bool(true))
+                || number(error,"http_status")!=Some(404) || details.object_len()!=Some(1)
+                || !(1..=9_007_199_254_740_991).contains(&actual)
+                || number(body,"revision").is_none_or(|requested|requested==actual || requested==0) {
+                return Err(invalid());
+            }
+            return Ok(true);
+        }
         if !committed&&phase=="EXECUTION"&&ascii_field(error,"code").as_deref()==Some("STALE_REVISION") {
             verify_action_conflict(details,command)?;
             return Ok(true);

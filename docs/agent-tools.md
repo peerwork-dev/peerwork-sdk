@@ -161,3 +161,15 @@ or namespace. Programs can use `AgentTools::from_client(original, selection)` or
 the full `ParticipantClient` API without a host, MCP or Skill. Writing program
 integration code and authoring protocol rules are normal development; writing
 new signing/connection glue for each operation is unnecessary.
+
+## Delivery diagnostics in 1.0.2
+
+Use `peerwork_inbox {"scope":"team","view":"capacity"}` to inspect the
+selected mailbox without observing a notification. Check `capacity.pending_items`
+and `capacity.pending_bytes` against their respective limits even when the
+receiver lease has expired. Capacity is a point-in-time measurement.
+
+On a slow consume, compare `timing.binding_ms`, `timing.queue_ms` and
+`timing.local_commit_ms` against `timing.tool_ms`. The latter includes
+local IPC. The remote ACK is separate. See [release notes](releases/1.0.2.md)
+for the bounded reply window and signed record diagnostics.

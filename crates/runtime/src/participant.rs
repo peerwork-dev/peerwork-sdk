@@ -1171,6 +1171,14 @@ impl ParticipantClient {
         })?;
         rx.await.map_err(|_| ParticipantError::unavailable())?
     }
+    pub(crate) async fn recent_reply(&self,options:&WatchOptions,item:DeliveryReference)->Result<Value>{
+        options.authorize(&self.capability)?;
+        let (tx,rx)=oneshot::channel();
+        self.send(Command::Watch{context:self.context(),request:crate::participant_watch::Command::RecentReply{
+            namespace:self.namespace.clone(),options:options.clone(),item,reply:tx,
+        }})?;
+        rx.await.map_err(|_|ParticipantError::unavailable())?
+    }
     /// Local delivery metadata only; no body decryption or service request.
     pub async fn inbox_metadata(&self, options: &WatchOptions) -> Result<Value> {
         options.authorize(&self.capability)?;
@@ -1187,6 +1195,9 @@ impl ParticipantClient {
         options: &WatchOptions,
         items: Vec<DeliveryReference>,
     ) -> Result<()> {
+        self.consume_timed(options,items).await.map(|_|())
+    }
+    pub(crate) async fn consume_timed(&self,options:&WatchOptions,items:Vec<DeliveryReference>)->Result<Value>{
         options.authorize(&self.capability)?;
         if items.is_empty()
             || items.len() > 32
@@ -1205,6 +1216,7 @@ impl ParticipantClient {
         self.send(Command::Watch {
             context: self.context(),
             request: crate::participant_watch::Command::Consume {
+                queued: std::time::Instant::now(),
                 namespace: self.namespace.clone(),
                 options: options.clone(),
                 items,
@@ -1388,7 +1400,7 @@ async fn engine_loop(
                     let authorized=match &request{
                         crate::participant_watch::Command::Resident{..}=>Err(ParticipantError::local("RUNTIME_OWNER_REQUIRED","HOST_REBIND")),
                         crate::participant_watch::Command::Bindings{..}=>Ok(()),
-                        crate::participant_watch::Command::Attach{options,..}|crate::participant_watch::Command::Snapshot{options,..}|crate::participant_watch::Command::Metadata{options,..}|crate::participant_watch::Command::Consume{options,..}|crate::participant_watch::Command::Stop{options,..}|crate::participant_watch::Command::Host{options,..}=>options.authorize(&context.capability),
+                        crate::participant_watch::Command::Attach{options,..}|crate::participant_watch::Command::Snapshot{options,..}|crate::participant_watch::Command::RecentReply{options,..}|crate::participant_watch::Command::Metadata{options,..}|crate::participant_watch::Command::Consume{options,..}|crate::participant_watch::Command::Stop{options,..}|crate::participant_watch::Command::Host{options,..}=>options.authorize(&context.capability),
                     };
                     if let Err(e)=authorized{crate::participant_watch::reject(request,e);}
                     else if let Err(e)=watch_tx.try_send(request){crate::participant_watch::reject(e.into_inner(),ParticipantError::local("WATCH_QUEUE_FULL","ADMISSION"));}

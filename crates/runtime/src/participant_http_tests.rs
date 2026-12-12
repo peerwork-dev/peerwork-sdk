@@ -154,6 +154,13 @@ async fn revision_conflict_is_verified_and_recovered_by_original_id() {
     let data:Value=serde_json::from_str(appended.structure_result_json.as_ref().unwrap()).unwrap();
     assert_eq!(data["produced_records"][0]["record_id"],appended.produced_record_ids[0]);
     assert_eq!(data["produced_records"][0]["schema"],"note");
+    let wrong=json!({"action":"structure.record.get","workspace_id":workspace,
+        "instance_id":adopted.instance_id,"protocol_digest":adopted.protocol_digest,
+        "body":{"record_id":appended.produced_record_ids[0],"revision":2}});
+    let result=accepted(reopened.execute_structure_intent(&identity,&authority,wrong.to_string().as_bytes(),&cancel).await.unwrap());
+    let mismatch=crate::kernel_client::OperationRefusal::from_verified(&result).unwrap();
+    assert_eq!(mismatch.server_code,"RECORD_REVISION_NOT_FOUND");
+    assert_eq!(mismatch.details,Some(json!({"actual_revision":1})));
     for view in ["revision","summary"] {
         let read=json!({"action":"structure.instance.get","workspace_id":workspace,
             "instance_id":adopted.instance_id,"protocol_digest":adopted.protocol_digest,"body":{"view":view}});

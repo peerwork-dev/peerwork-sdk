@@ -1078,8 +1078,13 @@ impl AgentTools {
                     .filter(|v| {
                         v["sequence"] == item.sequence && v["delivery_id"] == item.delivery_id
                     })
-                    .ok_or_else(|| invalid("REPLY_INPUT_NOT_IN_INBOX_USE_RECOVER_FOR_PENDING"))?;
-                let opened = &entry["opened_message"];
+                    .map(|entry|&entry["opened_message"]);
+                let cached;
+                let opened = if let Some(opened)=entry {opened} else {
+                    cached=self.receiving().call(json!({"method":"recent_reply","options":options,"item":item})).await?;
+                    if cached.is_null(){return Err(invalid("REPLY_INPUT_NOT_IN_INBOX_USE_RECOVER_FOR_PENDING"));}
+                    &cached
+                };
                 if opened["state"] != "OPENED"
                     || opened["assurance"] != "AUTHOR_SIGNATURE_AND_AEAD"
                     || opened["workspace_id"] != options.workspace_id
@@ -1095,12 +1100,29 @@ impl AgentTools {
                 validate_page(after.unwrap_or(0), limit)?;
                 if !(2048..=1048576).contains(&max_bytes) { return Err(invalid("INBOX_BYTE_BUDGET_INVALID")); }
                 let view = view.as_deref().unwrap_or(if after.is_some() { "pending" } else { "fresh" });
-                if !matches!(view,"fresh"|"active"|"pending"|"recovery")
+                if !matches!(view,"fresh"|"active"|"pending"|"recovery"|"capacity")
                     || (batch.is_some() && (after.is_some() || view != "fresh"))
                     || view != "recovery" && (operations_after.is_some() || protocol.is_some() || thread_root.is_some() || summary_audience_digest.is_some())
                     || summary_audience_digest.is_some() && thread_root.is_none()
                 {
                     return Err(invalid("INBOX_SELECTION_INVALID"));
+                }
+                if view=="capacity" {
+                    if cursor.is_some() || after.is_some(){return Err(invalid("INBOX_SELECTION_INVALID"));}
+                    let name=scope.as_deref().ok_or_else(||invalid("INBOX_SCOPE_REQUIRED"))?;
+                    let selected=self.scope(name)?;
+                    let value=self.read_client(self.directory_client(&selected.workspace_id),"structure.mailbox.get",
+                        selected.scope(),json!({"mailbox_id":selected.mailbox_id})).await?;
+                    let mailbox=&value["mailbox"];
+                    if !mailbox.is_object(){return Ok(value);}
+                    if mailbox["membership_id"]!=selected.membership_id || mailbox["mailbox_id"]!=selected.mailbox_id {
+                        return Err(invalid("RECOVERY_SCOPE_MISMATCH"));
+                    }
+                    let now=mailbox["server_time"].as_u64();
+                    let lease=mailbox["lease_until"].as_u64();
+                    return Ok(json!({"scope":name,"view":"capacity","mailbox_id":selected.mailbox_id,
+                        "observed_at":now,"receiver_state":mailbox["state"],"lease_until":lease,
+                        "lease_expired":now.zip(lease).map(|(at,end)|end<=at),"capacity":mailbox["capacity"]}));
                 }
                 let recovery = if view == "recovery" {
                     let name = scope.as_deref().ok_or_else(|| invalid("INBOX_SCOPE_REQUIRED"))?;
@@ -1189,10 +1211,15 @@ impl AgentTools {
                 for item in &items {
                     validate_reference(item)?;
                 }
+                let started=std::time::Instant::now();
                 let options = self.binding(&scope).await?;
-                self.receiving()
-                    .call(json!({"method":"consume","options":options,"items":items}))
-                    .await
+                let binding_ms=started.elapsed().as_millis() as u64;
+                let mut result=self.receiving().call(json!({"method":"consume","options":options,"items":items})).await?;
+                if let Some(timing)=result["timing"].as_object_mut(){
+                    timing.insert("binding_ms".into(),json!(binding_ms));
+                    timing.insert("tool_ms".into(),json!(started.elapsed().as_millis() as u64));
+                }
+                Ok(result)
             }
             AgentRequest::Status {operation_id,protocol,workspace,management,protocol_view,recovery_view} =>
                 self.observe_original("operation",&operation_id,protocol.as_deref(),workspace.as_deref(),management.as_deref(),protocol_view.as_deref(),recovery_view.as_deref()).await,
@@ -1610,7 +1637,7 @@ pub fn catalog() -> Vec<Value> {
         tool("context","Inspect selection and capabilities.",json!({}),&[],true),
         tool("reachability","Read members, availability and receiving status.",json!({"workspace":text,"actor":text,"cursor":text,"limit":page,"scope":text,"contact":text,"diagnostic":{"type":"boolean","default":false}}),&[],true),
         tool("reply","Reply and mention the verified author except self. Does not consume.",json!({"scope":text,"item":item,"operation_id":text,"text":text,"wait_ms":conversation_budget}),&["scope","item","operation_id","text"],false),
-        tool("inbox","Read verified items. Consume only after handling.",json!({"scope":text,"batch":text,"view":{"type":"string","enum":["fresh","active","pending","recovery"]},"cursor":text,"after":number,"operations_after":text,"thread_root":text,"summary_audience_digest":{"type":"string","pattern":"^[a-f0-9]{64}$","description":"Recover the latest summary for this exact frozen audience in the selected thread."},"protocol":protocol_selector,"limit":page,"max_bytes":{"type":"integer","minimum":2048,"maximum":1048576,"default":16384}}),&[],true),
+        tool("inbox","Read verified items or scoped mailbox capacity.",json!({"scope":text,"batch":text,"view":{"type":"string","enum":["fresh","active","pending","recovery","capacity"]},"cursor":text,"after":number,"operations_after":text,"thread_root":text,"summary_audience_digest":{"type":"string","pattern":"^[a-f0-9]{64}$","description":"Recover the latest summary for this exact frozen audience in the selected thread."},"protocol":protocol_selector,"limit":page,"max_bytes":{"type":"integer","minimum":2048,"maximum":1048576,"default":16384}}),&[],true),
         tool("delivery","Inspect or control host notifications.",json!({"mode":{"type":"string","enum":["status","pause","resume","self_test"]},"scope":text}),&["mode"],false),
         tool("listen","AGY background wait. Read batch and rearm before handling.",json!({"scope":text}),&[],true),
         tool("consume","Acknowledge handled items locally. Remote ACK is asynchronous.",json!({"scope":text,"items":{"type":"array","minItems":1,"maxItems":32,"items":item}}),&["scope","items"],false),

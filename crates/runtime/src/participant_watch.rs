@@ -209,6 +209,12 @@ pub(crate) enum Command {
         limit: usize,
         reply: oneshot::Sender<Result<WatchSnapshot>>,
     },
+    RecentReply {
+        namespace: String,
+        options: WatchOptions,
+        item: DeliveryReference,
+        reply: oneshot::Sender<Result<Value>>,
+    },
     Metadata {
         namespace: String,
         options: WatchOptions,
@@ -218,12 +224,13 @@ pub(crate) enum Command {
         namespace: String,
         options: WatchOptions,
         items: Vec<DeliveryReference>,
-        reply: oneshot::Sender<Result<()>>,
+        queued: Instant,
+        reply: oneshot::Sender<Result<Value>>,
     },
 }
 pub(crate) fn reject(command: Command, e: ParticipantError) {
     match command {
-        Command::Metadata {reply,..} => {let _=reply.send(Err(e));},
+        Command::RecentReply {reply,..} | Command::Metadata {reply,..} => {let _=reply.send(Err(e));},
         Command::Resident { reply, .. } => { let _ = reply.send(Err(e)); },
         Command::Bindings { reply, .. } => {
             let _ = reply.send(Err(e));
@@ -278,7 +285,33 @@ impl CatchUp {
     }
 }
 
+// Keep routing coordinates only for recent verified inbox selections. Never
+// copy a message body, summary, attachment or caller-supplied target.
+#[derive(Default)]
+struct ReplyWindow(std::collections::VecDeque<(Instant,u64,String,Value)>);
+impl ReplyWindow {
+    fn observe(&mut self, item: &Value, workspace: &str, now: Instant) {
+        let (Some(seq),Some(delivery))=(item["sequence"].as_u64(),item["delivery_id"].as_str()) else{return};
+        self.0.retain(|(expiry,n,_,_)| *expiry>now && *n!=seq);
+        let opened=&item["opened_message"];
+        if opened["state"]!="OPENED" || opened["message_kind"]!="SPACE_CONVERSATION"
+            || opened["assurance"]!="AUTHOR_SIGNATURE_AND_AEAD" || opened["workspace_id"]!=workspace {return;}
+        let mut route=json!({});
+        for field in ["state","message_kind","assurance","workspace_id","message_id","sender","conversation_id","thread_root","context"] {
+            route[field]=opened[field].clone();
+        }
+        if self.0.len()>=64 { self.0.pop_front(); }
+        self.0.push_back((now+Duration::from_secs(120),seq,delivery.to_owned(),route));
+    }
+    fn resolve(&mut self,item:&DeliveryReference,now:Instant)->Option<Value>{
+        self.0.retain(|(expiry,_,_,_)| *expiry>now);
+        self.0.iter().find(|(_,seq,id,_)| *seq==item.sequence && *id==item.delivery_id)
+            .map(|(_,_,_,route)|route.clone())
+    }
+}
+
 struct Slot {
+    replies: ReplyWindow,
     enabled: bool,
     binding: Binding,
     signals: Vec<mpsc::Sender<()>>,
@@ -823,7 +856,7 @@ pub(crate) async fn run(
                     for s in slots.values_mut().filter(|s|resident.paused(&s.binding.options)) {
                         if s.enabled {
                             let _=store.disable_watch(&s.binding.namespace,&s.binding.options);
-                            s.enabled=false;s.lifecycle=s.lifecycle.saturating_add(1);
+                            s.replies=ReplyWindow::default();s.enabled=false;s.lifecycle=s.lifecycle.saturating_add(1);
                             if let Some(c)=s.control_cancel.take(){c.cancel();}
                             if let Some(c)=s.pulse_cancel.take(){c.cancel();}
                         }
@@ -898,7 +931,7 @@ pub(crate) async fn run(
                                 slot.receive_fault=None;slot.time_retries=0;
                             }
                             slot.lifecycle=slot.lifecycle.saturating_add(1);
-                            slot.enabled=false;if let Some(c)=slot.control_cancel.take(){c.cancel();}if let Some(c)=slot.pulse_cancel.take(){c.cancel();}slot.link_verified=false;slot.state("LOCAL_STOPPED",None);
+                            slot.replies=ReplyWindow::default();slot.enabled=false;if let Some(c)=slot.control_cancel.take(){c.cancel();}if let Some(c)=slot.pulse_cancel.take(){c.cancel();}slot.link_verified=false;slot.state("LOCAL_STOPPED",None);
                         }Ok(())
                     });let _=reply.send(stopped);
                 },
@@ -924,6 +957,12 @@ pub(crate) async fn run(
                         let (tx,rx)=mpsc::channel(1);let _=tx.try_send(());entry.signals.push(tx);Ok(rx)
                     })();let _=reply.send(attached);
                 },
+                Some(Command::RecentReply{namespace,options,item,reply})=>{
+                    let route=slots.get_mut(&options.key()).filter(|s|s.enabled && !s.blocked && s.receive_fault.is_none()
+                        && !resident.paused(&options) && s.binding.namespace==namespace && s.binding.options==options)
+                        .and_then(|s|s.replies.resolve(&item,Instant::now()));
+                    let _=reply.send(Ok(route.unwrap_or(Value::Null)));
+                },
                 Some(Command::Metadata{namespace,options,reply})=>{
                     let value=(||->Result<Value>{
                         let slot=slots.get(&options.key()).filter(|s|s.binding.namespace==namespace&&s.binding.options==options).ok_or_else(||error("WATCH_NOT_FOUND"))?;
@@ -943,6 +982,7 @@ pub(crate) async fn run(
                         let audience=session.as_ref().map(|s|s.audience.as_slice()).unwrap_or(store.audience());
                         for item in &mut items{
                             access.open_cached_mail(item,audience);
+                            slot.replies.observe(item,&options.workspace_id,Instant::now());
                             if item["opened_message"]["state"]=="KEY_UNAVAILABLE"{if let (Some(id),Some(seq))=(item["opened_message"]["key_id"].as_str(),item["sequence"].as_u64()){store.key_unavailable(&options.workspace_id,&options.mailbox_id,seq,id)?;slot.missing_keys();}}
                         }
                         let next_after=if items.len()==limit{items.last().and_then(|v|v["sequence"].as_u64())}else{None};
@@ -951,15 +991,20 @@ pub(crate) async fn run(
                             application_ack_pending:!store.acknowledgements(&options.workspace_id,&options.mailbox_id,true)?.is_empty(),stream_id:slot.stream_id.clone(),disconnects:slot.disconnects})
                     })();let _=reply.send(value);
                 },
-                Some(Command::Consume{namespace,options,items,reply})=>{
-                    let value=(||->Result<()>{
+                Some(Command::Consume{namespace,options,items,queued,reply})=>{
+                    let started=Instant::now();
+                    let value=(||->Result<Value>{
                         if resident.paused(&options){return Err(error("HOST_REBIND_PENDING_RESUME_ORIGINAL_OPERATION"));}
                         let slot=slots.get_mut(&options.key()).filter(|s|s.binding.namespace==namespace&&s.binding.options==options).ok_or_else(||error("WATCH_NOT_FOUND"))?;
+                        let commit=Instant::now();
                         store.consume(&options.workspace_id,&options.mailbox_id,&items.iter().map(|r|(r.sequence,r.delivery_id.clone())).collect::<Vec<_>>())?;
                         // Consumption is durable local work for the ACK queue,
                         // not a change of lease/readiness. The loop schedules
                         // the ACK immediately without forcing a preceding pulse.
-                        slot.notify();Ok(())
+                        let commit_ms=commit.elapsed().as_millis() as u64;
+                        slot.notify();
+                        Ok(json!({"queue_ms":started.duration_since(queued).as_millis() as u64,
+                            "local_commit_ms":commit_ms}))
                     })();let _=reply.send(value);
                 },
             },
@@ -1680,6 +1725,7 @@ fn slot(binding: Binding) -> Slot {
         stream_id: None,
         disconnects: 0,
         catch_up: CatchUp::default(),
+        replies: ReplyWindow::default(),
         lease_until: None,
         connection_lease:false,
         published_presence_version:None,
@@ -2019,6 +2065,26 @@ mod reliability_tests {
     use super::*;
     fn selected()->Slot {
         slot(Binding{namespace:"program:test".into(),options:WatchOptions{workspace_id:"w".repeat(43),mailbox_id:"m".repeat(43),membership_id:"g".repeat(43),consumer_id:"test".into(),host_destination:None},receiver:"r".repeat(43),claim_id:"c".repeat(43),claim_wire:None,pins:None})
+    }
+    #[test]
+    fn recent_reply_is_exact_bounded_and_excludes_plaintext() {
+        let mut window=ReplyWindow::default();
+        let now=Instant::now();
+        let mut item=json!({"sequence":1,"delivery_id":"d","opened_message":{"state":"OPENED",
+            "message_kind":"SPACE_CONVERSATION","workspace_id":"w","assurance":"AUTHOR_SIGNATURE_AND_AEAD",
+            "text":"secret","sender":"s","routing":{"summary":"secret"}}});
+        let key=DeliveryReference{sequence:1,delivery_id:"d".into()};
+        window.observe(&item,"other",now);
+        assert!(window.resolve(&key,now).is_none());
+        window.observe(&item,"w",now);
+        let route=window.resolve(&key,now).unwrap();
+        assert_eq!(route["sender"],"s");
+        assert!(!route.to_string().contains("secret"));
+        assert!(window.resolve(&DeliveryReference{sequence:1,delivery_id:"other".into()},now).is_none());
+        assert!(window.resolve(&key,now+Duration::from_secs(120)).is_none());
+        for seq in 1..=65 {item["sequence"]=json!(seq);window.observe(&item,"w",now);}
+        assert_eq!(window.0.len(),64);
+        assert!(window.resolve(&key,now).is_none());
     }
     #[test]
     fn catch_up_tracks_committed_pages_across_repeated_disconnects() {

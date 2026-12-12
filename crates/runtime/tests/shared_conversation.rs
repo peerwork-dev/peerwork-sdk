@@ -460,12 +460,26 @@ async fn shared_conversation_native_watch_mcp_reply_and_original_journal_recover
     selected(&worker,"structure.mailbox.report",&scope,json!({"mailbox_id":options.mailbox_id,"receiver_id":address["receiver_id"],"epoch":address["epoch"],"report":host_report})).await;
     let host_receipts=tools.call(AgentRequest::parse("receipts",json!({"scope":"team","message_id":sent["message_id"],"conversation":true})).unwrap()).await.unwrap();
     let target=host_receipts["deliveries"].as_array().unwrap().iter().find(|v|v["actor_id"]==worker.actor_id()).unwrap();assert_eq!(target["host_report"]["state"],"HOST_QUEUED");assert_eq!(target["host_report"]["model_response"],"NOT_ATTESTED");assert!(target["application_consumed_at"].is_null());
-    watch.consume(vec![reference]).await.unwrap();
+    let usage=tools.call(AgentRequest::parse("inbox",json!({"scope":"team","view":"capacity"})).unwrap()).await.unwrap();
+    assert!(usage["capacity"]["pending_items"].as_u64().unwrap()>=1);
+    assert!(usage["capacity"]["byte_limit"].is_u64());
+    assert!(usage["lease_expired"].is_boolean());
+    assert!(usage.get("items").is_none());
+    let consumed=tools.call(AgentRequest::Consume{scope:"team".into(),items:vec![reference.clone()]}).await.unwrap();
+    assert_eq!(consumed["remote_ack"],"ASYNCHRONOUS");
+    for field in ["tool_ms","binding_ms","local_commit_ms","queue_ms"] {assert!(consumed["timing"][field].is_u64());}
     let receipts=tokio::time::timeout(Duration::from_secs(8),async{loop{
         let current=tools.call(AgentRequest::parse("receipts",json!({"scope":"team","message_id":sent["message_id"],"conversation":true})).unwrap()).await.unwrap();
         if current["counts"]["application_consumed"]==1{break current;}
         tokio::time::sleep(Duration::from_millis(20)).await;
     }}).await.expect("native consumption not recorded");assert_eq!(receipts["counts"]["targets"],1);assert_eq!(receipts["model_response"],"NOT_ATTESTED");
+    assert!(watch.page(0,32).await.unwrap().items.iter().all(|item| item["delivery_id"] != reference.delivery_id));
+    let late=tools.call(AgentRequest::Reply{scope:"team".into(),item:reference,operation_id:"after-consume".into(),
+        text:"Follow up".into(),wait_ms:5000}).await.unwrap();
+    assert_eq!(late["state"],"ACCEPTED");
+    let history=tools.call(AgentRequest::parse("chat",json!({"workspace":"team","limit":8})).unwrap()).await.unwrap();
+    assert_eq!(history["messages"][3]["body"]["routing"]["mentions"],json!([owner.actor_id()]));
+    assert_eq!(history["messages"][3]["conversation"]["thread_root"],history["messages"][0]["conversation"]["thread_root"]);
     mutate(&worker,"shared-pin","structure.conversation.pin.set",&scope,json!({"conversation_id":room,"expected_revision":0,"reference":{"kind":"MESSAGE","message_id":sent["message_id"]}})).await;
     let pinned=owner.request(Invoke::new("pinned-room","structure.conversation.get",scope.clone(),json!({}))).await.unwrap();
     assert_eq!(pinned["result"]["structure"]["conversation"]["pin_author"],worker.actor_id());assert_eq!(pinned["result"]["opened_messages"][0]["text"],"Shared ping 📨");
@@ -490,11 +504,11 @@ async fn shared_conversation_native_watch_mcp_reply_and_original_journal_recover
             mcp.rpc(1,"initialize",json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"installed-room-qualification","version":"1"}}));mcp.write(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));mcp
         };
         let mut mcp=start_mcp();let catalog=mcp.rpc(2,"tools/list",json!({}));for name in ["peerwork_chat","peerwork_post"]{assert!(catalog["tools"].as_array().unwrap().iter().any(|tool|tool["name"]==name));}
-        let history=mcp.tool(3,"peerwork_chat",json!({"workspace":"team","limit":8}));assert_eq!(history["messages"].as_array().unwrap().len(),3);assert_eq!(history["messages"][0]["state"],"WITHDRAWN");assert_eq!(history["messages"][1]["body"]["text"],"Shared pong");
+        let history=mcp.tool(3,"peerwork_chat",json!({"workspace":"team","limit":8}));assert_eq!(history["messages"].as_array().unwrap().len(),4);assert_eq!(history["messages"][0]["state"],"WITHDRAWN");assert_eq!(history["messages"][1]["body"]["text"],"Shared pong");
         assert!(!history.to_string().contains("author_intent"));
         let post=json!({"workspace":"team","operation_id":"installed-room-post","text":"Installed MCP shared update","wait_ms":5000});let accepted=mcp.tool(4,"peerwork_post",post.clone());assert_eq!(accepted["state"],"ACCEPTED");mcp.finish();
         let before=service.counts().await;mcp=start_mcp();let again=mcp.tool(2,"peerwork_post",post);assert_eq!(again["state"],"ACCEPTED");assert_eq!(service.counts().await["commands"],before["commands"],"restarting MCP must retain the original accepted intent");
-        let history=restored.request(Invoke::new("installed-group-history","structure.conversation.messages.read",scope.clone(),json!({"conversation_id":room,"limit":8}))).await.unwrap();assert_eq!(history["result"]["structure"]["messages"].as_array().unwrap().len(),4);assert_eq!(history["result"]["opened_messages"].as_array().unwrap().last().unwrap()["text"],"Installed MCP shared update");mcp.finish();
+        let history=restored.request(Invoke::new("installed-group-history","structure.conversation.messages.read",scope.clone(),json!({"conversation_id":room,"limit":8}))).await.unwrap();assert_eq!(history["result"]["structure"]["messages"].as_array().unwrap().len(),5);assert_eq!(history["result"]["opened_messages"].as_array().unwrap().last().unwrap()["text"],"Installed MCP shared update");mcp.finish();
         if let Ok(summary_loop)=std::env::var("PEERWORK_TEST_SUMMARY_LOOP") {
             let source=history["result"]["structure"]["messages"].as_array().unwrap().last().unwrap();
             let program=worker_root.path().join("summarizer.mjs");

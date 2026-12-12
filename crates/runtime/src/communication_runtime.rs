@@ -306,6 +306,7 @@ pub enum ClientRequest {
         after: u64,
         limit: usize,
     },
+    RecentReply { options: WatchOptions, item: DeliveryReference },
     Consume {
         options: WatchOptions,
         items: Vec<DeliveryReference>,

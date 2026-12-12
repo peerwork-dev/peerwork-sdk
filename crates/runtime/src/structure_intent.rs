@@ -607,6 +607,9 @@ impl KernelClient {
         } else {
             let mut bytes=[0u8;32];OsRng.try_fill_bytes(&mut bytes).map_err(|_| invalid())?;base64url(&bytes)
         };
+        if action=="structure.record.get" && self.discovery.supports_action_feature("record-revision-diagnostics-v1") {
+            set(&mut body,"revision_details",WireValue::Bool(true));
+        }
         if action=="structure.action" {
             let supported=self.discovery.supports_action_feature(peerwork_core::structure_execution::ACTION_REVISION_DIAGNOSTICS_FEATURE);
             if body.get("revision_conflict_details").is_some_and(|value|value!=&WireValue::Bool(true)){return Err(invalid());}
