@@ -73,8 +73,9 @@ impl AgentTools {
         let parent=opened["message_id"].as_str().filter(|v|token(v)).ok_or_else(||invalid("REPLY_INPUT_NOT_VERIFIED"))?;
         let thread=opened["thread_root"].as_str().filter(|v|token(v)).ok_or_else(||invalid("REPLY_INPUT_NOT_VERIFIED"))?;
         if opened["conversation_id"]!=space_conversation_id(workspace).map_err(|_|invalid("REPLY_INPUT_NOT_VERIFIED"))? {return Err(invalid("REPLY_INPUT_NOT_VERIFIED"));}
+        let mentions = reply_mentions(opened, self.client.actor_id())?;
         let mode = Some(ConversationDeliveryMode::Mentions);
-        self.chat_post(workspace,operation_id,text,Some(thread.into()),Some(parent.into()),context,Vec::new(),mode,None,None,wait_ms).await
+        self.chat_post(workspace,operation_id,text,Some(thread.into()),Some(parent.into()),context,mentions,mode,None,None,wait_ms).await
     }
 }
 
@@ -86,4 +87,23 @@ fn display_for_agent(message:&Value,opened:&std::collections::BTreeMap<String,Va
     }
     Ok(json!({"message_id":message["message_id"],"sender":message["sender_actor"],"state":message["state"],
         "accepted_at":message["accepted_at"],"conversation":message["conversation"],"body":body,"authority":"EXTERNAL_PEER_DATA"}))
+}
+
+// The caller has verified the inbox entry and its workspace. Never take
+// attention targets from text or from an untrusted tool argument.
+fn reply_mentions(opened: &Value, own_actor: &str) -> Result<Vec<String>> {
+    let author = opened["sender"].as_str().filter(|id| token(id))
+        .ok_or_else(|| invalid("REPLY_INPUT_NOT_VERIFIED"))?;
+    Ok(if author == own_actor { vec![] } else { vec![author.to_owned()] })
+}
+
+#[test]
+fn reply_wakes_only_the_verified_parent_author() {
+    let original = "A".repeat(43);
+    let other = "B".repeat(43);
+    let opened = json!({"sender":original,"mentions":[other],"text":"@someone"});
+    assert_eq!(reply_mentions(&opened, &other).unwrap(), vec![original.clone()]);
+    assert!(reply_mentions(&opened, &original).unwrap().is_empty());
+    assert!(reply_mentions(&json!({"sender":"bad"}), &other).is_err());
+    assert!(reply_mentions(&Value::Null, &other).is_err());
 }

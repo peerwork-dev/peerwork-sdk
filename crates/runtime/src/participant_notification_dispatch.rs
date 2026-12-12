@@ -88,6 +88,10 @@ pub(super) async fn step(
                 hub.store.record_replay_block(&owner, &wake, outcome)?;
             }
         }
+        if matches!(host_outcome(config.adapter["kind"].as_str().unwrap_or(""), result.clone()),
+            HostOutcome::HostAccepted { .. } | HostOutcome::HostQueued { .. }) {
+            hub.store.coalesce_receipt(&owner, &wake, crate::participant_store::now())?;
+        }
         if let Ok(mut value) = status.lock() {
             value["notification"] = json!({"batch":wake.batch,"attempt":wake.attempt,"revision":wake.revision,"outcome":result.as_ref().ok(),"code":result.as_ref().err(),"content":"REFERENCE_ONLY","model_response":"NOT_ATTESTED"});
             value["delivery_control"] = hub

@@ -77,6 +77,14 @@ impl Connect {
         }
         Ok(())
     }
+    // A legacy directory endpoint may still name the pre-adoption client.
+    // Only a recorded owner adoption can select the bound issuer for self status.
+    pub(crate) fn adopted_availability_scopes(&self, handle: &str) -> std::collections::BTreeSet<String> {
+        self.registry.profile_sources.values()
+            .filter(|source| source.participant == handle && source.owner_config.is_some())
+            .flat_map(|source| workspaces(&source.profile))
+            .collect()
+    }
     pub(crate) fn selected_profile_binding(&self,handle:Option<&str>,profile:&AgentProfile)->Result<Option<Value>> {
         let Some(handle)=self.selected_handle(handle)? else{return Ok(None);};
         Ok(self.registry.participants.get(&handle).filter(|r|r.endpoint_path==profile.endpoint_path)

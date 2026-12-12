@@ -156,7 +156,7 @@ where F:FnMut()->Fut, Fut:std::future::Future<Output=Result<Value>> {
             },
         };
         state.scope_observed(alias,&value);
-        if value["state"]=="NOTIFICATION_DUE" {
+        if value["state"]=="NOTIFICATION_DUE" && !state.recently_written(alias, &value) {
             let batch=value["batch"].as_str().filter(|v|!v.is_empty()&&v.len()<=4096)
                 .ok_or_else(||ParticipantError::local("NOTIFICATION_BATCH_INVALID", "MCP"))?;
             let revision=value["revision"].as_u64().ok_or_else(||ParticipantError::local("NOTIFICATION_BATCH_INVALID", "MCP"))?;

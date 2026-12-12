@@ -246,6 +246,38 @@ pub(crate) fn reject(command: Command, e: ParticipantError) {
     }
 }
 
+#[derive(Default)]
+struct CatchUp {
+    after: Option<u64>,
+    through: u64,
+    items: usize,
+    complete: bool,
+}
+
+impl CatchUp {
+    fn begin(&mut self, after: u64) {
+        if self.after.is_none() || self.complete {
+            *self = Self { after: Some(after), through: after, ..Self::default() };
+        }
+    }
+
+    // Only count pages after signature verification and local commit. The
+    // signed mailbox frontier cannot attest delivery to a host or model.
+    fn stored(&mut self, through: u64, frontier: u64, more: bool, items: usize) {
+        if self.after.is_none() || self.complete { return; }
+        if through > self.through { self.items = self.items.saturating_add(items); }
+        self.through = through;
+        self.complete = !more && through >= frontier;
+    }
+
+    fn report(&self) -> Value {
+        let Some(after) = self.after else { return Value::Null };
+        json!({"state":if self.complete {"CAUGHT_UP"} else {"RECOVERING"},
+            "after_sequence":after,"through_sequence":self.through,
+            "recovered_items":self.items,"missed_host_wakes":"UNKNOWN"})
+    }
+}
+
 struct Slot {
     enabled: bool,
     binding: Binding,
@@ -256,6 +288,7 @@ struct Slot {
     link_verified: bool,
     stream_id: Option<String>,
     disconnects: u64,
+    catch_up: CatchUp,
     lease_until: Option<Instant>,
     connection_lease: bool,
     published_presence_version: Option<u64>,
@@ -343,6 +376,9 @@ impl Slot {
             else if self.blocked { ("BLOCKED", self.code.clone().or(code)) }
             else if self.receive_fault.is_some() { ("BLOCKED", Some("STREAM_VERIFICATION_FAILED".into())) }
             else { (state, code) };
+        if state == "RECONNECTING" {
+            if let Some(pin) = &self.binding.pins { self.catch_up.begin(pin.after_sequence); }
+        }
         if self.state != state || self.code != code {
             self.state = state.into();
             self.code = code;
@@ -462,6 +498,8 @@ impl CompactRetry {
                 None=>"NONE",
             },
             "compact_failure":self.code,
+            "disconnects":slot.disconnects,
+            "last_reconnect":slot.catch_up.report(),
             "fallback_elapsed_ms":self.since.map(|at|now.duration_since(at).as_millis()),
             "compact_probe_backoff_ms":self.retry_at.map(|at|at.saturating_duration_since(now).as_millis()),
             "compact_renewals":slot.compact_renewals,
@@ -1014,6 +1052,7 @@ pub(crate) async fn run(
                         if let Some(p)=slot.binding.pins.as_mut(){p.after_sequence=cursor.item;p.after_control_sequence=cursor.control;}
                         if !slot.link_verified{slot.next_control=Instant::now();slot.presence.version=slot.presence.version.saturating_add(1);}
                         if store.key_missing(&slot.binding.options.workspace_id).unwrap_or(true){slot.missing_keys();}
+                        slot.catch_up.stored(cursor.item, page.mailbox_frontier(), page.more(), page.items().len());
                         stream_backoff.verified_since.get_or_insert_with(Instant::now);
                         slot.link_verified=true;slot.stream_id=Some(stream_id);slot.failures=0;slot.time_retries=0;slot.state("RECEIVER_LINK_VERIFIED",None);slot.notify();
                     })}
@@ -1640,6 +1679,7 @@ fn slot(binding: Binding) -> Slot {
         link_verified: false,
         stream_id: None,
         disconnects: 0,
+        catch_up: CatchUp::default(),
         lease_until: None,
         connection_lease:false,
         published_presence_version:None,
@@ -1979,6 +2019,24 @@ mod reliability_tests {
     use super::*;
     fn selected()->Slot {
         slot(Binding{namespace:"program:test".into(),options:WatchOptions{workspace_id:"w".repeat(43),mailbox_id:"m".repeat(43),membership_id:"g".repeat(43),consumer_id:"test".into(),host_destination:None},receiver:"r".repeat(43),claim_id:"c".repeat(43),claim_wire:None,pins:None})
+    }
+    #[test]
+    fn catch_up_tracks_committed_pages_across_repeated_disconnects() {
+        let mut gap = CatchUp::default();
+        assert!(gap.report().is_null());
+        gap.begin(7);
+        gap.stored(9, 11, true, 2);
+        gap.begin(9);
+        assert_eq!(gap.report()["state"], "RECOVERING");
+        gap.stored(11, 11, false, 2);
+        gap.stored(12, 12, false, 1);
+        let report = gap.report();
+        assert_eq!(report["state"], "CAUGHT_UP");
+        assert_eq!(report["recovered_items"], 4);
+        assert_eq!(report["missed_host_wakes"], "UNKNOWN");
+        gap.begin(12);
+        gap.stored(12, 12, false, 0);
+        assert_eq!(gap.report()["recovered_items"], 0);
     }
     #[test]
     fn stable_verified_stream_clears_backoff_but_flapping_does_not() {

@@ -33,6 +33,7 @@ async fn raw_profile_owner_adoption_unifies_mcp_local_and_original_operation_rec
     // clients. Model a genuine retained operation ceiling, not a restriction
     // that the shared discovery view no longer needs to cross.
     legacy.operations.remove("structure.members.read");
+    legacy.operations.remove("structure.member.availability.set");
     let mut runtime=ipc::RuntimeConfig{format:"peerwork.participant-runtime.v1".into(),state_directory:root.path().join("runtime"),hosts:vec![],
         engines:vec![ipc::EngineConfig{name:"original".into(),origin:config.origin.clone(),expected_actor:config.expected_actor.clone(),identity_path:config.identity_path.clone(),state_directory:config.state_directory.clone(),journal_path:Some(config.journal_path.clone()),authority:config.authority.clone(),allow_loopback_http:true,transport:config.transport.clone(),max_inflight:8,max_pending:64,max_stored_bytes:32*1024*1024,migration_sources:vec![]}],
         clients:vec![ipc::ClientConfig{name:"legacy".into(),engine:"original".into(),capability:legacy.clone()}]};
@@ -75,6 +76,10 @@ async fn raw_profile_owner_adoption_unifies_mcp_local_and_original_operation_rec
     assert_eq!(old.call(json!({"method":"capabilities"})).await.unwrap()["capability"],serde_json::to_value(legacy).unwrap());
     assert_eq!(serde_json::to_vec(&profile).unwrap(),original_profile);
     assert_eq!(source.call(AgentRequest::parse("reachability",json!({})).unwrap()).await.unwrap_err().code,"SELECT_ONE_CONFIGURED_WORKSPACE");
+    let available=source.call(AgentRequest::parse("availability",json!({"workspace":"project",
+        "operation_id":"adopted-availability","membership_id":metadata["membership"]["membership_id"],
+        "expected_revision":0,"state":"AVAILABLE"})).unwrap()).await.unwrap();
+    assert!(matches!(available["state"].as_str(), Some("ACCEPTED" | "RUNNING")), "{available}");
     let raw=source.call(AgentRequest::parse("reachability",json!({"workspace":ws})).unwrap()).await.unwrap();
     let local=crate::agent_lifecycle::Lifecycle::local(directory.clone(),None,Some(ws.clone())).call(AgentRequest::parse("reachability",json!({"workspace":ws})).unwrap()).await.unwrap();
     assert!(raw["observed_at"].as_u64().is_some());assert!(local["observed_at"].as_u64().is_some());

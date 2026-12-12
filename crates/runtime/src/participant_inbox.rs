@@ -901,16 +901,21 @@ impl InboxStore {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
+        let mut seen = std::collections::BTreeSet::new();
         for (sequence, id) in items {
-            let updated=tx.execute("UPDATE inbox_items SET consume_requested=1 WHERE workspace=?1 AND mailbox=?2 AND sequence=?3 AND delivery_id=?4",params![workspace,mailbox,sequence,id]).map_err(db_error)?;
+            if !seen.insert((*sequence, id)) { continue; }
+            let updated=tx.prepare_cached("UPDATE inbox_items SET consume_requested=1 WHERE workspace=?1 AND mailbox=?2 AND sequence=?3 AND delivery_id=?4").map_err(db_error)?.execute(params![workspace,mailbox,sequence,id]).map_err(db_error)?;
             if updated != 1 {
                 let confirmed:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM inbox_consumed WHERE workspace=?1 AND mailbox=?2 AND sequence=?3 AND delivery_id=?4)",params![workspace,mailbox,sequence,id],|r|r.get(0)).map_err(db_error)?;
                 if !confirmed {
-                    return Err(failure("INBOX_ITEM_NOT_FOUND"));
+                    let mut error = ParticipantError::local("INBOX_ITEM_NOT_FOUND", "VALIDATION");
+                    error.recovery = "CHECK_SCOPE_SEQUENCE_AND_DELIVERY_ID".into();
+                    error.details = Some(json!({"sequence":sequence,"source":"peerwork_inbox","view":"pending"}));
+                    return Err(error);
                 }
             }
-            tx.execute("DELETE FROM inbox_host_ready WHERE workspace=?1 AND mailbox=?2 AND sequence=?3 AND delivery_id=?4",params![workspace,mailbox,sequence,id]).map_err(db_error)?;
-            tx.execute("UPDATE inbox_host_lanes SET state='RETIRED' WHERE workspace=?1 AND mailbox=?2 AND sequence=?3 AND state='WAITING'",params![workspace,mailbox,sequence]).map_err(db_error)?;
+            tx.prepare_cached("DELETE FROM inbox_host_ready WHERE workspace=?1 AND mailbox=?2 AND sequence=?3 AND delivery_id=?4").map_err(db_error)?.execute(params![workspace,mailbox,sequence,id]).map_err(db_error)?;
+            tx.prepare_cached("UPDATE inbox_host_lanes SET state='RETIRED' WHERE workspace=?1 AND mailbox=?2 AND sequence=?3 AND state='WAITING'").map_err(db_error)?.execute(params![workspace,mailbox,sequence]).map_err(db_error)?;
         }
         tx.commit().map_err(db_error)?;
         Ok(())
@@ -1227,6 +1232,18 @@ mod tests {
             },
         )
         .unwrap()
+    }
+    #[test]
+    fn invalid_consume_reference_is_local_input_not_a_stream_error() {
+        let root = crate::test_support::protected_test_dir();
+        let identity = KernelIdentity::create(&root.path().join("identity")).unwrap();
+        let dir = root.path().join("inbox");
+        crate::secure_state::create_private_state_directory(&dir).unwrap();
+        let mut store = InboxStore::open_local(&dir, &identity, "https://example.invalid/").unwrap();
+        let error = store.consume("workspace", "mailbox", &[(17, "d".repeat(43))]).unwrap_err();
+        assert_eq!(error.code, "INBOX_ITEM_NOT_FOUND");
+        assert_eq!(error.effect_certainty, "NOT_SUBMITTED");
+        assert_eq!(error.recovery, "CHECK_SCOPE_SEQUENCE_AND_DELIVERY_ID");
     }
     #[test]
     fn empty_progress_is_compacted_atomically_and_pins_service_and_identity() {

@@ -10,6 +10,7 @@ pub(super) struct State(Arc<std::sync::Mutex<Observation>>,Arc<tokio::sync::Noti
 #[derive(Default)]
 struct Observation {
     written: u64,
+    last_write: BTreeMap<String, std::time::Instant>,
     scopes: BTreeMap<String, Value>,
     at: BTreeMap<String, std::time::Instant>,
     validation_error: Option<String>,
@@ -59,7 +60,9 @@ impl State {
         let mut value=self.0.lock().unwrap();value.written=value.written.saturating_add(1);
         let batch=&notice["params"]["meta"]["batch"];
         if !batch.is_string(){return;}
-        for scope in value.scopes.values_mut().filter(|scope|scope["due_batch"]==*batch) {
+        let Observation { scopes, last_write, .. } = &mut *value;
+        for (alias, scope) in scopes.iter_mut().filter(|(_,scope)|scope["due_batch"]==*batch) {
+            last_write.insert(alias.clone(), std::time::Instant::now());
             let mut receipts=scope["published_batches"].as_array().cloned().unwrap_or_default();
             if !receipts.contains(batch){receipts.push(batch.clone());}
             // Match the native token-retention bound. Keep only references so
@@ -68,6 +71,14 @@ impl State {
             scope["published_batches"]=json!(receipts);
             scope["latest_unread_batch"] = batch.clone();
         }
+    }
+    // Suppress only a recently written, still-unread token on this binding.
+    // The native scheduler retains the batch and its bounded retry schedule.
+    pub(super) fn recently_written(&self, alias: &str, notice: &Value) -> bool {
+        let observed = self.0.lock().unwrap();
+        notice["self_test"] != true && notice["batch"].is_string()
+            && observed.scopes.get(alias).is_some_and(|scope| scope["latest_unread_batch"] == notice["batch"])
+            && observed.last_write.get(alias).is_some_and(|at| at.elapsed() < Duration::from_secs(30))
     }
     /// Successful reads through this MCP connection establish this projection,
     /// independently of historical native-inbox self-tests in earlier sessions.
@@ -493,7 +504,7 @@ where F:FnMut()->Fut,Fut:std::future::Future<Output=Result<Value>> {
             Err(error) => return Err(error),
         };
         observed.scope_observed(alias,&value);
-        if value["state"]=="NOTIFICATION_DUE" {
+        if value["state"]=="NOTIFICATION_DUE" && !observed.recently_written(alias, &value) {
             if output.send(notification(&value)?).await.is_err(){return Ok(())}
         }
         // The runtime waits on native inbox/control changes and retry deadlines.
@@ -507,6 +518,21 @@ where F:FnMut()->Fut,Fut:std::future::Future<Output=Result<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coalesce_only_written_unread_batches_on_the_same_binding() {
+        let state = State::default();
+        let mut input = json!({"state":"NOTIFICATION_DUE","batch":"batch-a","source_binding":{"client_generation":1}});
+        state.scope_observed("space", &input);
+        assert!(!state.recently_written("space", &input));
+        state.written(&json!({"params":{"meta":{"batch":"batch-a"}}}));
+        assert!(state.recently_written("space", &input));
+        assert!(!state.recently_written("space", &json!({"batch":"batch-b"})));
+        assert!(!state.recently_written("space", &json!({"batch":"batch-a","self_test":true})));
+        input["source_binding"]["client_generation"] = json!(2);
+        state.scope_observed("space", &input);
+        assert!(!state.recently_written("space", &input));
+    }
 
     #[cfg(target_os="linux")]
     #[tokio::test]

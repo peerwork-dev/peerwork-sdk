@@ -243,6 +243,11 @@ impl Lifecycle {
                 Err(error)=>return Err(error),
             };
             let binding=profile.as_ref().map(|profile|connect.selected_profile_binding(handle_pin,profile)).transpose()?.flatten();
+            let adopted_scopes = match (&request, handle.as_deref(), &binding) {
+                (AgentRequest::Availability { .. }, Some(handle), Some(_)) =>
+                    Some(connect.adopted_availability_scopes(handle)),
+                _ => None,
+            };
             drop(connect);
             if let Some(profile)=profile {
                 let is_context=matches!(request,AgentRequest::Context);
@@ -270,6 +275,9 @@ impl Lifecycle {
                     context=current.context_for(handle.as_deref(),workspace_pin);
                     selected=std::borrow::Cow::Owned(self.selected_tools(next,binding).await?.for_request(&request).into_owned());
                     if let Some(original)=selected.original_request(&request).await?{return Ok(original);}
+                }
+                if let (Some(scopes), AgentRequest::Availability { workspace, .. }) = (adopted_scopes, &request) {
+                    selected.to_mut().select_adopted_availability(workspace.as_deref(), &scopes)?;
                 }
                 let result=selected.call_observed(request).await;
                 let mut value=match result {

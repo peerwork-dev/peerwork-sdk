@@ -31,7 +31,8 @@ const DETACHED:u8=12;
 const PROBE:u8=13;
 const PROBE_ACK:u8=14;
 const SCOPE_LEASES:u8=15;
-const IDLE_PROBE:Duration=Duration::from_secs(30);
+// Leave scheduling margin before a 30-second idle cutoff.
+const IDLE_PROBE:Duration=Duration::from_secs(25);
 const PROBE_TIMEOUT:Duration=Duration::from_secs(10);
 const MAX_PROBE_INTERVAL:Duration=Duration::from_secs(60);
 
@@ -467,12 +468,12 @@ mod tests {
         probe.acknowledge(2,now+seconds(1));
         assert_eq!(probe.due,now+seconds(10));
         probe.acknowledge(1,now);
-        assert_eq!(probe.due,now+seconds(30));
-        assert!(probe.probe(now+seconds(30)).is_some());
-        assert_eq!(probe.due,now+seconds(40));
-        assert!(probe.probe(now+seconds(40)).is_some());
-        assert_eq!(probe.due,now+seconds(50));
-        assert!(probe.probe(now+seconds(50)).is_none());
+        assert_eq!(probe.due,now+seconds(25));
+        assert!(probe.probe(now+seconds(25)).is_some());
+        assert_eq!(probe.due,now+seconds(35));
+        assert!(probe.probe(now+seconds(35)).is_some());
+        assert_eq!(probe.due,now+seconds(45));
+        assert!(probe.probe(now+seconds(45)).is_none());
     }
 
     #[test]
@@ -483,8 +484,8 @@ mod tests {
         probe.probe(now).unwrap();
         probe.acknowledge(1,now);
         probe.confirmed_traffic(now+seconds(20));
-        assert_eq!(probe.due,now+seconds(50));
-        probe.confirmed_traffic(now+seconds(49));
+        assert_eq!(probe.due,now+seconds(45));
+        probe.confirmed_traffic(now+seconds(44));
         assert_eq!(probe.due,now+seconds(60));
         probe.probe(now+seconds(60)).unwrap();
         probe.confirmed_traffic(now+seconds(61));

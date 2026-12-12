@@ -298,6 +298,21 @@ impl Store {
         })
     }
 
+    // A host receipt is not an inbox read. Give the host time to read the
+    // batch, but retain a bounded retry if it never observes the token.
+    pub(crate) fn coalesce_receipt(&self, owner: &str, wake: &Wake, now: i64) -> Result<()> {
+        if wake.self_test { return Ok(()); }
+        self.transaction(owner, |s| {
+            if s.revision == wake.revision && s.active.as_ref() == Some(&wake.batch)
+                && s.batches.iter().any(|b| b.wake.batch == wake.batch
+                    && b.wake.attempt == wake.attempt && b.replay_blocked.is_none())
+            {
+                s.retry_at = s.retry_at.max(now.saturating_add(30_000));
+            }
+            Ok(())
+        })
+    }
+
     /// Called for a Bridge result already authenticated and bound to the attempt.
     pub(crate) fn record_replay_block(&self, owner: &str, wake: &Wake, outcome: &Value) -> Result<()> {
         if outcome["replay_blocked"] != true {
@@ -610,6 +625,22 @@ mod tests {
         let test = s.due(owner, heads, 0).unwrap().unwrap();
         assert!(test.self_test);
         assert_eq!(s.observed(owner, &test.batch).unwrap()["state"], "RUNNING");
+    }
+    #[test]
+    fn receipt_coalesces_without_observing_or_suppressing_retry() {
+        let f = Fixture::new();
+        let store = f.open();
+        ready(&store, "owner", &head(0));
+        let first = store.due("owner", &head(1), 0).unwrap().unwrap();
+        store.coalesce_receipt("owner", &first, 100).unwrap();
+        drop(store);
+        let store = f.open();
+        assert!(store.due("owner", &head(1), 4000).unwrap().is_none());
+        let retry = store.due("owner", &head(1), 30100).unwrap().unwrap();
+        assert_eq!(retry.batch, first.batch);
+        store.observed("owner", &retry.batch).unwrap();
+        store.coalesce_receipt("owner", &first, 30200).unwrap();
+        assert!(store.due("owner", &head(2), 30201).unwrap().is_some());
     }
     #[test]
     fn restart_freezes_snapshot_and_reserves_retry_before_io() {

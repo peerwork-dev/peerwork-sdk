@@ -380,6 +380,32 @@ mod tests {
         c.uninstall("worker",&ws,spec).unwrap();assert!(!project.join(".agents/skills/peerwork/SKILL.md").exists());assert!(!external.exists());
     }
     #[test]
+    fn agy_update_migrates_only_the_recorded_legacy_namespace() {
+        let root = crate::test_support::protected_test_dir();
+        let project = root.path().join("project");
+        files::directory(&project, false).unwrap();
+        let mut connect = Connect::open(&root.path().join("local")).unwrap();
+        registration(&mut connect);
+        let ws = "W".repeat(43);
+        let spec = Installation {host:"agy".into(), project:project.clone(), executable:std::env::current_exe().unwrap()};
+        let installed = connect.install("worker", &ws, spec.clone()).unwrap();
+        let name = installed["server_name"].as_str().unwrap();
+        let config = project.join(".agents/mcp_config.json");
+        let mut value = json_config(&config).unwrap();
+        let entries = value["mcpServers"].as_object_mut().unwrap();
+        let original = entries.remove(name).unwrap();
+        entries.insert("peerwork".into(),original);
+        entries.insert("peerwork_peerwork".into(),json!({"command":"unrelated"}));
+        files::replace(&config,&serde_json::to_vec(&value).unwrap()).unwrap();
+        connect.registry.installations.get_mut(&id("worker",&ws,&spec)).unwrap().name="peerwork".into();
+        connect.save().unwrap();
+        update_owned(&mut connect,"worker",&spec.executable).unwrap();
+        let after = json_config(&config).unwrap();
+        assert!(after["mcpServers"].get("peerwork").is_none());
+        assert_eq!(after["mcpServers"]["peerwork_peerwork"]["command"],"unrelated");
+        assert!(after["mcpServers"][name].is_object());
+    }
+    #[test]
     fn identical_preexisting_user_outputs_are_never_claimed_or_removed() {
         let root = crate::test_support::protected_test_dir();
         let project = root.path().join("project");
@@ -559,6 +585,8 @@ pub(super) struct Installed {
     entry_owned: bool,
     #[serde(default)]
     previous_entry: Option<Value>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    previous_name: Option<String>,
     #[serde(default)]
     previous_skill_hash: Option<String>,
     #[serde(default,skip_serializing_if="Option::is_none")]
@@ -1042,6 +1070,11 @@ impl Connect {
         let config_directory=match subdirectory {Some(name)=>project_root.child(name,true,false)?.unwrap(),None=>crate::onboarding_project::Directory::open(&spec.project)?};
         let config = config_directory.path().join(config_name);
         let old_config = config_directory.read(config_name,256*1024,false)?;
+        let legacy = prior.as_ref().filter(|old| spec.host == "agy" && old.entry_owned)
+            .and_then(|old| {
+                if old.committed { Some((&old.name, &old.entry)) }
+                else { old.previous_name.as_ref().zip(old.previous_entry.as_ref()) }
+            }).filter(|(old, _)| *old != &name);
         let new_config = if spec.host == "codex" {
             codex_update(
                 old_config.clone(),
@@ -1056,6 +1089,18 @@ impl Connect {
         } else {
             let mut value = if spec.host=="opencode" && old_config.is_none(){json!({})}else{parse_json_config(old_config.as_deref())?};
             let entries=server_entries(&mut value,&spec.host)?;
+            // Migrate only an unchanged, installer-owned name in the same
+            // project. An unrelated alias or a user edit is never disposable.
+            let mut removed = false;
+            if let Some((old, expected)) = legacy {
+                if let Some(actual) = entries.get(old) {
+                    if actual != expected || entries.contains_key(&name) {
+                        return Err(changed_config(&spec.host, &config, old));
+                    }
+                    entries.remove(old);
+                    removed = true;
+                }
+            }
             let existing = entries.get(&name).unwrap_or(&Value::Null);
             if !existing.is_null()
                 && existing != &wanted
@@ -1066,7 +1111,7 @@ impl Connect {
             {
                 return Err(changed_config(&spec.host,&config,&name));
             }
-            if existing == &wanted {
+            if !removed && existing == &wanted {
                 None
             } else {
                 entries.insert(name.clone(),wanted.clone());
@@ -1131,6 +1176,7 @@ impl Connect {
             skill_hash: hash,
             committed: false,
             entry_owned,
+            previous_name: legacy.map(|(old, _)| old.clone()),
             previous_entry: prior.as_ref().map(|p| {
                 if p.committed {
                     p.entry.clone()
@@ -1153,7 +1199,7 @@ impl Connect {
         // recorded only after our own successful write; ambiguous first-write
         // crashes conservatively retain files rather than claiming ownership.
         if prior.as_ref().is_none_or(|p| {
-            p.entry != record.entry
+            p.name != record.name || p.entry != record.entry
                 || p.skill_hash != record.skill_hash
                 || p.entry_owned != record.entry_owned
                 || p.project_identity.as_ref() != Some(&project_identity)
@@ -1207,6 +1253,8 @@ impl Connect {
             result["host_delivery"]=json!("VERIFY_BOUND_OPENCODE_SESSION");
         }
         if spec.host=="agy" {
+            result["namespace_migration"] = json!({"previous_owned_name":legacy.map(|(old,_)|old),
+                "active_name":name,"running_host":"REFRESH_REQUIRED"});
             result["background_receiving"]=json!({"state":"ARM_IN_CURRENT_CONVERSATION","tool":"peerwork_listen",
                 "arguments":{},"transport":"MCP_BACKGROUND_TOOL","requires_unbound_native_inbox":true,
                 "next_action":"REFRESH_ORIGINAL_MCP_THEN_ARM_LISTENER_AND_READ_SELF_TEST_BATCH",
