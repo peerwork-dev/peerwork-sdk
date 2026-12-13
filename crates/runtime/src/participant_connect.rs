@@ -21,6 +21,8 @@ mod approval;
 mod install;
 #[path = "participant_connect_update.rs"]
 mod update;
+#[path = "participant_live_delivery.rs"]
+pub mod live_delivery;
 #[path = "participant_connect_startup.rs"]
 pub(crate) mod startup;
 pub use approval::AuthorizationRequest;
