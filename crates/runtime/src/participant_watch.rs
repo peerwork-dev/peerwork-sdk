@@ -385,6 +385,26 @@ impl Slot {
         self.notify();
         Ok(())
     }
+    fn end_link(&mut self, normal_rotation: bool, now: Instant) {
+        let verified = self.link_verified;
+        self.link_verified = false;
+        if !self.connection_lease { return; }
+        self.connection_lease = false;
+        // Probe grants stop at stream expiry. A separately confirmed mailbox
+        // pulse can still cover the next signed grant request. Never carry
+        // link verification or a socket extension into the new generation.
+        let remaining = self.lease_until.map(|until| until.saturating_duration_since(now));
+        if normal_rotation && verified && !self.pulse_busy && self.pulse_failures == 0
+            && self.published_presence_version == Some(self.presence.version)
+            && remaining.is_some_and(|d| d > Duration::from_secs(4) && d <= Duration::from_secs(15))
+        {
+            self.next_control = self.presence.next_pulse(now + Duration::from_secs(1));
+        } else {
+            self.lease_until = None;
+            self.next_control = now;
+        }
+    }
+
     // Send the previous observation while asking for the next exact proof.
     // Two 6.75s intervals leave 1.5s before the 15s key freshness limit.
     // The existing ten-second signed read remains armed until a verified reply.
@@ -1272,7 +1292,11 @@ pub(crate) async fn run(
                                     }
                                 }
                             },
-                            Work::Stream(value)=>{stream_running=false;active_generation=None;stream_cancel=None;scope_updates=None;stream_scopes.clear();
+                            Work::Stream(value)=>{
+                                let rotation=value.is_ok()&&active_generation.is_some()
+                                    &&stream_cancel.as_ref().is_some_and(|c|!c.is_cancelled())
+                                    &&matches!(active_stream,Some(ReceivingStream::Compact(_)));
+                                stream_running=false;active_generation=None;stream_cancel=None;scope_updates=None;stream_scopes.clear();
                                 if matches!(active_stream.take(),Some(ReceivingStream::Compact(_)))&&value.is_err(){
                                     compact_retry.failed("COMPACT_STREAM_FAILED",jitter_seed,Instant::now());
                                 }
@@ -1280,8 +1304,7 @@ pub(crate) async fn run(
                                 let fatal=value.as_ref().err().is_some_and(|e|!e.retryable);
                                 let now = Instant::now();
                                 stream_retry = now + stream_backoff.disconnected(now, value.as_ref().err());
-                                for s in slots.values_mut().filter(|s|!s.blocked&&s.receive_fault.is_none()){s.link_verified=false;s.disconnects=s.disconnects.saturating_add(1);
-                                    if s.connection_lease{s.connection_lease=false;s.lease_until=None;s.next_control=Instant::now();}
+                                for s in slots.values_mut().filter(|s|!s.blocked&&s.receive_fault.is_none()){s.end_link(rotation,now);s.disconnects=s.disconnects.saturating_add(1);
                                     if value.is_err(){s.full_keys_at=None;s.next_keys=Instant::now();}
                                     if fatal{s.fail(Failure{no_effect:false,code:code.clone().unwrap_or_else(||"STREAM_VERIFICATION_FAILED".into()),retryable:false});}
                                     else{s.state("RECONNECTING",code.clone());
@@ -2119,6 +2142,26 @@ mod reliability_tests {
         gap.begin(12);
         gap.stored(12, 12, false, 0);
         assert_eq!(gap.report()["recovered_items"], 0);
+    }
+    #[test]
+    fn rotation_only_reuses_a_live_mailbox_lease_for_a_bounded_retry() {
+        let now = Instant::now();
+        for (normal, verified, changed, seconds, keep) in [
+            (true,true,false,9,true), (false,true,false,9,false),
+            (true,false,false,9,false), (true,true,true,9,false),
+            (true,true,false,4,false), (true,true,false,60,false),
+        ] {
+            let mut slot = selected();
+            slot.link_verified = verified;
+            slot.connection_lease = true;
+            slot.published_presence_version = (!changed).then_some(slot.presence.version);
+            let until = now + Duration::from_secs(seconds);
+            slot.lease_until = Some(until);
+            slot.end_link(normal,now);
+            assert!(!slot.link_verified && !slot.connection_lease);
+            assert_eq!(slot.lease_until,keep.then_some(until));
+            assert_eq!(slot.next_control,if keep {now+Duration::from_secs(1)} else {now});
+        }
     }
     #[test]
     fn stable_verified_stream_clears_backoff_but_flapping_does_not() {
