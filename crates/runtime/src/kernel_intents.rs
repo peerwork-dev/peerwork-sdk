@@ -1235,7 +1235,7 @@ mod tests {
         let current=peer.verified_pending(&command_id,&kid,discovery.audience_utf16()).unwrap().unwrap();
         assert_eq!(peer.accepted_response(&current,&receipt_key).unwrap().unwrap().intent_digest(),initial.intent_digest);
         let mut equivocation=result.clone();equivocation["status"]=json!("REJECTED_NO_EFFECT");
-        assert!(matches!(peer.record_verified_response(&current,&response(&equivocation),&receipt_key),Err(JournalError::InvalidReceipt)));
+        assert!(matches!(peer.record_verified_response(&current,&response(&equivocation),&receipt_key),Err(JournalError::ReceiptMismatch)));
         assert_eq!(peer.db.query_row("SELECT count(*) FROM kernel_intent_attempts",[],|r|r.get::<_,i64>(0)).unwrap(),1);
         journal.audit_integrity().unwrap();drop(peer);drop(journal);
         let journal=KernelIntentJournal::open(&path).unwrap();let current=journal.verified_pending(&command_id,&kid,discovery.audience_utf16()).unwrap().unwrap();

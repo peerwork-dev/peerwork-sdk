@@ -1282,7 +1282,8 @@ mod tests {
             CanonicalPath::RESPONSE,
         )
         .unwrap();
-        let invalid = b"{\"command_id\":\"wrong\",\"receipt\":\"invalid\",\"result\":{}}".to_vec();
+        // Isolate malformed signature encoding from a result schema mismatch.
+        let invalid = serde_json::to_vec(&json!({"command_id":command_id,"receipt":"invalid","result":result})).unwrap();
         let discovery = discovery_wire(&kid, &[]);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
