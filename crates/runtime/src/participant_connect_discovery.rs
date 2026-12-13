@@ -1608,13 +1608,15 @@ pub(super) fn recovery_index(project:&Path, original:&Connect, participant:&str,
     if dir==original.directory {return Ok(None);}
     Connect::inspect(&dir)?;
     let index=Connect::open(&dir)?;
-    let changed=||local("PROJECT_RECOVERY_EVIDENCE_CHANGED");
-    let target=index.registry.project_target.as_ref().ok_or_else(changed)?;
+    use super::install::project_recovery::changed;
+    let target=index.registry.project_target.as_ref().ok_or_else(||changed("INDEX_TARGET"))?;
     if target.directory!=original.directory || target.participant!=participant
         || original.registry.participants.get(participant)!=Some(&target.registration)
-        || target.binding.as_ref().is_some_and(|v|original.registry.verified_bindings.get(participant)!=Some(v))
-        || !index.registry.project_identity.as_ref().is_some_and(|v|v==old||v==current) {
-        return Err(changed());
+        || target.binding.as_ref().is_some_and(|v|original.registry.verified_bindings.get(participant)!=Some(v)) {
+        return Err(changed("INDEX_BINDING"));
+    }
+    if !index.registry.project_identity.as_ref().is_some_and(|v|v==old||v==current) {
+        return Err(changed("INDEX_IDENTITY"));
     }
     Ok(Some(index))
 }

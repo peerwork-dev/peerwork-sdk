@@ -5025,12 +5025,14 @@ async fn one_time_recipient_recovers_and_follows_the_next_rotation() {
     let a = crate::test_support::protected_test_dir();
     let b = crate::test_support::protected_test_dir();
     let owner = ParticipantClient::open(configuration(a.path(), &service.origin)).await.unwrap();
-    let worker = ParticipantClient::open(configuration(b.path(), &service.origin)).await.unwrap();
+    let worker_config=configuration(b.path(), &service.origin);
+    let worker = ParticipantClient::open(worker_config.clone()).await.unwrap();
     let created = mutate(&owner, "space", "structure.workspace.create", &Scope::default(),
         json!({"name":"Rotation coverage"})).await;
     let ws = created["workspace_id"].as_str().unwrap().to_owned();
     let scope = Scope { workspace_id:Some(ws.clone()), ..Default::default() };
     mutate(&owner, "first", "participant.keys.rotate", &scope, json!({})).await;
+    mutate(&owner, "initial-rotation", "participant.keys.rotate", &scope, json!({})).await;
     let request = worker.request(Invoke::new("initial", "participant.access.request",
         scope.clone(), json!({"label":"One time"}))).await.unwrap();
     mutate(&owner, "once", "participant.access.approve", &scope,
@@ -5055,12 +5057,12 @@ async fn one_time_recipient_recovers_and_follows_the_next_rotation() {
         assert_eq!(error.details.unwrap()["retryable"], false);
     }
     let coverage = selected(&owner, "structure.content-key.delivery.get", &scope,
-        json!({"epoch":2})).await;
+        json!({"epoch":3})).await;
     assert_eq!(coverage["coverage"]["members"], json!([{
         "actor_id":worker.actor_id(),"granted":false,"registration":"NOT_REGISTERED"
     }]));
     let options = WatchOptions {
-        workspace_id:ws, mailbox_id:grant["mailbox"]["mailbox_id"].as_str().unwrap().into(),
+        workspace_id:ws.clone(), mailbox_id:grant["mailbox"]["mailbox_id"].as_str().unwrap().into(),
         membership_id:grant["mailbox"]["membership_id"].as_str().unwrap().into(),
         consumer_id:"rotate-worker".into(), host_destination:None,
     };
@@ -5068,18 +5070,64 @@ async fn one_time_recipient_recovers_and_follows_the_next_rotation() {
     let missing = watch_until(&mut watch, |s| s.presence["body_key"]["state"]=="MISSING").await;
     assert_eq!(missing.presence["body_key"]["code"], "CONTENT_KEY_FOLLOW_NOT_REGISTERED");
     assert_eq!(missing.presence["body_key"]["next_actor"], "OWNER");
+    let room=peerwork_core::communication::space_conversation_id(&ws).unwrap();
+    let post=|id:&str, target:&str, text:&str| {
+        let mut request=Invoke::new(id,"structure.conversation.post",scope.clone(),json!({
+            "conversation_id":room,"audience":"SPACE_MEMBERS","thread_root":null,"reply_to":null,
+            "context":null,"mentions":[target],"delivery_mode":"MENTIONS","content":{"mode":"WORKSPACE_E2EE"}
+        }));
+        request.plaintext_message=Some(text.into());
+        request
+    };
+    let handoff=post("handoff",worker.actor_id(),"synthetic handoff 573");
+    let history=|id:&str| Invoke::new(id,"structure.conversation.messages.read",scope.clone(),json!({"conversation_id":room,"limit":8}));
+    let sent=structure(&owner.invoke(handoff,Duration::from_secs(10)).await.unwrap());
+    let pending=worker.request(history("before-recovery")).await.unwrap();
+    let unavailable=&pending["result"]["opened_messages"][0];
+    assert_eq!(unavailable["message_id"],sent["message_id"]);
+    assert_eq!(unavailable["state"],"KEY_UNAVAILABLE");
+    assert_eq!(unavailable["key_id"],current_key);
+    assert!(unavailable["text"].is_null());
+    worker.unwatch(&options).await.unwrap();
+    drop(watch);
+    worker.close().await.unwrap();
+    drop(worker);
+    #[cfg(target_os="linux")]
+    let fresh=request_after_remount(&worker_config,&ws,&scope).await;
+    let worker=ParticipantClient::open(worker_config).await.unwrap();
+    #[cfg(not(target_os="linux"))]
     let fresh = worker.request(Invoke::new("refresh", "participant.access.request",
         scope.clone(), json!({"label":"Ongoing","existing_recipient_only":true}))).await.unwrap();
+    let mut watch=worker.watch(options.clone()).await.unwrap();
+    assert!(fresh["request_jws"].is_string());
+    assert!(fresh["recipient_key_id"].is_string());
     assert_eq!(fresh["recipient_key_id"],request["recipient_key_id"]);
     mutate(&owner, "follow", "participant.access.approve", &scope,
         json!({"request_jws":fresh["request_jws"],"mode":"KEYS_ONLY","follow_current_key":true})).await;
     watch_until(&mut watch, |s| s.presence["body_key"]["state"]=="READY"
         && s.presence["body_key"]["key_id"]==current_key).await;
+
+    let read=worker.request(history("handoff-read")).await.unwrap();
+    let verified=|response:&Value, message:&Value, sender:&str| {
+        let opened=response["result"]["opened_messages"].as_array().unwrap().iter()
+            .find(|v|v["message_id"]==message["message_id"]).unwrap();
+        assert_eq!(opened["state"],"OPENED");
+        assert_eq!(opened["assurance"],"AUTHOR_SIGNATURE_AND_AEAD");
+        assert_eq!(opened["key_id"],current_key);
+        assert_eq!(opened["routing"]["sender"],sender);
+        opened["text"].as_str().unwrap().to_owned()
+    };
+    let text=verified(&read,&sent,owner.actor_id());
+    assert_eq!(text,"synthetic handoff 573");
+    let receipt=post("receipt",owner.actor_id(),&format!("read {text}"));
+    let acknowledged=structure(&worker.invoke(receipt,Duration::from_secs(10)).await.unwrap());
+    let checked=owner.request(history("receipt-read")).await.unwrap();
+    assert_eq!(verified(&checked,&acknowledged,worker.actor_id()),"read synthetic handoff 573");
     mutate(&owner, "third", "participant.keys.rotate", &scope, json!({})).await;
     let ready = watch_until(&mut watch, |s| s.presence["body_key"]["state"]=="READY"
-        && s.presence["body_key"]["epoch"]==3).await;
+        && s.presence["body_key"]["epoch"]==4).await;
     assert!(ready.presence["body_key"]["code"].is_null());
-    let covered = selected(&owner, "structure.content-key.delivery.get", &scope,json!({"epoch":3})).await;
+    let covered = selected(&owner, "structure.content-key.delivery.get", &scope,json!({"epoch":4})).await;
     assert_eq!(covered["coverage"]["members"],json!([{
         "actor_id":worker.actor_id(),"granted":true,"registration":"ACTIVE"
     }]));
@@ -5087,3 +5135,8 @@ async fn one_time_recipient_recovers_and_follows_the_next_rotation() {
     worker.close().await.unwrap();
     owner.close().await.unwrap();
 }
+
+#[path="participant_recovery_fixture.rs"]
+mod recovery_fixture;
+#[cfg(target_os="linux")]
+use recovery_fixture::request_after_remount;
