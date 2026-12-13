@@ -2947,20 +2947,6 @@ async fn native_presence_selftests_empty_receiver_imports_authorized_keys_and_tr
         .await
         .unwrap();
     mutate(&owner,"presence-approve","participant.access.approve",&scope,json!({"request_jws":requested["request_jws"],"follow_current_key":false,"deliver_content_keys":false})).await;
-    for (op, action, body) in [
-        ("prepare-gap", "participant.keys.prepare", json!({})),
-        ("accept-gap", "participant.keys.accept", json!({"owner_id":owner.actor_id(),"key_ids":[current_key]})),
-    ] {
-        let error = worker.request(Invoke::new(op, action, scope.clone(), body)).await.unwrap_err();
-        assert_eq!(error.code, "CONTENT_KEY_FOLLOW_NOT_REGISTERED");
-        assert_eq!(error.recovery, "REQUEST_OWNER_KEY_AUTHORIZATION");
-        assert_eq!(error.details.unwrap()["retryable"], false);
-    }
-    let coverage = selected(&owner, "structure.content-key.delivery.get", &scope,
-        json!({"epoch":meta["content_key_head"]["epoch"]})).await;
-    assert_eq!(coverage["coverage"]["members"], json!([{
-        "actor_id":worker.actor_id(),"granted":false,"registration":"NOT_REGISTERED"
-    }]));
     let member = selected(&worker, "structure.workspace.get", &scope, json!({})).await;
     let owner_box=mutate(&owner,"presence-owner-mail","structure.communication.grant.set",&scope,json!({"actor_id":owner.actor_id(),"membership_id":meta["membership"]["membership_id"],"expected_revision":null,"send":true,"receive":true})).await["mailbox"].clone();
     let worker_box=mutate(&owner,"presence-worker-mail","structure.communication.grant.set",&scope,json!({"actor_id":worker.actor_id(),"membership_id":member["membership"]["membership_id"],"expected_revision":null,"send":true,"receive":true})).await["mailbox"].clone();
@@ -3042,7 +3028,6 @@ async fn native_presence_selftests_empty_receiver_imports_authorized_keys_and_tr
     })
     .await;
     assert_eq!(missing["presence"]["reachability"], "UNCONFIRMED");
-    assert_eq!(missing["presence"]["body_key"]["code"], "CONTENT_KEY_FOLLOW_NOT_REGISTERED");
     assert_eq!(
         service.counts().await["events"],
         before["events"],
@@ -4412,12 +4397,13 @@ async fn connect_combined_admission_code_approves_once_and_agent_inbox_needs_no_
         "protocols":[{"alias":"work","instance_id":adopted["instance_id"],"role":"WORKER"}]})).unwrap();
     let pending=worker.run_agent(request.clone()).await.unwrap();assert_eq!(pending["blocker"]["code"],"ADMISSION_APPROVAL_REQUIRED","{pending}");
     assert!(service.counts().await["actions"]["structure.member.set"].is_null(),"a request cannot admit itself");
+    assert_eq!(pending["details"]["authorization_request"]["follow_current_key"],true);
     let code=pending["details"]["authorization_code"].clone();
     let approval=AgentRequest::parse("connect_approve",json!({"participant":"owner","approval_id":"one-human-approval","request":code})).unwrap();
     let (participant,approval_id,authorization)=match approval{AgentRequest::ConnectApprove{participant,approval_id,request}=>(participant,approval_id,request),_=>unreachable!()};
     let mut owner=Connect::open(&root.path().join("owner-local")).unwrap();
     owner.register("owner",Registration{origin:service.origin.clone(),actor_id:owner_config.expected_actor.clone(),endpoint_path:ready.client_endpoints["owner"].clone()}).await.unwrap();
-    let mut invalid=pending["details"]["authorization_request"].clone();invalid["body_keys_required"]=json!(false);invalid["key_request"]=Value::Null;
+    let mut invalid=pending["details"]["authorization_request"].clone();invalid["body_keys_required"]=json!(false);invalid["follow_current_key"]=json!(false);invalid["key_request"]=Value::Null;
     invalid["missing"].as_array_mut().unwrap().iter_mut().filter(|d|d["kind"]=="BUSINESS_ROLE").for_each(|d|d["role"]=json!("NOT_A_ROLE"));
     let invalid=crate::participant_connect::AuthorizationRequest::from_input(invalid).unwrap();
     let failure=owner.approve("owner","invalid-role-before-admission",invalid).await.unwrap_err();assert_eq!(failure.code,"PROTOCOL_ROLE_NOT_FOUND");
@@ -5031,3 +5017,72 @@ async fn unified_events_native_subscriptions_watch_consumption_and_exact_stop() 
 
 #[path="participant_single_entry_approval_http_tests.rs"]
 mod single_entry_approval;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires synthetic PostgreSQL and real product HTTP"]
+async fn one_time_recipient_recovers_and_follows_the_next_rotation() {
+    let service = Service::start();
+    let a = crate::test_support::protected_test_dir();
+    let b = crate::test_support::protected_test_dir();
+    let owner = ParticipantClient::open(configuration(a.path(), &service.origin)).await.unwrap();
+    let worker = ParticipantClient::open(configuration(b.path(), &service.origin)).await.unwrap();
+    let created = mutate(&owner, "space", "structure.workspace.create", &Scope::default(),
+        json!({"name":"Rotation coverage"})).await;
+    let ws = created["workspace_id"].as_str().unwrap().to_owned();
+    let scope = Scope { workspace_id:Some(ws.clone()), ..Default::default() };
+    mutate(&owner, "first", "participant.keys.rotate", &scope, json!({})).await;
+    let request = worker.request(Invoke::new("initial", "participant.access.request",
+        scope.clone(), json!({"label":"One time"}))).await.unwrap();
+    mutate(&owner, "once", "participant.access.approve", &scope,
+        json!({"request_jws":request["request_jws"],"follow_current_key":false})).await;
+    let prepare = worker.request(Invoke::new("prepare", "participant.keys.prepare",
+        scope.clone(), json!({}))).await.unwrap();
+    assert_eq!(prepare["state"], "READY");
+    let member = selected(&worker, "structure.workspace.get", &scope, json!({})).await;
+    let grant = mutate(&owner, "communication", "structure.communication.grant.set", &scope,
+        json!({"actor_id":worker.actor_id(),"membership_id":member["membership"]["membership_id"],
+            "expected_revision":null,"send":true,"receive":true})).await;
+    mutate(&owner, "second", "participant.keys.rotate", &scope, json!({})).await;
+    let meta = selected(&owner, "structure.workspace.get", &scope, json!({})).await;
+    let current_key = meta["content_key_head"]["key_id"].clone();
+    for (op, action, body) in [
+        ("prepare-gap", "participant.keys.prepare", json!({})),
+        ("accept-gap", "participant.keys.accept", json!({"owner_id":owner.actor_id(),"key_ids":[current_key]})),
+    ] {
+        let error = worker.request(Invoke::new(op, action, scope.clone(), body)).await.unwrap_err();
+        assert_eq!(error.code, "CONTENT_KEY_FOLLOW_NOT_REGISTERED");
+        assert_eq!(error.recovery, "REQUEST_OWNER_KEY_AUTHORIZATION");
+        assert_eq!(error.details.unwrap()["retryable"], false);
+    }
+    let coverage = selected(&owner, "structure.content-key.delivery.get", &scope,
+        json!({"epoch":2})).await;
+    assert_eq!(coverage["coverage"]["members"], json!([{
+        "actor_id":worker.actor_id(),"granted":false,"registration":"NOT_REGISTERED"
+    }]));
+    let options = WatchOptions {
+        workspace_id:ws, mailbox_id:grant["mailbox"]["mailbox_id"].as_str().unwrap().into(),
+        membership_id:grant["mailbox"]["membership_id"].as_str().unwrap().into(),
+        consumer_id:"rotate-worker".into(), host_destination:None,
+    };
+    let mut watch = worker.watch(options.clone()).await.unwrap();
+    let missing = watch_until(&mut watch, |s| s.presence["body_key"]["state"]=="MISSING").await;
+    assert_eq!(missing.presence["body_key"]["code"], "CONTENT_KEY_FOLLOW_NOT_REGISTERED");
+    assert_eq!(missing.presence["body_key"]["next_actor"], "OWNER");
+    let fresh = worker.request(Invoke::new("refresh", "participant.access.request",
+        scope.clone(), json!({"label":"Ongoing"}))).await.unwrap();
+    mutate(&owner, "follow", "participant.access.approve", &scope,
+        json!({"request_jws":fresh["request_jws"],"mode":"KEYS_ONLY","follow_current_key":true})).await;
+    watch_until(&mut watch, |s| s.presence["body_key"]["state"]=="READY"
+        && s.presence["body_key"]["key_id"]==current_key).await;
+    mutate(&owner, "third", "participant.keys.rotate", &scope, json!({})).await;
+    let ready = watch_until(&mut watch, |s| s.presence["body_key"]["state"]=="READY"
+        && s.presence["body_key"]["epoch"]==3).await;
+    assert!(ready.presence["body_key"]["code"].is_null());
+    let covered = selected(&owner, "structure.content-key.delivery.get", &scope,json!({"epoch":3})).await;
+    assert_eq!(covered["coverage"]["members"],json!([{
+        "actor_id":worker.actor_id(),"granted":true,"registration":"ACTIVE"
+    }]));
+    worker.unwatch(&options).await.unwrap();
+    worker.close().await.unwrap();
+    owner.close().await.unwrap();
+}
