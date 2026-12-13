@@ -1457,7 +1457,9 @@ mod process_tests {
         let old = crate::test_support::protected_test_dir();
         let prior = old.path().join("prior");
         std::fs::rename(home, &prior).unwrap();
-        create_private_state_directory(home).unwrap();
+        let replacement = old.path().join("replacement");
+        create_private_state_directory(&replacement).unwrap();
+        std::fs::rename(replacement, home).unwrap();
         for item in std::fs::read_dir(&prior).unwrap() {
             let item = item.unwrap();
             std::fs::rename(item.path(), home.join(item.file_name())).unwrap();
