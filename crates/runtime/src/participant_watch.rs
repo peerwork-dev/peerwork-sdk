@@ -386,13 +386,13 @@ impl Slot {
         Ok(())
     }
     // Send the previous observation while asking for the next exact proof.
-    // Two six-second intervals fit inside the 15-second key freshness window.
+    // Two 6.75s intervals leave 1.5s before the 15s key freshness limit.
     // The existing ten-second signed read remains armed until a verified reply.
     fn key_probe_due(&self, now: Instant) -> bool {
         self.connection_lease && self.link_verified && self.full_keys_at.is_some()
             && self.last_key_probe != Some(self.next_keys)
             && self.next_keys > now && self.next_keys <= now + Duration::from_secs(4)
-            && self.presence.keys_at.is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(6))
+            && self.presence.keys_at.is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_millis(6750))
     }
     fn missing_keys(&mut self) {
         let mut data = self.presence.local()["body_key"].clone();
@@ -2174,7 +2174,7 @@ mod reliability_tests {
         slot.link_verified = true;
         slot.next_keys = now + Duration::from_secs(10);
         slot.presence.keys_at = Some(now);
-        let due = now + Duration::from_secs(6);
+        let due = now + Duration::from_millis(6750);
         assert!(!slot.key_probe_due(due));
         slot.full_keys_at = Some(now);
         assert!(!slot.key_probe_due(now + Duration::from_secs(5)));
