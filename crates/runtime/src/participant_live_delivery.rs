@@ -231,8 +231,17 @@ async fn review(s: &Selection<'_>, submitted: &mut bool) -> Result<Value> {
         .call(json!({"method":"delivery","mode":"resume","options":watch}))
         .await?;
     let after = status(&client, &watch).await?;
-    result["state"] = if response["destinations"][0]["destination_digest"] == destination(&watch)
-        && response["destinations"][0]["revision"] == after["revision"]
+    // Resume installs a probe. Its admission and acknowledgement each
+    // advance the revision and can precede our status readback.
+    let receipt = &response["destinations"][0];
+    let expected = before["revision"].as_u64().and_then(|v| v.checked_add(1));
+    result["resume_revision"] = receipt["revision"].clone();
+    result["state"] = if receipt["destination_digest"] == destination(&watch)
+        && receipt["state"] == "VERIFYING"
+        && receipt["self_test_requested"] == true
+        && expected.is_some()
+        && receipt["revision"].as_u64() == expected
+        && after["revision"].as_u64() >= expected
         && after["target_fingerprint"] == before["target_fingerprint"]
     {
         match after["control_state"].as_str() {
