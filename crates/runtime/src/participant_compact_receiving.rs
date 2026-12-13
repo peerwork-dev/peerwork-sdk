@@ -262,6 +262,12 @@ fn encode_short_batch(batch: Vec<u8>, anchors: &mut HashMap<u8, [u8; 29]>, heads
     short.unwrap_or(batch)
 }
 
+fn short_probe_ttl(data:&[u8],combined:bool)->Option<Duration>{
+    if !combined || data.len()!=10 || data[0]!=SHORT_RECEIPT {return None;}
+    let millis=u64::from(u16::from_be_bytes([data[8],data[9]]))*2;
+    (60_000..=CONNECTION_LEASE_MS).contains(&millis).then(||Duration::from_millis(millis))
+}
+
 fn expand_short_receipt(data: &[u8], pending: &HashMap<u8, PendingReceipt>) -> Option<[u8; 22]> {
     if data.len() != 8 || data[0] & 0xf8 != SHORT_RECEIPT { return None; }
     let slot = data[0] & 7;
@@ -376,8 +382,8 @@ pub(crate) async fn connect(transport:&HttpTransport,token:&str,stream_id:&str,i
                 [ACCEPTED,1] if scoped=>Some((true,false,false,None)),
                 [ACCEPTED,3] if scoped&&connection_lease=>Some((true,true,false,None)),
                 [ACCEPTED,7] if scoped&&connection_lease&&batched=>Some((true,true,true,None)),
-                [ACCEPTED,15] if scoped&&connection_lease&&batched&&pins.len()==1=>
-                    Some((true,true,true,Some(challenge[1..].try_into().ok()?))),
+                [ACCEPTED,mode @ (15|31)] if scoped&&connection_lease&&batched&&pins.len()==1=>
+                    Some((true,true,true,Some((challenge[1..].try_into().ok()?,*mode==31)))),
                 _=>None,
             }
         };
@@ -395,12 +401,13 @@ pub(crate) async fn connect(transport:&HttpTransport,token:&str,stream_id:&str,i
 
 fn drive<S>(
     mut socket:WebSocketStream<S>,pins:Vec<MailboxPins>,cancel:KernelCancellationToken,
-    mut deadline:tokio::time::Instant,batched:bool,scoped:bool,connection_lease:bool,short:bool,rotation:Option<[u8;32]>,
+    mut deadline:tokio::time::Instant,batched:bool,scoped:bool,connection_lease:bool,short:bool,rotation:Option<([u8;32],bool)>,
 )->(CompactChannel,mpsc::Receiver<Input>)
 where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
 {
     let (requests,mut rx)=mpsc::channel::<Request>(8);
     let (delivery,frames)=mpsc::channel(8);
+    let combined=rotation.is_some_and(|(_,enabled)|enabled);
     let (rotate,mut rotations)=mpsc::channel(1);
     let (changes,mut change_rx)=mpsc::channel(1);
     let scopes=Arc::new(Mutex::new(pins.into_iter().map(Some).collect::<Vec<_>>()));
@@ -511,9 +518,23 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
                         if !deliver_receipt(&data,&mut pending,&mut heads){break;}
                     },
                     Some(Ok(Message::Binary(data))) if short && data.first().is_some_and(|v|v & 0xf8 == SHORT_RECEIPT)=>{
-                        let Some(receipt)=expand_short_receipt(&data,&pending) else{break;};
+                        let ttl=short_probe_ttl(&data,combined);
+                        let body=if ttl.is_some(){&data[..8]}else{&data[..]};
+                        let Some(receipt)=expand_short_receipt(body,&pending) else{break;};
                         if !deliver_receipt(&receipt,&mut pending,&mut heads){break;}
-                        if let Some(probe)=&mut keepalive{probe.confirmed_traffic(tokio::time::Instant::now());}
+                        let now=tokio::time::Instant::now();
+                        if let (Some(ttl),Some(probe))=(ttl,keepalive.as_mut()){
+                            let Ok(scopes)=channel_scopes.lock() else{break;};
+                            if let [Some(pin)]=scopes.as_slice(){
+                                // Match the normal probe's propagation reserve and expiry cap.
+                                let until=(now+(ttl-PROBE_TIMEOUT)).min(deadline);
+                                if delivery.try_send(Input::Leases(vec![(pin.clone(),until.into_std())])).is_err(){break;}
+                                if probe.pending.is_none(){
+                                    probe.last_sent=probe.last_sent.max(now-PROBE_TIMEOUT);
+                                }
+                            }
+                        }
+                        if let Some(probe)=&mut keepalive{probe.confirmed_traffic(now);}
                     },
                     Some(Ok(Message::Binary(data))) if batched&&data.first()==Some(&RECEIPT_BATCH)=>{
                         if !deliver_receipt_batch(&data,&mut pending,&mut heads){break;}
@@ -558,13 +579,30 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
             }
         }
     });
-    (CompactChannel{scopes,rotation:rotation.map(|challenge|(challenge,rotate)),changes:scoped.then_some(changes),requests,connection},frames)
+    (CompactChannel{scopes,rotation:rotation.map(|(challenge,_)|(challenge,rotate)),changes:scoped.then_some(changes),requests,connection},frames)
 }
 
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn combined_probe_requires_a_negotiated_single_scope_and_a_bounded_lease() {
+        let mut wire=[0;10];
+        wire[0]=SHORT_RECEIPT;
+        wire[8..].copy_from_slice(&45000u16.to_be_bytes());
+        assert_eq!(short_probe_ttl(&wire,true),Some(Duration::from_secs(90)));
+        assert!(short_probe_ttl(&wire,false).is_none());
+        assert!(short_probe_ttl(&wire[..8],true).is_none());
+        wire[0]+=1;
+        assert!(short_probe_ttl(&wire,true).is_none());
+        wire[0]=SHORT_RECEIPT;
+        for invalid in [29999u16,45001] {
+            wire[8..].copy_from_slice(&invalid.to_be_bytes());
+            assert!(short_probe_ttl(&wire,true).is_none());
+        }
+    }
 
     #[test]
     fn signed_rotation_binds_the_connection_and_cannot_revive_an_expired_stream() {

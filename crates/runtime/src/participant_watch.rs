@@ -385,6 +385,14 @@ impl Slot {
         self.notify();
         Ok(())
     }
+    fn confirm_connection_lease(&mut self, until: Instant) {
+        // The server only raises lease_until. A probe near the signed grant
+        // boundary can carry less time than an already confirmed mailbox
+        // pulse after subtracting the probe's propagation reserve.
+        self.connection_lease = true;
+        self.lease_until = Some(self.lease_until.map_or(until, |prior| prior.max(until)));
+    }
+
     fn end_link(&mut self, normal_rotation: bool, now: Instant) {
         let verified = self.link_verified;
         self.link_verified = false;
@@ -1075,8 +1083,7 @@ pub(crate) async fn run(
                             for (pin,until) in leases.into_iter().filter(|(_,until)|*until>Instant::now()){
                                 if let Some(slot)=slots.get_mut(&format!("{}:{}",pin.workspace_id,pin.mailbox_id))
                                     .filter(|s|s.enabled&&s.binding.pins.as_ref().is_some_and(|value|participant_compact_receiving::same_scope(value,&pin))){
-                                    slot.connection_lease=true;
-                                    slot.lease_until=Some(until);
+                                    slot.confirm_connection_lease(until);
                                 }
                             }
                         }
@@ -2169,6 +2176,22 @@ mod reliability_tests {
         gap.begin(12);
         gap.stored(12, 12, false, 0);
         assert_eq!(gap.report()["recovered_items"], 0);
+    }
+    #[test]
+    fn late_probe_cannot_shorten_an_already_confirmed_mailbox_pulse() {
+        let now=Instant::now();
+        let mut slot=selected();
+        let pulse=now+Duration::from_secs(12);
+        slot.lease_until=Some(pulse);
+        slot.confirm_connection_lease(now+Duration::from_secs(1));
+        assert!(slot.connection_lease);
+        assert_eq!(slot.lease_until,Some(pulse));
+        let next=now+Duration::from_secs(78);
+        slot.confirm_connection_lease(next);
+        assert_eq!(slot.lease_until,Some(next));
+        slot.end_link(false,now);
+        assert!(slot.lease_until.is_none());
+        assert!(!slot.connection_lease);
     }
     #[test]
     fn rotation_only_reuses_a_live_mailbox_lease_for_a_bounded_retry() {

@@ -1284,7 +1284,7 @@ async fn measure_idle_tls(rotate: bool) {
     }
     assert!(encrypted >= plain && plain >= socket);
     eprintln!("idle_layers {}",json!({"commands":actions,"plaintext":plain,"tls_overhead":encrypted-plain,
-        "tls_opens":delta("encrypted_wire","connections"),
+        "tls_opens":delta("encrypted_wire","connections"),"separate_probes":delta("scope_wire","connection_probes"),
         "discovery":after["discovery"].as_u64().unwrap()-before["discovery"].as_u64().unwrap(),
         "context":after["context"].as_u64().unwrap()-before["context"].as_u64().unwrap()}));
     let meta = c.client.inbox_metadata(&c.members[0].options).await.unwrap();
