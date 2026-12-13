@@ -1004,7 +1004,15 @@ impl Connect {
                         json!({"keys":value}),
                     )
                 }
-                Err(error) if error.code == "CONTENT_KEY_MISSING" => json!({"state":"MISSING"}),
+                Err(error) if matches!(error.code.as_str(), "CONTENT_KEY_MISSING" |
+                    "CONTENT_KEY_FOLLOW_NOT_REGISTERED" | "CONTENT_KEY_FOLLOW_EXPIRED") =>
+                    json!({"state":"MISSING","code":error.code}),
+                Err(error) if matches!(error.code.as_str(), "CONTENT_KEY_GRANT_MISSING" |
+                    "CONTENT_KEY_DELIVERY_PENDING" | "ACCESS_STATE_BUSY") => {
+                    let actor = if error.code == "CONTENT_KEY_GRANT_MISSING" { owner } else { "RUNTIME" };
+                    return self.pending(&request, "CONTENT_KEYS", &error.code, actor, &error.recovery,
+                        json!({"recovery":error.recovery,"details":error.details}));
+                }
                 Err(error) => {
                     return self.pending(
                         &request,
@@ -1038,11 +1046,12 @@ impl Connect {
             };
             let authorization_request=AuthorizationRequest::from_input(json!({"format":"peerwork.connect-authorization-request.v1","setup_id":request.setup_id,
                     "origin":selected.origin,"workspace_id":request.workspace_id,"actor_id":selected.actor_id,"membership_id":membership,
-                    "owner_id":owner,"missing":missing,"body_keys_required":needs_keys,"key_request":key_request}))?;
+                    "owner_id":owner,"missing":missing,"body_keys_required":needs_keys,"follow_current_key":needs_keys && (request.send || request.receive),
+                    "key_request":key_request}))?;
             let code=authorization_request.to_code()?;
             let business_only = !needs_keys && authorization_request.missing.iter().all(|delta|matches!(delta,approval::Delta::BusinessRole{..}));
             return self.pending(&request,"REMOTE_AUTHORIZATION",if missing.is_empty(){"KEY_AUTHORIZATION_REQUIRED"}else if business_only{"AUTHORIZATION_REQUIRED"}else{"OWNER_APPROVAL_REQUIRED"},if business_only{"PROTOCOL_MAINTAINER"}else{owner},"APPROVE_REQUESTED_PERMISSION_DELTA",
-                json!({"authorization_request":authorization_request,"authorization_code":code,
+                json!({"keys":keys,"key_delivery":authorization_request.key_delivery(),"authorization_request":authorization_request,"authorization_code":code,
                     "approval":{"tool":"peerwork_connect_approve","arguments":{"approval_id":format!("approve-{}",&sha256_hex(code.as_bytes())[..24]),"request":code},"add_required":["participant"]},
                     "delivery":"PUBLIC_REQUEST_CODE_OR_OBJECT","request_is_not_authorization":true,"contains_private_keys_or_local_paths":false}));
         }
@@ -1556,10 +1565,11 @@ impl Connect {
         let key_request=if r.require_body_keys{Some(self.key_request(client,r,scope).await?)}else{None};
         let authorization_request=AuthorizationRequest::from_input(json!({"format":"peerwork.connect-authorization-request.v2",
             "setup_id":r.setup_id,"origin":selected.origin,"workspace_id":r.workspace_id,"actor_id":selected.actor_id,
-            "membership_id":"","owner_id":"","missing":missing,"body_keys_required":r.require_body_keys,"key_request":key_request}))?;
+            "membership_id":"","owner_id":"","missing":missing,"body_keys_required":r.require_body_keys,"follow_current_key":r.require_body_keys && (r.send || r.receive),
+            "key_request":key_request}))?;
         let code=authorization_request.to_code()?;
         self.pending(r,"ADMISSION","ADMISSION_APPROVAL_REQUIRED","WORKSPACE_OWNER","APPROVE_COMBINED_PARTICIPATION_REQUEST",
-            json!({"authorization_request":authorization_request,"authorization_code":code,
+            json!({"key_delivery":authorization_request.key_delivery(),"authorization_request":authorization_request,"authorization_code":code,
                 "approval":{"tool":"peerwork_connect_approve","arguments":{"approval_id":format!("approve-{}",&sha256_hex(code.as_bytes())[..24]),"request":code},"add_required":["participant"]},
                 "delivery":"PUBLIC_REQUEST_CODE_OR_OBJECT","request_is_not_authorization":true,"contains_private_keys_or_local_paths":false}))
     }

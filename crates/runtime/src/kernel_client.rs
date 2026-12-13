@@ -19,6 +19,9 @@ use std::path::{Path,PathBuf};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
+#[path = "key_delivery_gap.rs"]
+mod key_delivery_gap;
+pub use key_delivery_gap::KeyDeliveryGap;
 #[path = "structure_access_client.rs"]
 mod structure_access_client;
 #[path = "structure_invitation_client.rs"]
@@ -65,6 +68,8 @@ pub(crate) fn validate_public_wire(command:&WireValue)->Result<(),KernelClientEr
 
 #[derive(Debug, Error)]
 pub enum KernelClientError {
+    #[error("current key delivery is unavailable")]
+    KeyDelivery(KeyDeliveryGap),
     #[error("{0}")]
     ArchiveMigration(&'static str),
     #[error("legacy execution is retired; use backend-structure-v1")]

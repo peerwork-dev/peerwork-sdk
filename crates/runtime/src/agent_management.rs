@@ -45,6 +45,7 @@ fn operations()->Vec<Operation> {
         op("keys.prepare","participant.keys.prepare","workspace","Prepare only the selected workspace's authorized current body keys.",&[],json!({})),
         op("keys.status","participant.keys.status","workspace","Inspect selected body-key availability locally; this is not a remote grant.",&["key_ids"],json!({"key_ids":["EXACT_BODY_KEY_ID"]})),
         op("keys.accept","participant.keys.accept","workspace","Accept the exact authorized key deliveries from the selected Owner. Current writing-key selection is explicit.",&["owner_id","key_ids"],json!({"owner_id":"EXACT_OWNER_ID","key_ids":["EXACT_BODY_KEY_ID"]})),
+        op("keys.coverage","structure.content-key.delivery.get","workspace","Owner: inspect a completed epoch’s current member grants and rotation registrations. Pass next_after as coverage_after for additional pages. A grant does not prove local import.",&["epoch"],json!({"epoch":1})),
         op("keys.rotate","participant.keys.rotate","workspace","Explicit Owner rotation using one durable original operation.",&[],json!({})),
         op("keys.coordinate","participant.keys.coordinate","workspace","Advance authorized Owner key deliveries without altering grants.",&[],json!({})),
         op("archive.sources","participant.archive.sources","workspace","List configured migration source handles; no local secret paths are accepted.",&[],json!({})),

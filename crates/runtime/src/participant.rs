@@ -1471,7 +1471,14 @@ async fn engine_loop(
                                 details["elapsed_ms"]=json!(started.elapsed().as_millis().min(u64::MAX as u128) as u64);
                                 if details.get("retryable").is_none(){details["retryable"]=json!(matches!(e.code,"TIMEOUT"|"TRANSPORT_FAILED"));}
                             }
-                            let recovery=if read{details["recovery"].as_str().unwrap_or(if matches!(e.code,"TIMEOUT"|"TRANSPORT_FAILED"){"REPEAT_SELECTED_READ"}else{"INSPECT_SELECTED_READ_OR_CONFIGURATION"})}else{"REPEAT_SELECTED_READ_OR_CONTROL"}.to_owned();
+                            let fallback = match (read, e.code) {
+                                (true, "TIMEOUT" | "TRANSPORT_FAILED") => "REPEAT_SELECTED_READ",
+                                (true, _) => "INSPECT_SELECTED_READ_OR_CONFIGURATION",
+                                _ => "REPEAT_SELECTED_READ_OR_CONTROL",
+                            };
+                            let recovery = details["recovery"].as_str()
+                                .filter(|_| read || matches!(details["phase"].as_str(), Some("KEY_DELIVERY" | "RECIPIENT_OPEN")))
+                                .unwrap_or(fallback).to_owned();
                             ParticipantError{local_diagnostic: None, details:Some(details),code:e.code.into(),phase:if read{"READ"}else{"REQUEST"}.into(),effect_certainty:if read{"NO_EFFECT"}else{"UNKNOWN"}.into(),recovery,operation_id:if read{None}else{Some(request.operation_id.clone())}}
                         }).and_then(|value|request.verify_result_scope(value));let _=reply.send(r);JobResult::Request
                     });

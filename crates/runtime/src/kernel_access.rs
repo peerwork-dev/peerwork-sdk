@@ -124,6 +124,18 @@ impl From<KernelAccessError> for KernelPublicError {
             A::Client(C::Access(peerwork_core::structure_access::AccessError::Expired)) => ("ACCESS_REQUEST_EXPIRED", "request a fresh approval code from the device"),
             A::Client(C::Access(peerwork_core::structure_access::AccessError::Invalid)) => ("ACCESS_REQUEST_INVALID", "access request, workspace or recipient binding is invalid"),
             A::Client(C::Access(peerwork_core::structure_access::AccessError::Authentication)) => ("ACCESS_KEY_AUTHENTICATION_FAILED", "the selected key grant failed authentication"),
+            A::Client(C::KeyDelivery(gap)) => {
+                let (code, message, details) = gap.diagnostic();
+                return Self { code, message, details: Some(details) };
+            }
+            A::Client(C::AccessState(crate::secure_recipient_state::RecipientStateError::Store(
+                crate::secure_state::SecureStateError::Busy
+            ))) => return Self {
+                code: "ACCESS_STATE_BUSY",
+                message: "The protected recipient state is in use.",
+                details: Some(serde_json::json!({"phase":"RECIPIENT_OPEN","retryable":true,
+                    "recovery":"RESUME_ORIGINAL_OWNING_INTEGRATION"})),
+            },
             A::Client(C::AccessState(_)) => ("ACCESS_STATE_INVALID", "protected recipient state is missing, invalid or belongs to another identity"),
             A::Client(C::LegacyModeRetired) => (crate::runtime_contract::RETIRED_CODE,crate::runtime_contract::RETIRED_MESSAGE),
             A::Client(C::ContentKey(crate::kernel_intents::ContentKeyError::Missing)) => (

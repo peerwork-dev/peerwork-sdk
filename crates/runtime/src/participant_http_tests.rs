@@ -2947,6 +2947,20 @@ async fn native_presence_selftests_empty_receiver_imports_authorized_keys_and_tr
         .await
         .unwrap();
     mutate(&owner,"presence-approve","participant.access.approve",&scope,json!({"request_jws":requested["request_jws"],"follow_current_key":false,"deliver_content_keys":false})).await;
+    for (op, action, body) in [
+        ("prepare-gap", "participant.keys.prepare", json!({})),
+        ("accept-gap", "participant.keys.accept", json!({"owner_id":owner.actor_id(),"key_ids":[current_key]})),
+    ] {
+        let error = worker.request(Invoke::new(op, action, scope.clone(), body)).await.unwrap_err();
+        assert_eq!(error.code, "CONTENT_KEY_FOLLOW_NOT_REGISTERED");
+        assert_eq!(error.recovery, "REQUEST_OWNER_KEY_AUTHORIZATION");
+        assert_eq!(error.details.unwrap()["retryable"], false);
+    }
+    let coverage = selected(&owner, "structure.content-key.delivery.get", &scope,
+        json!({"epoch":meta["content_key_head"]["epoch"]})).await;
+    assert_eq!(coverage["coverage"]["members"], json!([{
+        "actor_id":worker.actor_id(),"granted":false,"registration":"NOT_REGISTERED"
+    }]));
     let member = selected(&worker, "structure.workspace.get", &scope, json!({})).await;
     let owner_box=mutate(&owner,"presence-owner-mail","structure.communication.grant.set",&scope,json!({"actor_id":owner.actor_id(),"membership_id":meta["membership"]["membership_id"],"expected_revision":null,"send":true,"receive":true})).await["mailbox"].clone();
     let worker_box=mutate(&owner,"presence-worker-mail","structure.communication.grant.set",&scope,json!({"actor_id":worker.actor_id(),"membership_id":member["membership"]["membership_id"],"expected_revision":null,"send":true,"receive":true})).await["mailbox"].clone();
@@ -3028,6 +3042,7 @@ async fn native_presence_selftests_empty_receiver_imports_authorized_keys_and_tr
     })
     .await;
     assert_eq!(missing["presence"]["reachability"], "UNCONFIRMED");
+    assert_eq!(missing["presence"]["body_key"]["code"], "CONTENT_KEY_FOLLOW_NOT_REGISTERED");
     assert_eq!(
         service.counts().await["events"],
         before["events"],
@@ -4622,7 +4637,9 @@ async fn connect_send_only_accepts_body_keys_without_mailbox_and_preserves_lease
     let request=ConnectRequest{ management: Vec::new(),setup_id:"send-first".into(),participant:"sender".into(),workspace_id:ws.clone(),alias:"project".into(),send:true,receive:false,receive_mode:None,require_body_keys:true,request_membership:false,protocols:Vec::new(),contacts:vec![ContactSelection{alias:"owner".into(),actor_id:owner_config.expected_actor.clone()}],host:None};
     let pending=worker.run(request.clone()).await.unwrap();
     assert_eq!(pending["blocker"]["code"],"KEY_AUTHORIZATION_REQUIRED","{pending}");
+    assert_eq!(pending["details"]["key_delivery"],"CURRENT_AND_FUTURE_ROTATIONS");
     let old_handoff=pending["details"]["authorization_request"].clone();
+    assert_eq!(old_handoff["follow_current_key"],true);
     let deadline=old_handoff["key_request"]["expires_at"].as_u64().unwrap();
     service.config(json!({"clock_offset_ms":deadline-initial_time+1000})).await;
     let refreshed=worker.run(request.clone()).await.unwrap();

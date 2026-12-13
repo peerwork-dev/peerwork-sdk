@@ -133,7 +133,10 @@ identity migration or receipt replay.
 
 ## Explicit authority for future epochs
 
-An access approval grants only the selected current or historical keys by default.
+[Connect rotation consent and recovery](releases/1.0.4.md) describes the
+default request for ongoing communication, one-time approvals and Owner coverage.
+
+A direct session or KEYS_ONLY approval grants only the selected current or historical keys by default.
 Set `follow_current_key: true` on an Owner approval to authorize deliveries of
 future current keys to that request's certified recipient, while the selected
 membership generation and certificate remain valid:

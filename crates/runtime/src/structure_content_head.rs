@@ -93,10 +93,14 @@ impl KernelClient {
         let mut selected=needed.to_vec();if let Some(id)=&current{if !selected.contains(id){selected.push(id.clone());}}
         let keys=StructureContentKeys::open(&self.content_key_store_path(),self.content_config())?;
         let missing=selected.iter().map(|id|keys.contains_retained(identity.key_id(),workspace,id).map(|present|(id,present))).collect::<Result<Vec<_>,_>>()?.into_iter().filter(|(_,present)|!*present).map(|(id,_)|id.clone()).collect::<Vec<_>>();drop(keys);
+        let mut gap = None;
         if !missing.is_empty(){
             let path=self.access_recipient_path.clone().ok_or(ContentKeyError::Missing)?;
             let selection=StructureKeyAcceptance{workspace_id:workspace.into(),owner_id:metadata["owner_id"].as_str().ok_or(KernelClientError::InvalidResult)?.into(),key_ids:missing,current_key_id:None,expected_current_key_id:None};
-            Box::pin(self.accept_structure_keys_mode(identity,authority,&path,selection,cancel,true)).await?;
+            let result=Box::pin(self.accept_structure_keys_mode(identity,authority,&path,selection,cancel,true)).await?;
+            if let Some(id) = &current {
+                gap = KeyDeliveryGap::parse(&result["current_key_gap"], std::slice::from_ref(id));
+            }
         }
         let mut keys=StructureContentKeys::open(&self.content_key_store_path(),self.content_config())?;
         let unavailable=selected.iter().filter_map(|id|match keys.contains_retained(identity.key_id(),workspace,id){Ok(true)=>None,Ok(false)=>Some(Ok(id.clone())),Err(e)=>Some(Err(e))}).collect::<Result<Vec<_>,_>>()?;
@@ -104,7 +108,15 @@ impl KernelClient {
             let previous=match keys.selected(identity.key_id(),workspace){Ok(v)=>Some(v.key_id),Err(ContentKeyError::Missing)=>None,Err(e)=>return Err(e.into())};
             keys.select_retained(identity.key_id(),workspace,id,previous.as_deref())?;
         }
-        Ok(json!({"state":if current.is_some()&&head["usable"]!=true{"STALE"}else if !unavailable.is_empty(){"MISSING"}else if current.is_none(){"NOT_REQUIRED"}else{"READY"},"key_id":current,"epoch":head["epoch"],"intent_digest":head["intent_digest"],"missing_key_ids":unavailable}))
+        let mut status=json!({"state":if current.is_some()&&head["usable"]!=true{"STALE"}else if !unavailable.is_empty(){"MISSING"}else if current.is_none(){"NOT_REQUIRED"}else{"READY"},"key_id":current,"epoch":head["epoch"],"intent_digest":head["intent_digest"],"missing_key_ids":unavailable});
+        if let Some(reason) = gap.filter(|_| current.as_ref().is_some_and(|id| unavailable.contains(id))) {
+            let (code, _, details) = reason.diagnostic();
+            status["code"] = json!(code);
+            for field in ["recovery", "retryable", "next_actor"] {
+                status[field] = details[field].clone();
+            }
+        }
+        Ok(status)
     }
     pub(crate) async fn sync_structure_content_head(&mut self,identity:&KernelIdentity,authority:&str,workspace:&str,cancel:&CancellationToken)->Result<Value,KernelClientError>{
         self.require_content_key_epochs()?;

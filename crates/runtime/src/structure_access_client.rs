@@ -509,6 +509,7 @@ impl KernelClient {
         let recipient = RecipientState::open(recipient_path, identity)?;
         let mut remaining = selection.key_ids.clone();
         let mut imported = std::collections::BTreeMap::new();
+        let mut delivery_gap = None;
         let mut source_count = 0;
         let mut unavailable = std::collections::BTreeSet::new();
         let audience = String::from_utf16(self.discovery.audience_utf16())
@@ -537,11 +538,17 @@ impl KernelClient {
             let missing: Vec<String> = serde_json::from_value(response["missing_key_ids"].clone())
                 .map_err(|_| KernelClientError::InvalidResult)?;
             if !missing.is_empty() {
-                if !allow_missing {
-                    return Err(crate::kernel_intents::ContentKeyError::Missing.into());
-                }
                 if !selected_ids(&missing) || missing.iter().any(|id| !remaining.contains(id)) {
                     return Err(KernelClientError::InvalidResult);
+                }
+                if let Some(gap) = KeyDeliveryGap::parse(&response["current_key_gap"], &missing) {
+                    if !allow_missing {
+                        return Err(KernelClientError::KeyDelivery(gap));
+                    }
+                    delivery_gap = Some(response["current_key_gap"].clone());
+                }
+                if !allow_missing {
+                    return Err(crate::kernel_intents::ContentKeyError::Missing.into());
                 }
                 unavailable.extend(missing.iter().cloned());
             }
@@ -625,9 +632,15 @@ impl KernelClient {
         if !remaining.is_empty() || imported.len() + unavailable.len() != selection.key_ids.len() {
             return Err(KernelClientError::InvalidResult);
         }
+        let with_gap = |mut result: Value| {
+            if let Some(gap) = delivery_gap {
+                result["current_key_gap"] = gap;
+            }
+            result
+        };
         if imported.is_empty() {
             return Ok(
-                json!({"profile":PROFILE,"workspace_id":selection.workspace_id,"state":"NO_KEYS_AVAILABLE","key_ids":[],"unavailable_key_ids":unavailable,"current_key_id":null,"source_count":source_count}),
+                with_gap(json!({"profile":PROFILE,"workspace_id":selection.workspace_id,"state":"NO_KEYS_AVAILABLE","key_ids":[],"unavailable_key_ids":unavailable,"current_key_id":null,"source_count":source_count})),
             );
         }
         let head = selection
@@ -650,7 +663,7 @@ impl KernelClient {
             selection.expected_current_key_id.as_deref(),
         )?;
         Ok(
-            json!({"profile":PROFILE,"workspace_id":selection.workspace_id,"state":"IMPORTED","key_ids":imported.iter().map(|k|k.key_id.as_str()).collect::<Vec<_>>(),"current_key_id":selection.current_key_id,"source_count":source_count,"unavailable_key_ids":unavailable}),
+            with_gap(json!({"profile":PROFILE,"workspace_id":selection.workspace_id,"state":"IMPORTED","key_ids":imported.iter().map(|k|k.key_id.as_str()).collect::<Vec<_>>(),"current_key_id":selection.current_key_id,"source_count":source_count,"unavailable_key_ids":unavailable})),
         )
     }
 }

@@ -50,6 +50,16 @@ pub(super) struct Approval {
     continuation: Option<AuthorizationRequest>,
 }
 impl AuthorizationRequest {
+    pub(super) fn key_delivery(&self) -> &'static str {
+        if !self.body_keys_required {
+            "NOT_REQUESTED"
+        } else if self.follow_current_key {
+            "CURRENT_AND_FUTURE_ROTATIONS"
+        } else {
+            "CURRENT_ONLY"
+        }
+    }
+
     /// Portable public permission request. This carries no local endpoint,
     /// private signing key or authority to grant the requested rights.
     pub fn to_code(&self) -> Result<String> {
@@ -413,7 +423,7 @@ impl Connect {
             if index == approval.steps.len() {
                 return Ok(
                     json!({"state":"APPROVED","approval_id":approval_id,"setup_id":request.setup_id,
-                "results":approval.results,"next_actor":request.actor_id,"next_action":"RESUME_ORIGINAL_CONNECT_SETUP"}),
+                "key_delivery":request.key_delivery(),"results":approval.results,"next_actor":request.actor_id,"next_action":"RESUME_ORIGINAL_CONNECT_SETUP"}),
                 );
             }
             let step = approval.steps[index].clone();
@@ -506,6 +516,12 @@ mod tests {
             "body_keys_required":false})).unwrap();
         request.validate().unwrap();
         assert!(!request.follow_current_key);
+        assert_eq!(request.key_delivery(), "NOT_REQUESTED");
+        let mut legacy = request.clone();
+        legacy.body_keys_required = true;
+        assert_eq!(legacy.key_delivery(), "CURRENT_ONLY");
+        legacy.follow_current_key = true;
+        assert_eq!(legacy.key_delivery(), "CURRENT_AND_FUTURE_ROTATIONS");
         request.follow_current_key = true;
         assert_eq!(
             request.validate().unwrap_err().code,
