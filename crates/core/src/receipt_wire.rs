@@ -304,6 +304,11 @@ pub fn verify_http_response_with_record_objects(
         restored = parse_wire_json_bounded(page.as_bytes(), result_path.kernel_bounds().unwrap().0, 32 * 1024 * 1024)
             .map_err(|_| VerifyWireReceiptError::Invalid)?;
         &restored
+    } else if prepared.action_id() == "structure.conversation.messages.read"
+        && matches!(result.get("messages"), Some(WireValue::Array(items))
+            if items.iter().any(|item| matches!(item, WireValue::Number(_)))) {
+        restored = restore_history(result, cached_page.ok_or(VerifyWireReceiptError::Invalid)?)?;
+        &restored
     } else if !known_authors.is_empty() && crate::structure_execution::is_record_page_read(prepared.action_id())
         && matches!(result.get("sources"), Some(WireValue::Object(sources))
             if sources.iter().any(|(_,source)| matches!(source.get("author_intent"),Some(WireValue::Null)))) {
@@ -374,6 +379,45 @@ pub fn verify_http_response_with_record_objects(
         }
     }
     Ok(verified)
+}
+
+// Slots select previously verified objects, never authorization or ordering.
+// Move each object at most once and verify the reconstructed result normally.
+fn restore_history(result: &WireValue, cached: &str) -> Result<WireValue, VerifyWireReceiptError> {
+    fn messages(value: &mut WireValue) -> Option<&mut Vec<WireValue>> {
+        let WireValue::Object(fields) = value else { return None; };
+        let (_, WireValue::Array(items)) = fields.iter_mut()
+            .find(|(name, _)| name.iter().copied().eq("messages".encode_utf16()))? else { return None; };
+        (items.len() <= 32).then_some(items)
+    }
+    let invalid = VerifyWireReceiptError::Invalid;
+    if cached.len() > 1024 * 1024 { return Err(invalid); }
+    let mut prior = parse_wire_json_bounded(cached.as_bytes(), 32, 1024 * 1024)
+        .map_err(|_| VerifyWireReceiptError::Invalid)?;
+    let slots = messages(&mut prior).ok_or(VerifyWireReceiptError::Invalid)?;
+    let mut full = result.clone();
+    for item in messages(&mut full).ok_or(VerifyWireReceiptError::Invalid)? {
+        let WireValue::Number(index) = item else { continue; };
+        if !(*index >= 0.0 && index.fract() == 0.0) { return Err(invalid); }
+        let slot = slots.get_mut(*index as usize).ok_or(VerifyWireReceiptError::Invalid)?;
+        if slot.get("state").and_then(WireValue::as_string).as_deref() != Some("ACTIVE") {
+            return Err(invalid);
+        }
+        *item = std::mem::replace(slot, WireValue::Null);
+    }
+    Ok(full)
+}
+
+#[test]
+fn history_slots_are_bounded_and_single_use() {
+    let cached = r#"{"messages":[{"state":"ACTIVE","id":"a"},{"state":"WITHDRAWN"}]}"#;
+    let parse = |s: &str| parse_wire_json_bounded(s.as_bytes(), 32, 1024).unwrap();
+    let full = restore_history(&parse(r#"{"messages":[0,{"state":"WITHDRAWN"}]}"#), cached).unwrap();
+    assert_eq!(full, parse(cached));
+    for invalid in ["0,0","1","2","-1","0.5"] {
+        assert!(restore_history(&parse(&format!(r#"{{"messages":[{invalid}]}}"#)), cached).is_err());
+    }
+    assert!(restore_history(&parse(r#"{"messages":[0]}"#), "{}").is_err());
 }
 
 fn restore_record_authors(

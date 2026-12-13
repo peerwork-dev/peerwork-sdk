@@ -804,7 +804,7 @@ impl KernelClient {
         let known_authors=author_scope.filter(|_| !continuation || page.is_none())
             .map(|scope|self.transport.verified_record_authors(scope)).unwrap_or_default();
         let response=if peerwork_core::structure_execution::operation_kind(signed.proof().action_id())==Some(peerwork_core::structure_execution::StructureOperationKind::Read){
-            self.transport.post_structure_read(signed,cancel,prefer_minimal,page.as_ref().map(|page|page.validator.as_str()),&known_authors).await?
+            self.transport.post_structure_read(signed,cancel,prefer_minimal,page.as_deref(),&known_authors).await?
         }else{
             let prefer_lease_only=prefer_minimal&&signed.proof().action_id()=="structure.mailbox.pulse";
             self.transport.post_exact_with_preference(signed.proof().path(),signed.http_body().to_vec(),cancel,prefer_lease_only).await?
@@ -818,11 +818,13 @@ impl KernelClient {
             return Err(classify_http_rejection(response.status,&response.wire));
         }
         let proof=proof.map_err(|_|KernelClientError::Store(JournalError::InvalidReceipt))?;
-        let raw=page_key.filter(|_| response.status==200 && page.as_ref().is_none_or(|page| page.result.as_ref()!=proof.result_canonical_json()))
+        let unchanged=page.as_ref().filter(|page| response.status==200 && page.result.as_ref()==proof.result_canonical_json());
+        let raw=page_key.filter(|_| response.status==200 && unchanged.is_none())
             .map(|key|(key,proof.result_canonical_json().to_owned()));
         let result=KernelAcceptedResult::from_verified(proof,signed.proof(),None)?;
+        if let Some(page)=unchanged.filter(|_|result.outcome_state()=="ACCEPTED"){page.note_unchanged();}
         if let Some((key,raw))=raw.filter(|_|result.outcome_state()=="ACCEPTED"){
-            self.transport.remember_verified_read(key,author_scope,&raw);
+            self.transport.remember_verified_read(key,author_scope,&raw,signed.proof().action_id()=="structure.conversation.messages.read");
         }
         Ok(result)
     }

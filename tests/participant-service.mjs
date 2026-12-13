@@ -1,6 +1,7 @@
 // Synthetic real-HTTP participant acceptance fixture. Only test identities and
 // an isolated PostgreSQL schema are used; no user profile is opened.
 import {createRequire} from 'node:module';
+import {inflateSync} from 'node:zlib';
 import {pathToFileURL} from 'node:url';
 import {join} from 'node:path';
 import {once} from 'node:events';
@@ -344,6 +345,14 @@ const handle=async (request,env)=>{
   const bytes=(await response.clone().arrayBuffer()).byteLength;
   counts.command_response_bytes+=bytes;
   bodyCounter.response_bytes+=bytes;
+  if(command.action_id==='structure.conversation.messages.read'&&response.ok){
+   const wire=Buffer.from(await response.clone().arrayBuffer());
+   const plain=response.headers.get('Content-Encoding')==='deflate'?inflateSync(wire):wire;
+   const refs=JSON.parse(plain.toString()).result?.messages?.filter(Number.isInteger).length??0;
+   bodyCounter.reused_messages=(bodyCounter.reused_messages??0)+refs;
+   (bodyCounter.samples??=[]).push([bytes,Buffer.byteLength(request.headers.get('Accept')??''),refs]);
+   if(bodyCounter.samples.length>16)bodyCounter.samples.shift();
+  }
   if(['structure.records.read','structure.instance.resolve','structure.instance.get','structure.protocol.resolve','structure.conversation.messages.read'].includes(command.action_id)&&response.ok&&!response.headers.has('Content-Encoding')){
    if((await response.clone().json()).result===null)bodyCounter.hits=(bodyCounter.hits??0)+1;
   }

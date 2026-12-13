@@ -24,6 +24,35 @@ struct RecordReadCache {
 pub(crate) struct VerifiedRecordPage {
     pub(crate) validator: String,
     pub(crate) result: Arc<str>,
+    history: Option<String>,
+    unchanged: std::sync::atomic::AtomicU8,
+}
+
+impl VerifiedRecordPage {
+    // Limit extra request bytes during stable polling. The first change
+    // after backoff travels in full and starts a fresh window.
+    pub(crate) fn note_unchanged(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.history.is_some() {
+            let _ = self.unchanged.fetch_update(Relaxed, Relaxed, |n| (n < 2).then(|| n + 1));
+        }
+    }
+}
+
+fn history_inventory(result: &str) -> Option<String> {
+    use peerwork_core::{canonical::Path, crypto::{base64url, sha256},
+        wire_json::{canonical_wire_value, parse_wire_json_bounded, WireValue}};
+    let value = parse_wire_json_bounded(result.as_bytes(), 32, 1024 * 1024).ok()?;
+    let WireValue::Array(items) = value.get("messages")? else { return None; };
+    if !(2..=32).contains(&items.len()) { return None; }
+    let mut inventory = Vec::with_capacity(items.len());
+    let mut active = false;
+    for item in items {
+        active |= item.get("state").and_then(WireValue::as_string).as_deref() == Some("ACTIVE");
+        let canonical = canonical_wire_value(item, Path::STRUCTURED).ok()?;
+        inventory.push(base64url(&sha256(canonical.as_bytes())));
+    }
+    active.then(|| inventory.join("."))
 }
 
 #[derive(Default)]
@@ -605,7 +634,7 @@ impl HttpTransport {
     /// A typed, non-mutating structure read cannot leave an uncertain business
     /// submission. Preserve timeout/network/cancellation causes instead of
     /// classifying every failed HTTP POST as SubmittedUncertain.
-    pub(crate) async fn post_structure_read(&self,signed:&peerwork_core::prepared_command::SignedPreparedCommand,cancel:&CancellationToken,prefer_minimal:bool, page_validator:Option<&str>,known_authors:&[(String, Arc<str>)])->Result<ExactHttpResponse,TransportError> {
+    pub(crate) async fn post_structure_read(&self,signed:&peerwork_core::prepared_command::SignedPreparedCommand,cancel:&CancellationToken,prefer_minimal:bool, cached:Option<&VerifiedRecordPage>,known_authors:&[(String, Arc<str>)])->Result<ExactHttpResponse,TransportError> {
         if peerwork_core::structure_execution::operation_kind(signed.proof().action_id())!=Some(peerwork_core::structure_execution::StructureOperationKind::Read)
             || !valid_command_path(signed.proof().path()) || signed.http_body().is_empty() || signed.http_body().len()>262_144 {
             return Err(TransportError::InvalidOrigin);
@@ -622,7 +651,7 @@ impl HttpTransport {
         }
         if page {
             use peerwork_core::structure_execution::{RECORD_CONTENT_MEDIA_TYPE, RECORD_PAGE_VALIDATOR};
-            let mut accept=match page_validator {
+            let mut accept=match cached.map(|p|p.validator.as_str()) {
                 Some(validator)=>format!("{RECORD_CONTENT_MEDIA_TYPE}, {RECORD_PAGE_VALIDATOR}{validator}"),
                 None=>format!("{RECORD_CONTENT_MEDIA_TYPE}, application/json"),
             };
@@ -632,9 +661,14 @@ impl HttpTransport {
                 accept.push_str(&inventory);
             }
             request=request.header("accept", accept);
-        } else if let Some(validator)=page_validator.filter(|_|compressible) {
+        } else if let Some(saved)=cached.filter(|_|compressible) {
             let prefix=peerwork_core::structure_execution::RESULT_VALIDATOR;
-            request=request.header("accept",format!("{prefix}{validator}"));
+            let mut accept=format!("{prefix}{}",saved.validator);
+            if let Some(inventory)=saved.history.as_ref().filter(|_| saved.unchanged.load(std::sync::atomic::Ordering::Relaxed) < 2) {
+                accept.push_str(", application/json; pw-history=");
+                accept.push_str(inventory);
+            }
+            request=request.header("accept",accept);
         }
         let send=self.measured_send(request.body(signed.http_body().to_vec()).send());
         let response=tokio::select!{_=cancel.cancelled()=>return Err(TransportError::Cancelled),result=send=>result.map_err(map_network_error)?};
@@ -662,15 +696,16 @@ impl HttpTransport {
             .map(|cache| cache.authors.iter().cloned().collect()).unwrap_or_default()
     }
 
-    pub(crate) fn remember_verified_read(&self, key: [u8; 32], author_scope: Option<[u8; 32]>, result: &str) {
+    pub(crate) fn remember_verified_read(&self, key: [u8; 32], author_scope: Option<[u8; 32]>, result: &str, history_read: bool) {
         if result.len() > 1024 * 1024 { return; }
+        let history = if history_read { history_inventory(result) } else { None };
         let value = author_scope.and_then(|_|peerwork_core::wire_json::parse_wire_json_bounded(result.as_bytes(), 40, 1024 * 1024).ok());
         if let Ok(mut cache) = self.record_page.lock() {
             let validator = peerwork_core::crypto::base64url(&peerwork_core::crypto::sha256(result.as_bytes()));
             cache.pages.retain(|(saved, _)| saved != &key);
-            cache.pages.push_back((key, Arc::new(VerifiedRecordPage { validator, result: Arc::from(result) })));
+            cache.pages.push_back((key, Arc::new(VerifiedRecordPage { validator, history, unchanged: Default::default(), result: Arc::from(result) })));
             while cache.pages.len() > MAX_VERIFIED_RECORD_PAGES
-                || cache.pages.iter().map(|(_,page)| page.result.len()).sum::<usize>() > MAX_RECORD_CACHE_BYTES {
+                || cache.pages.iter().map(|(_,page)| page.result.len()+page.history.as_ref().map_or(0,String::len)).sum::<usize>() > MAX_RECORD_CACHE_BYTES {
                 cache.pages.pop_front();
             }
             let Some(scope)=author_scope else { return; };
@@ -1328,15 +1363,15 @@ mod tests {
     fn verified_pages_respect_count_and_total_byte_bounds() {
         let http = HttpTransport::new(local_config("http://127.0.0.1:9000/".into())).unwrap();
         for i in 0..=32 {
-            http.remember_verified_read([i; 32], Some([1; 32]), "{}");
+            http.remember_verified_read([i; 32], Some([1; 32]), "{}", false);
         }
         assert!(http.verified_record_page([0; 32]).is_none());
         assert!(http.verified_record_page([1; 32]).is_some());
-        http.remember_verified_read([33; 32], Some([1; 32]), "{}");
+        http.remember_verified_read([33; 32], Some([1; 32]), "{}", false);
         assert!(http.verified_record_page([2; 32]).is_none());
         let large = format!(r#""{}""#, "x".repeat(1024 * 1024 - 2));
         for i in 34..37 {
-            http.remember_verified_read([i; 32], Some([1; 32]), &large);
+            http.remember_verified_read([i; 32], Some([1; 32]), &large, false);
         }
         assert!(http.verified_record_page([34; 32]).is_none());
         assert_eq!(http.record_page.lock().unwrap().pages.len(), 2);

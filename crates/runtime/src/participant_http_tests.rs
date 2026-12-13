@@ -5167,6 +5167,46 @@ async fn verified_history_reuse_tracks_withdrawal_and_fresh_route_selection() {
     eprintln!("verified history {history}");
     assert_eq!(history["hits"],2);
     assert_eq!(history["deflated"],1);
+    let window=json!({"conversation_id":room,"limit":4});
+    let mut prior=Value::Null;
+    let mut newest=Value::Null;
+    for i in 0..5 {
+        let mut update=Invoke::new(format!("update-{i}"),"structure.conversation.post",scope.clone(),json!({
+            "conversation_id":room,"audience":"SPACE_MEMBERS","thread_root":null,"reply_to":null,
+            "context":null,"mentions":[client.actor_id()],"delivery_mode":"MENTIONS","content":{"mode":"WORKSPACE_E2EE"}}));
+        update.plaintext_message=Some(format!("Synthetic update {i} ").repeat(100));
+        newest=structure(&client.invoke(update,Duration::from_secs(10)).await.unwrap())["message_id"].clone();
+        if i==3 {
+            prior=selected(&client,action,&scope,window.clone()).await;
+            assert_eq!(prior["messages"].as_array().unwrap().len(),4);
+        }
+    }
+    let moved=selected(&client,action,&scope,window.clone()).await;
+    for i in 0..3 {assert_eq!(moved["messages"][i],prior["messages"][i+1]);}
+    assert_eq!(moved["messages"][3]["message_id"],newest);
+    mutate(&client,"withdraw-update","structure.message.withdraw",&scope,json!({"message_id":newest})).await;
+    let removed=selected(&client,action,&scope,window.clone()).await;
+    assert_eq!(removed["messages"][3]["state"],"WITHDRAWN");
+    assert!(removed["messages"][3].get("author_intent").is_none());
+    for i in 0..3 {assert_eq!(removed["messages"][i],moved["messages"][i]);}
+    for _ in 0..3 {
+        assert_eq!(selected(&client,action,&scope,window.clone()).await,removed);
+    }
+    for i in [2, 1] {
+        mutate(&client,&format!("withdraw-more-{i}"),"structure.message.withdraw",&scope,json!({"message_id":moved["messages"][i]["message_id"]})).await;
+        let changed=selected(&client,action,&scope,window.clone()).await;
+        assert_eq!(changed["messages"][i]["state"],"WITHDRAWN");
+        assert_eq!(changed["messages"][0],moved["messages"][0]);
+    }
+    let counts=service.counts().await;
+    let history=&counts["command_bodies"][action];
+    eprintln!("verified shifted history {history}");
+    assert_eq!(history["reused_messages"],7);
+    assert_eq!(history["hits"],5);
+    let samples=history["samples"].as_array().unwrap();
+    assert_eq!(samples[10][1],71);
+    assert_eq!(samples[11][1],71);
+    assert_eq!(samples[12][2],1);
     let manifest=json!({"name":"route","display_version":"1","semantics":"peerwork.kernel.v1","dependencies":[],
         "initial_state":{"count":0},"record_schemas":{},
         "actions":[{"id":"advance","reads":[],"writes":[["count"]],"revisionEffects":{"control":true,"contentEntities":[]},
