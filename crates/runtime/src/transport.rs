@@ -708,7 +708,8 @@ impl HttpTransport {
         if prefer_minimal {
             // A server ignoring the preference returns the full signed result.
             request = request.header("prefer", "return=minimal")
-                .header("X-Peerwork-Key-Head", "epoch-v1");
+                .header("X-Peerwork-Key-Head", "epoch-v1")
+                .header("X-Peerwork-Key-Proof", "digest-v1");
         }
         let send = self.measured_send(request.body(body).send());
         let response = tokio::select! {

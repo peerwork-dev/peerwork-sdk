@@ -1234,3 +1234,38 @@ async fn channel_admission_wait_keeps_mcp_responsive_and_delivers_the_original_b
     tokio::time::timeout(Duration::from_secs(2), frontend).await.unwrap().unwrap().unwrap();
     setup.finish().await;
 }
+
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[ignore="requires isolated PostgreSQL and the local TLS receiving fixture"]
+async fn idle_receiving_encrypted_bytes_without_observer_polling() {
+    let mut c = Cohort::with_destination(1, Some("d".repeat(64))).await;
+    assert!(c.service.bootstrap["tls_root"].is_string());
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let snapshot = c.members[0].watch.page(0, 8).await.unwrap();
+            if snapshot.receiver_link_verified && snapshot.presence["key_current"] == true
+                && snapshot.presence["body_key"]["state"] == "READY" { break; }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let before = c.service.counts().await;
+    let start = std::time::Instant::now();
+    tokio::time::sleep(Duration::from_secs(70)).await;
+    let after = c.service.counts().await;
+    let elapsed = start.elapsed().as_millis();
+    let delta = |kind: &str, field: &str| after[kind][field].as_u64().unwrap() - before[kind][field].as_u64().unwrap();
+    let encrypted = delta("encrypted_wire", "request_bytes") + delta("encrypted_wire", "response_bytes");
+    let socket = delta("compact_wire", "request_bytes") + delta("compact_wire", "response_bytes");
+    let meta = c.client.inbox_metadata(&c.members[0].options).await.unwrap();
+    eprintln!("idle_tls {}", json!({"elapsed_ms":elapsed,"encrypted":encrypted,"socket":socket,
+        "key_reads":after["key_head_reads"].as_u64().unwrap()-before["key_head_reads"].as_u64().unwrap(),
+        "transport":meta["transport_diagnostics"]}));
+    assert!(encrypted > socket && socket > 0);
+    assert_eq!(before["compact_wire"]["opened"], 1);
+    assert_eq!(after["compact_wire"]["opened"], 1);
+    assert_eq!(after["key_head_reads"], before["key_head_reads"]);
+    assert_eq!(meta["presence"]["key_current"], true);
+    assert_eq!(meta["presence"]["body_key"]["state"], "READY");
+    c.client.close().await.unwrap();
+}
