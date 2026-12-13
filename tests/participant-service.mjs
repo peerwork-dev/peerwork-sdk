@@ -115,7 +115,7 @@ let ignoreLeasePreference=false;
 let advertiseActionFeatures=true;
 let rejectSocket=false;
 const leaseReplies={preferred:0,compact:0,full:0};
-const counts={commands:0,discovery:0,context:0,journal_reads:0,dropped:0,native_streams:0,corrupted_frames:0,delayed_keys:0,delayed:0,delayed_completed:0,members_batches:0,grant_batches:0,claim_commands:[],actions:{},ack_batches:{RECEIVER_STORED:{requests:0,items:0,max:0},APPLICATION_CONSUMED:{requests:0,items:0,max:0}},command_request_bytes:0,command_response_bytes:0,sse_bytes:0};
+const counts={key_head_reads:0,key_head_bytes:0,commands:0,discovery:0,context:0,journal_reads:0,dropped:0,native_streams:0,corrupted_frames:0,delayed_keys:0,delayed:0,delayed_completed:0,members_batches:0,grant_batches:0,claim_commands:[],actions:{},ack_batches:{RECEIVER_STORED:{requests:0,items:0,max:0},APPLICATION_CONSUMED:{requests:0,items:0,max:0}},command_request_bytes:0,command_response_bytes:0,sse_bytes:0};
 const instanceResolve={preferred:0,full:{requests:0,response_bytes:0},routing:{requests:0,response_bytes:0}};
 const commandIds=new Set();
 // Explicit maintainer measurement only. Buffer closed metadata in memory and
@@ -234,6 +234,10 @@ const handle=async (request,env)=>{
    for(let i=0;i<incoming.rawHeaders.length;i+=2)pulseTraffic.request_bytes+=Buffer.byteLength(incoming.rawHeaders[i]+': '+incoming.rawHeaders[i+1]+'\r\n');
    outgoing.once('finish',()=>{pulseTraffic.response_bytes+=socket.bytesWritten-baseline;});
   }
+  if(command.action_id==='structure.mailbox.get'&&command.body?.view==='KEY_HEAD'){
+   counts.key_head_reads++;
+   counts.key_head_bytes+=Buffer.byteLength(wire);
+  }
   counts.commands++;commandIds.add(command.command_id);
   if(heldOperation?.actor_id===command.actor_id&&(command.command_id===heldOperation.command_id||
      command.action_id==='structure.operation.get'&&command.body.command_id===heldOperation.command_id)){
@@ -319,6 +323,7 @@ const handle=async (request,env)=>{
  if(command){
   const bytes=(await response.clone().arrayBuffer()).byteLength;
   counts.command_response_bytes+=bytes;
+  if(command.action_id==='structure.mailbox.get'&&command.body?.view==='KEY_HEAD')counts.key_head_bytes+=bytes;
   if(command.action_id==='structure.instance.resolve'){
    if(request.headers.get('Prefer')==='return=minimal')instanceResolve.preferred++;
    const view=instanceResolve[response.headers.get('Preference-Applied')==='return=minimal'?'routing':'full'];

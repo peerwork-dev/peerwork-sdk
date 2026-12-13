@@ -386,6 +386,7 @@ async fn negotiated_receiving_keeps_cached_body_keys_current() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }).await.expect("compact lease and body-key observation did not become current");
+    let start_counts = service.counts().await;
     // Confirmed observation traffic can defer an idle probe to the 60s cap.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(70);
     let mut newest_observation = initial;
@@ -403,6 +404,11 @@ async fn negotiated_receiving_keeps_cached_body_keys_current() {
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
     let counts = service.counts().await;
+    let delta = |field: &str| counts[field].as_u64().unwrap() - start_counts[field].as_u64().unwrap();
+    let wire_delta = |kind: &str, field: &str| counts[kind][field].as_u64().unwrap() - start_counts[kind][field].as_u64().unwrap();
+    let compact = wire_delta("compact_wire", "request_bytes") + wire_delta("compact_wire", "response_bytes");
+    let pulse = wire_delta("pulse_wire", "request_bytes") + wire_delta("pulse_wire", "response_bytes");
+    eprintln!("steady key reads={} key bodies={} socket={} signed pulse={}", delta("key_head_reads"), delta("key_head_bytes"), compact, pulse);
     let observation_advance = newest_observation - initial;
     assert!(observation_advance >= 55_000, "service stopped receiving fresh observations");
     eprintln!("continued key freshness for 70s, server observation advanced {observation_advance}ms");
