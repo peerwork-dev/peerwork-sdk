@@ -346,6 +346,7 @@ struct Slot {
     presence: crate::participant_presence::Presence,
     next_keys: Instant,
     full_keys_at: Option<Instant>,
+    last_key_probe: Option<Instant>,
     report_retry: Instant,
     report_code: Option<String>,
     ack_code: Option<String>,
@@ -383,6 +384,15 @@ impl Slot {
             else { self.presence.next_pulse(self.next_control) };
         self.notify();
         Ok(())
+    }
+    // Send the previous observation while asking for the next exact proof.
+    // Two six-second intervals fit inside the 15-second key freshness window.
+    // The existing ten-second signed read remains armed until a verified reply.
+    fn key_probe_due(&self, now: Instant) -> bool {
+        self.connection_lease && self.link_verified && self.full_keys_at.is_some()
+            && self.last_key_probe != Some(self.next_keys)
+            && self.next_keys > now && self.next_keys <= now + Duration::from_secs(4)
+            && self.presence.keys_at.is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(6))
     }
     fn missing_keys(&mut self) {
         let mut data = self.presence.local()["body_key"].clone();
@@ -1399,7 +1409,11 @@ pub(crate) async fn run(
             let stop=cancel.child_token();
             let work_key=key.clone();
             if let Some(pins)=&s.binding.pins {
+                let key_probe = current.compact_batch_renewal
+                    && s.key_probe_due(Instant::now())
+                    && matches!(&active_stream, Some(ReceivingStream::Compact(channel)) if channel.slot(pins).is_some());
                 let due=if s.connection_lease{
+                    key_probe ||
                     s.published_presence_version!=Some(s.presence.version)
                         || s.presence.upload_due(Instant::now())
                 }else{
@@ -1407,6 +1421,7 @@ pub(crate) async fn run(
                 };
                 if due&&!s.pulse_busy&&kinds.values().filter(|kind|matches!(kind,JobKind::Pulse(..))).count()<8&&Instant::now()>=s.pulse_retry_at {
                     let stop=cancel.child_token();
+                    if key_probe { s.last_key_probe = Some(s.next_keys); }
                     s.pulse_cancel=Some(stop.clone());
                     let access=access.clone(); let options=options.clone(); let work_key=work_key.clone();
                     let mut fence=json!({"mailbox_id":pins.mailbox_id,"receiver_id":pins.receiver_id,"epoch":pins.epoch});
@@ -1750,6 +1765,7 @@ fn slot(binding: Binding) -> Slot {
         presence: Default::default(),
         next_keys: Instant::now(),
         full_keys_at: None,
+        last_key_probe: None,
         report_retry: Instant::now(),
         report_code: None,
         ack_code: None,
@@ -2149,6 +2165,26 @@ mod reliability_tests {
         assert_eq!(serde_json::to_value(&s.binding.options).unwrap(),original);
         assert_eq!(s.binding.receiver,receiver);assert_eq!(s.binding.claim_id,claim);
         assert!(store.cursor(&s.binding.options.workspace_id,&s.binding.options.mailbox_id).unwrap().is_none());
+    }
+    #[test]
+    fn leased_key_probe_is_bounded_by_the_original_read_deadline() {
+        let mut slot = selected();
+        let now = Instant::now();
+        slot.connection_lease = true;
+        slot.link_verified = true;
+        slot.next_keys = now + Duration::from_secs(10);
+        slot.presence.keys_at = Some(now);
+        let due = now + Duration::from_secs(6);
+        assert!(!slot.key_probe_due(due));
+        slot.full_keys_at = Some(now);
+        assert!(!slot.key_probe_due(now + Duration::from_secs(5)));
+        assert!(slot.key_probe_due(due));
+        assert!(!slot.key_probe_due(slot.next_keys));
+        slot.last_key_probe = Some(slot.next_keys);
+        assert!(!slot.key_probe_due(due));
+        slot.last_key_probe = None;
+        slot.connection_lease = false;
+        assert!(!slot.key_probe_due(due));
     }
     #[test]
     fn unchanged_host_probe_advances_watch_deadline_without_changing_version() {

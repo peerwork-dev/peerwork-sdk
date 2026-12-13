@@ -409,6 +409,9 @@ async fn negotiated_receiving_keeps_cached_body_keys_current() {
     let compact = wire_delta("compact_wire", "request_bytes") + wire_delta("compact_wire", "response_bytes");
     let pulse = wire_delta("pulse_wire", "request_bytes") + wire_delta("pulse_wire", "response_bytes");
     eprintln!("steady key reads={} key bodies={} socket={} signed pulse={}", delta("key_head_reads"), delta("key_head_bytes"), compact, pulse);
+    assert!(start_counts["key_head_reads"].as_u64().unwrap() > 0, "missing initial proof read");
+    assert_eq!(delta("key_head_reads"), 0, "healthy leased scope repeated a full key read");
+    assert_eq!(pulse, 0, "steady proof checks fell back to signed HTTP");
     let observation_advance = newest_observation - initial;
     assert!(observation_advance >= 55_000, "service stopped receiving fresh observations");
     eprintln!("continued key freshness for 70s, server observation advanced {observation_advance}ms");

@@ -41,6 +41,17 @@ impl Cohort {
         }
         Self{service,_temp:temp,config,client,members}
     }
+    async fn post_to_watch(&self, index: usize, id: &str) -> Value {
+        let member = &self.members[index];
+        let room = peerwork_core::communication::space_conversation_id(&member.options.workspace_id).unwrap();
+        let mut post = Invoke::new(id, "structure.conversation.post", member.scope.clone(), json!({
+            "conversation_id":room,"audience":"SPACE_MEMBERS","thread_root":null,"reply_to":null,
+            "context":null,"mentions":[self.client.actor_id()],"delivery_mode":"MENTIONS",
+            "content":{"mode":"WORKSPACE_E2EE"}
+        }));
+        post.plaintext_message = Some(id.into());
+        structure(&self.client.invoke(post,Duration::from_secs(5)).await.unwrap())
+    }
     async fn send(&self,index:usize,id:&str)->Value {
         let member=&self.members[index];
         structure(&self.client.invoke(native_message(id,&member.scope,&member.mailbox,&member.mailbox,&"v".repeat(43),id),Duration::from_secs(5)).await.unwrap())
@@ -340,6 +351,7 @@ async fn compact_receiving_falls_back_and_resumes_after_socket_failure() {
     assert_eq!(std::env::var("PEERWORK_TEST_COMPACT_RECEIVING").as_deref(),Ok("1"));
     assert_eq!(std::env::var("PEERWORK_TEST_STREAM_GRANT_MS").as_deref(),Ok("10000"));
     let mut cohort=Cohort::start(2).await;
+    cohort.service.config(json!({"resident_worker":true})).await;
     let before=cohort.service.counts().await;
     assert!(before["compact_wire"]["opened"].as_u64().unwrap()>0);
     let first=cohort.members[1].watch.page(0,8).await.unwrap();
@@ -351,7 +363,7 @@ async fn compact_receiving_falls_back_and_resumes_after_socket_failure() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }).await.unwrap();
-    let sent=cohort.send(1,"signed-mail-after-socket-failure").await;
+    let sent=cohort.post_to_watch(1,"signed-mail-after-socket-failure").await;
     let delivered=watch_until(&mut cohort.members[1].watch,|page|page.receiver_link_verified
         &&page.items.iter().any(|item|item["envelope"]["message"]["message_id"]==sent["message_id"])).await;
     assert_eq!(delivered.items.iter().filter(|item|item["envelope"]["message"]["message_id"]==sent["message_id"]).count(),1);
@@ -387,7 +399,7 @@ async fn compact_receiving_falls_back_and_resumes_after_socket_failure() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }).await.unwrap();
-    let sent=cohort.send(1,"signed-mail-after-compact-recovery").await;
+    let sent=cohort.post_to_watch(1,"signed-mail-after-compact-recovery").await;
     let resumed=watch_until(&mut cohort.members[1].watch,|page|page.receiver_link_verified
         &&page.items.iter().any(|item|item["envelope"]["message"]["message_id"]==sent["message_id"])).await;
     assert_eq!(resumed.items.iter().filter(|item|item["envelope"]["message"]["message_id"]==sent["message_id"]).count(),1);
@@ -547,6 +559,7 @@ async fn poison_is_durable_and_slow_ack_cannot_starve_lease_or_clear_quarantine(
 #[ignore="requires explicit synthetic PostgreSQL and real product HTTP fixture"]
 async fn slow_workspace_key_refresh_does_not_stall_other_workspace() {
     let mut c=Cohort::start(4).await;
+    c.service.config(json!({"resident_worker":true})).await;
     let current=selected(&c.client,"structure.mailbox.get",&c.members[0].scope,
         json!({"mailbox_id":c.members[0].mailbox["mailbox_id"]})).await;
     let head=&current["content_key_head"];
@@ -562,7 +575,7 @@ async fn slow_workspace_key_refresh_does_not_stall_other_workspace() {
         }
     }).await.unwrap();
     for index in 1..c.members.len() {
-        let sent=c.send(index,&format!("healthy-while-key-sync-times-out-{index}")).await;
+        let sent=c.post_to_watch(index,&format!("healthy-while-key-sync-times-out-{index}")).await;
         let healthy=watch_until(&mut c.members[index].watch,|s|s.receiver_link_verified&&s.items.iter().any(|v|v["envelope"]["message"]["message_id"]==sent["message_id"])).await;
         assert_eq!(healthy.presence["key_current"],true);
         assert!(healthy.verification_failure.is_none());
