@@ -396,7 +396,7 @@ impl HttpTransport {
         self.metrics.discovery.fetch_add(1,Ordering::Relaxed);
         let url = self.endpoint("/api/workspace/v1/discovery")?;
         let cached=self.discovery_cache.lock().ok().and_then(|saved|saved.clone());
-        let mut request=self.client.get(url).header("Cache-Control","no-cache");
+        let mut request=self.client.get(url).header("Cache-Control","no-cache").header("Accept-Encoding","deflate");
         if let Some((tag,_))=&cached { request=request.header("If-None-Match",tag); }
         let send=self.measured_send(request.send());
         let response=tokio::select!{
@@ -415,14 +415,14 @@ impl HttpTransport {
         }
         let (response,etag)=if response.status().as_u16()==304{
             let send=self.measured_send(self.client.get(self.endpoint("/api/workspace/v1/discovery")?)
-                .header("Cache-Control","no-cache").send());
+                .header("Cache-Control","no-cache").header("Accept-Encoding","deflate").send());
             let fallback=tokio::select!{
                 _=cancel.cancelled()=>return Err(TransportError::Cancelled),
                 result=send=>result.map_err(map_network_error)?,
             };
             self.observe_migration_source_time(&fallback);
-            (read_bounded(fallback,MAX_DISCOVERY_BYTES,cancel).await?,None)
-        }else{(read_bounded(response,MAX_DISCOVERY_BYTES,cancel).await?,etag)};
+            (read_negotiated_json(fallback,MAX_DISCOVERY_BYTES,cancel).await?,None)
+        }else{(read_negotiated_json(response,MAX_DISCOVERY_BYTES,cancel).await?,etag)};
         if response.status==200 &&
             peerwork_core::discovery::parse_discovery_wire(&response.wire,MAX_DISCOVERY_BYTES).is_ok(){
             if let Ok(mut saved)=self.discovery_cache.lock() {
@@ -613,7 +613,13 @@ impl HttpTransport {
         if prefer_minimal&&signed.proof().action_id()=="structure.instance.resolve" {
             request=request.header("prefer","return=minimal");
         }
-        if peerwork_core::structure_execution::is_record_page_read(signed.proof().action_id()) {
+        let page=peerwork_core::structure_execution::is_record_page_read(signed.proof().action_id());
+        let compressible=page || matches!(signed.proof().action_id(),
+            "structure.instance.get" | "structure.protocol.resolve");
+        if compressible {
+            request=request.header("Accept-Encoding","deflate");
+        }
+        if page {
             use peerwork_core::structure_execution::{RECORD_CONTENT_MEDIA_TYPE, RECORD_PAGE_VALIDATOR};
             let mut accept=match page_validator {
                 Some(validator)=>format!("{RECORD_CONTENT_MEDIA_TYPE}, {RECORD_PAGE_VALIDATOR}{validator}"),
@@ -628,7 +634,11 @@ impl HttpTransport {
         }
         let send=self.measured_send(request.body(signed.http_body().to_vec()).send());
         let response=tokio::select!{_=cancel.cancelled()=>return Err(TransportError::Cancelled),result=send=>result.map_err(map_network_error)?};
-        let response=read_bounded(response,MAX_COMMAND_RESPONSE_BYTES,cancel).await?;
+        let response=if compressible {
+            read_negotiated_json(response,MAX_COMMAND_RESPONSE_BYTES,cancel).await?
+        } else {
+            read_bounded(response,MAX_COMMAND_RESPONSE_BYTES,cancel).await?
+        };
         #[cfg(test)]
         if TEST_DROP_NEXT_SECURE_POST_RESPONSE.swap(false,std::sync::atomic::Ordering::SeqCst){return Err(TransportError::Network);}
         Ok(response)
@@ -1061,6 +1071,63 @@ fn map_network_error(error: reqwest::Error) -> TransportError {
     }
 }
 
+// Only discovery and record pages opt in. Keep the same independent limit on
+// transferred and decoded bytes. Signature checks consume the original JSON.
+async fn read_negotiated_json(
+    response: reqwest::Response,
+    limit: usize,
+    cancel: &CancellationToken,
+) -> Result<ExactHttpResponse, TransportError> {
+    let mut codings = response.headers().get_all("content-encoding").iter();
+    let compressed = match codings.next() {
+        None => false,
+        Some(v) if v.as_bytes().eq_ignore_ascii_case(b"identity") => false,
+        Some(v) if v.as_bytes().eq_ignore_ascii_case(b"deflate") => true,
+        _ => return Err(TransportError::Network),
+    };
+    if codings.next().is_some() {
+        return Err(TransportError::Network);
+    }
+    let mut result = read_bounded(response, limit, cancel).await?;
+    if compressed {
+        result.wire = inflate_json(&result.wire, limit, cancel).await?;
+    }
+    Ok(result)
+}
+
+async fn inflate_json(
+    mut input: &[u8],
+    limit: usize,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>, TransportError> {
+    use miniz_oxide::inflate::{core::{decompress, inflate_flags, DecompressorOxide}, TINFLStatus};
+    let flags = inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF
+        | inflate_flags::TINFL_FLAG_PARSE_ZLIB_HEADER;
+    let mut state = Box::<DecompressorOxide>::default();
+    let mut output = Vec::new();
+    loop {
+        if cancel.is_cancelled() {
+            return Err(TransportError::Cancelled);
+        }
+        let offset = output.len();
+        let next = (offset + offset.clamp(4096, 65536)).min(limit);
+        if next > output.capacity() {
+            let capacity = (output.capacity() * 2).max(next).min(limit);
+            output.reserve_exact(capacity - offset);
+        }
+        output.resize(next, 0);
+        let (status, consumed, written) = decompress(&mut state, input, &mut output, offset, flags);
+        input = &input[consumed..];
+        output.truncate(offset + written);
+        match status {
+            TINFLStatus::Done if input.is_empty() => return Ok(output),
+            TINFLStatus::HasMoreOutput if output.len() >= limit => return Err(TransportError::ResponseTooLarge),
+            TINFLStatus::HasMoreOutput if written > 0 => tokio::task::yield_now().await,
+            _ => return Err(TransportError::Network),
+        }
+    }
+}
+
 async fn read_bounded(
     mut response: reqwest::Response,
     limit: usize,
@@ -1250,6 +1317,47 @@ mod tests {
             Err(TransportError::Timeout)
         ));
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn negotiated_json_requires_one_complete_bounded_zlib_stream() {
+        let cancel = CancellationToken::new();
+        for length in [4096, 65536, 65537, 262144] {
+            let plain = vec![b'x'; length];
+            let encoded = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 3);
+            assert_eq!(inflate_json(&encoded, length, &cancel).await.unwrap(), plain);
+            assert!(matches!(inflate_json(&encoded, length - 1, &cancel).await, Err(TransportError::ResponseTooLarge)));
+            let mut corrupt = encoded.clone();
+            *corrupt.last_mut().unwrap() ^= 1;
+            let doubled = encoded.repeat(2);
+            for invalid in [&encoded[..encoded.len()-1], &corrupt, &doubled] {
+                assert!(matches!(inflate_json(invalid, length, &cancel).await, Err(TransportError::Network)));
+            }
+        }
+        cancel.cancel();
+        assert!(matches!(inflate_json(&[], 4096, &cancel).await, Err(TransportError::Cancelled)));
+    }
+
+    #[tokio::test]
+    async fn discovery_negotiates_deflate_and_restores_exact_json() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}/", listener.local_addr().unwrap());
+        let plain = br#"{"original": "signed bytes"}"#;
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+                assert!(request.len() < 8192);
+            }
+            assert!(String::from_utf8(request).unwrap().to_lowercase().contains("accept-encoding: deflate\r\n"));
+            let bytes = miniz_oxide::deflate::compress_to_vec_zlib(plain, 3);
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nContent-Length: {}\r\n\r\n", bytes.len()).as_bytes()).await.unwrap();
+            socket.write_all(&bytes).await.unwrap();
+        });
+        let http = HttpTransport::new(local_config(origin)).unwrap();
+        assert_eq!(http.discovery(&CancellationToken::new()).await.unwrap().wire, plain);
+        server.await.unwrap();
     }
 
     #[tokio::test]

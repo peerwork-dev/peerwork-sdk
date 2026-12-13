@@ -95,6 +95,57 @@ impl Drop for Service {
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL and the HTTP product fixture"]
+async fn negotiated_record_pages_verify_after_reuse_and_change() {
+    let service=Service::start();
+    let directory=crate::test_support::protected_test_dir();
+    let identity=KernelIdentity::create(&directory.path().join("identity")).unwrap();
+    let journal=directory.path().join("journal.sqlite");
+    let config=||{
+        let mut config=crate::transport::TransportConfig::new(&service.origin);
+        config.allow_loopback_http=true;
+        config
+    };
+    let cancel=tokio_util::sync::CancellationToken::new();
+    let mut client=crate::kernel_client::KernelClient::open(config(),&journal,&[],&cancel).await.unwrap();
+    let authority=peerwork_core::crypto::sha256_hex(identity.actor_id().as_bytes());
+    let accepted=|outcome| match outcome {
+        crate::kernel_client::StructureIntentOutcome::Accepted(value)=>value,
+        other=>panic!("expected a verified receipt: {other:?}"),
+    };
+    let create=json!({"action":"structure.workspace.create","idempotency_key":"workspace","body":{"name":"Compressed records"}});
+    let workspace=accepted(client.execute_structure_intent(&identity,&authority,create.to_string().as_bytes(),&cancel).await.unwrap()).workspace_id.unwrap();
+    let manifest=json!({"name":"compressed-records","display_version":"1","semantics":"peerwork.kernel.v1","dependencies":[],
+        "initial_state":{"count":0},"record_schemas":{"note":{"type":"object","fields":{"text":"string"},"required":["text"],"max_bytes":128}},
+        "actions":[{"id":"append","reads":[],"writes":[],"concurrency":"RECORD_HEADS","revisionEffects":{"control":false,"contentEntities":[]},
+            "variants":[{"when":[],"effects":[{"op":"append","schema":"note","value":{"from":"literal","value":{"text":"note"}},"relations":[]}]}]}]});
+    let adopt=json!({"action":"structure.adopt","workspace_id":workspace,"idempotency_key":"adopt","body":{"manifest":manifest,"bootstrap_grant":{"actions":["append"]}}});
+    let adopted=accepted(client.execute_structure_intent(&identity,&authority,adopt.to_string().as_bytes(),&cancel).await.unwrap());
+    let page=json!({"action":"structure.records.read","workspace_id":workspace,
+        "instance_id":adopted.instance_id,"protocol_digest":adopted.protocol_digest,"body":{"limit":32}});
+    let mut first=None;
+    for (pass, count) in [8, 8, 9].into_iter().enumerate() {
+        for index in (if pass == 0 { 0 } else { 8 })..count {
+            let action=json!({"action":"structure.action","workspace_id":workspace,
+                "instance_id":adopted.instance_id,"protocol_digest":adopted.protocol_digest,
+                "idempotency_key":format!("append-{index}"),"body":{"action_id":"append","structure":{}}});
+            let write=accepted(client.execute_structure_intent(&identity,&authority,action.to_string().as_bytes(),&cancel).await.unwrap());
+            assert_eq!(write.outcome_state(),"ACCEPTED");
+        }
+        let result=accepted(client.execute_structure_intent(&identity,&authority,page.to_string().as_bytes(),&cancel).await.unwrap());
+        let data:Value=serde_json::from_str(result.structure_result_json.as_ref().unwrap()).unwrap();
+        assert_eq!(data["records"].as_array().unwrap().len(),count);
+        if pass==0 { first=Some(data); }
+        else if pass==1 { assert_eq!(first.as_ref(),Some(&data)); }
+        let counts=service.counts().await;
+        let bodies=&counts["command_bodies"]["structure.records.read"];
+        assert_eq!(bodies["requests"],pass+1);
+        assert_eq!(bodies["deflated"],if pass==2 {2} else {1});
+        eprintln!("record page pass {pass} cumulative {bodies}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and the HTTP product fixture"]
 async fn revision_conflict_is_verified_and_recovered_by_original_id() {
     let service=Service::start();
     let directory=crate::test_support::protected_test_dir();

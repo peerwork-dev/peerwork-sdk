@@ -299,6 +299,11 @@ const handle=async (request,env)=>{
    request=new Request(request,{headers});
   }
  }
+ if(path.endsWith('/discovery')&&!advertiseActionFeatures){
+  const headers=new Headers(request.headers);
+  headers.set('Accept-Encoding','identity');
+  request=new Request(request,{headers});
+ }
  const selectedControl=activeControl;
  const measured=queryObserver?await queryObserver.measure(()=>selectedControl.fetch(request,env)):null;
  let response=measured?measured.value:await selectedControl.fetch(request,env);
@@ -330,6 +335,9 @@ const handle=async (request,env)=>{
   const bytes=(await response.clone().arrayBuffer()).byteLength;
   counts.command_response_bytes+=bytes;
   bodyCounter.response_bytes+=bytes;
+  if(response.headers.get('Content-Encoding')==='deflate'){
+   bodyCounter.deflated=(bodyCounter.deflated??0)+1;
+  }
   if(command.action_id==='structure.mailbox.get'&&command.body?.view==='KEY_HEAD')counts.key_head_bytes+=bytes;
   if(command.action_id==='structure.instance.resolve'){
    if(request.headers.get('Prefer')==='return=minimal')instanceResolve.preferred++;
