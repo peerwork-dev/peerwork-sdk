@@ -65,7 +65,7 @@ fn main() -> ExitCode {
         let out=peerwork_runtime::agent_frontend::cli(&args[1..]);
         if out.is_null(){return ExitCode::SUCCESS;}
         println!("{out}");
-        return if matches!(out["state"].as_str(),Some("FAILED"|"REJECTED_NO_EFFECT"|"REJECTED")){ExitCode::FAILURE}else if matches!(out["state"].as_str(),Some("ADMITTED"|"RUNNING"|"PENDING"|"BLOCKED")){ExitCode::from(2)}else{ExitCode::SUCCESS};
+        return if matches!(out["state"].as_str(),Some("FAILED"|"REJECTED_NO_EFFECT"|"REJECTED")){ExitCode::FAILURE}else if matches!(out["state"].as_str(),Some("ADMITTED"|"RUNNING"|"PENDING"|"BLOCKED"|"RESUME_UNCONFIRMED")){ExitCode::from(2)}else{ExitCode::SUCCESS};
     }
     if args.first().map(String::as_str)==Some("session") {
         let out = peerwork_runtime::participant_connect::managed_sessions::cli(&args[1..]);

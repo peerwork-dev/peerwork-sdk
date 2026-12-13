@@ -1384,7 +1384,11 @@ pub(super) fn update_inventory(connect:&Connect, participant:&str)->Vec<Value> {
             "owned":r.entry_owned,"committed":r.committed,"loaded_version":"UNKNOWN"});
         if r.spec.host == "opencode" && r.committed && r.entry_owned {
             item["project_check"] = project_recovery::inventory(r);
-            item["project_check"]["contains_registry"] = json!(connect.directory.starts_with(&r.spec.project));
+            let contains_registry = connect.directory.starts_with(&r.spec.project);
+            item["project_check"]["contains_registry"] = json!(contains_registry);
+            if contains_registry && item["project_check"]["directory"] != "CURRENT" {
+                item["project_check"]["next_action"] = json!("REVIEW_REGISTRY_ANCESTOR_SEPARATELY");
+            }
             item["project_check"]["contains_registered_executable"] = json!(r.spec.executable.starts_with(&r.spec.project));
         }
         item

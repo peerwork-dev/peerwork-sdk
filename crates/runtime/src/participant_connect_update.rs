@@ -52,6 +52,11 @@ pub(super) fn startup_update(connect: &Connect, participant: &str) -> Result<Opt
     let update: Update = serde_json::from_slice(&SecureStateStore::read_snapshot(&path, 2 * 1024 * 1024)
         .map_err(|_| local("UPDATE_STATE_UNAVAILABLE"))?).map_err(|_| local("UPDATE_STATE_INVALID"))?;
     if matches!(update.phase, Phase::Complete | Phase::Reconciled) { return Ok(None); }
+    // The stopped-runtime checkpoint never authorized a launch. Only an
+    // explicit apply or reconcile may retire this operation.
+    if update.phase == Phase::RuntimeReady && !update.was_running {
+        return Err(local("UPDATE_STOPPED_RUNTIME_REVIEW_REQUIRED"));
+    }
     if !update.required_features.iter().any(|f| f == "automatic-runtime-startup-v1") {
         return Err(local("UPDATE_RUNTIME_UPGRADE_REQUIRED"));
     }
@@ -84,7 +89,7 @@ fn verify_engines(config: &crate::communication_runtime::RuntimeConfig, status: 
     }
     Ok(())
 }
-async fn observation(owned: &bootstrap::OwnedRuntime) -> Result<Value> {
+async fn admin_observation(owned: &bootstrap::OwnedRuntime) -> Result<Value> {
     let response = crate::communication_runtime::call(
         &owned.config.state_directory.join("admin.json"),
         json!({"method":"status"}),
@@ -95,6 +100,10 @@ async fn observation(owned: &bootstrap::OwnedRuntime) -> Result<Value> {
     }
     let status = &response["value"];
     verify_engines(&owned.config, status)?;
+    Ok(status.clone())
+}
+async fn observation(owned: &bootstrap::OwnedRuntime) -> Result<Value> {
+    let status = admin_observation(owned).await?;
     let client = RuntimeClient::connect(
         owned.registration.endpoint_path.clone(),
         &owned.registration.origin,
@@ -102,7 +111,27 @@ async fn observation(owned: &bootstrap::OwnedRuntime) -> Result<Value> {
     )
     .await?;
     client.call(json!({"method":"binding"})).await?;
-    Ok(status.clone())
+    Ok(status)
+}
+
+// A stopped-at-prepare transaction neither stopped nor launched a process.
+// Authenticate the live original binding without deriving lifecycle ownership
+// from IPC success or the presence of a writer on the state directory.
+async fn live_original(connect: &Connect, handle: &str, current: &bootstrap::OwnedRuntime) -> Result<Value> {
+    let status = admin_observation(current).await?;
+    running_release(&status)?;
+    let required: Vec<_> = REQUIRED.iter().map(|feature| feature.to_string()).collect();
+    if !compatible(&status, &required) {
+        return Err(local("UPDATE_TARGET_MISSING_REQUIRED_FEATURE"));
+    }
+    let client = connect.original_client(handle).await?;
+    connect.verify_registered(handle, &client).await?;
+    let binding = &connect.registry.verified_bindings[handle];
+    if !status["engines"].as_array().is_some_and(|engines| engines.iter().any(|engine|
+        ["actor_id", "origin", "engine_digest", "state_binding"].iter().all(|field| engine[*field] == binding[*field]))) {
+        return Err(local("HOST_RUNTIME_BINDING_MISMATCH"));
+    }
+    Ok(status)
 }
 fn host_inventory(owned: &bootstrap::OwnedRuntime, status: Option<&Value>) -> Result<Vec<crate::participant_dispatch::HostConfig>> {
     if let Some(hosts) = status.and_then(|status| status.get("host_configurations")) {
@@ -336,24 +365,31 @@ impl Connect {
             return Err(local("UPDATE_INTERRUPTED_TRANSACTION_REQUIRED"));
         }
         let previous_phase = match update.phase {
-            Phase::Stopping => Some("STOPPING"),
-            Phase::Starting => Some("STARTING"),
-            // A ready checkpoint may precede target commit. Require the same
-            // proof of a replacement process as an interrupted stop or start.
-            Phase::RuntimeReady if update.was_running => Some("RUNTIME_READY"),
+            Phase::Stopping if update.was_running => Some("STOPPING"),
+            Phase::Starting if update.was_running => Some("STARTING"),
+            Phase::RuntimeReady => Some("RUNTIME_READY"),
             Phase::Reconciled => None,
             _ => return Err(local("UPDATE_INTERRUPTED_TRANSACTION_REQUIRED")),
         };
         update.original.same_runtime_storage(&current)?;
-        let status = observation(&current).await?;
+        let status = if update.was_running {
+            observation(&current).await?
+        } else {
+            live_original(self, &handle, &current).await?
+        };
         let (version, _) = running_release(&status)?;
         if previous_phase.is_some() {
-            update.original.verify_recovered_owned_process(&current)?;
+            if update.was_running {
+                update.original.verify_recovered_owned_process(&current)?;
+            }
             update.phase = Phase::Reconciled;
             save(&store, &update)?;
         }
         let mut receipt = reconciled_update("OWNED_RUNTIME_UPDATE_RECONCILED", previous_phase, version);
-        if !self.registry.installations.is_empty() {
+        if !update.was_running {
+            receipt["lifecycle_ownership"] = json!("NOT_CLAIMED");
+            receipt["next_action"] = json!("RESUME_ORIGINAL_OWNING_INTEGRATION");
+        } else if !self.registry.installations.is_empty() {
             receipt["next_action"] = json!("REVIEW_INSTALLATIONS_BEFORE_APPLY");
         }
         Ok(receipt)
@@ -520,10 +556,16 @@ impl Connect {
                 let mut info = json!({"phase":state.phase,"target_executable":state.executable,"was_running":state.was_running});
                 if state.phase == Phase::RuntimeReady {
                     info["replacement_check"] = json!(match &owned {
-                        _ if !state.was_running => "NO_PREVIOUS_PROCESS",
                         Some(o) if state.registration != o.registration || state.participant != handle
                             || state.format != "peerwork.owned-update.v1" => "SELECTION_CHANGED",
                         Some(o) if state.original.same_runtime_storage(o).is_err() => "STORAGE_CHANGED",
+                        Some(o) if !state.was_running => {
+                            info["reconcile_check"] = match live_original(self, &handle, o).await {
+                                Ok(_) => json!("LIVE_ORIGINAL_VERIFIED"),
+                                Err(error) => json!(error.code),
+                            };
+                            "NO_PREVIOUS_PROCESS"
+                        }
                         Some(o) if runtime["state"] == "RUNNING" && state.original.verify_recovered_owned_process(o).is_ok() => "VERIFIED",
                         _ => "UNCONFIRMED",
                     });
@@ -574,7 +616,7 @@ impl Connect {
                 {
                     return Err(resume_original_update(match saved.phase {
                         Phase::Starting => Some("STARTING"),
-                        Phase::RuntimeReady if saved.was_running => Some("RUNTIME_READY"),
+                        Phase::RuntimeReady => Some("RUNTIME_READY"),
                         _ => None,
                     }));
                 }
@@ -657,6 +699,11 @@ impl Connect {
             }
             update.phase = Phase::RuntimeReady;
             save(&store, &update)?;
+        }
+        // A resumed stopped-runtime transaction must not edit installations
+        // before detecting a runtime that came online during the interruption.
+        if !update.was_running && bootstrap::owned_runtime(self, &handle)?.running()? {
+            return Err(local("UPDATE_RUNTIME_STATE_CHANGED"));
         }
         let outputs = install::update_owned(self, &handle, &executable)?;
         let hosts = if update.was_running {
@@ -1377,7 +1424,7 @@ mod process_tests {
         save(&SecureStateStore::open(&path).unwrap(), &saved).unwrap();
         let inactive = read_update();
         let rejected = fixture.cli("reconcile");
-        assert_eq!(rejected["error"]["code"], "UPDATE_INTERRUPTED_TRANSACTION_REQUIRED", "{rejected}");
+        assert_eq!(rejected["error"]["code"], "ORIGINAL_BINDING_VERIFICATION_REQUIRED", "{rejected}");
         assert_eq!(read_update(), inactive);
         saved.was_running = true;
         save(&SecureStateStore::open(&path).unwrap(), &saved).unwrap();
@@ -1395,7 +1442,92 @@ mod process_tests {
         assert_eq!(repeated["runtime_restarted"], false);
         assert_eq!(read_update(), settled);
         assert_eq!(SecureStateStore::read_snapshot(&launch, 65536).unwrap(), before);
+
+        // Record a checkpoint while stopped. The original integration then
+        // starts the same storage without replacing the stale launch record.
+        let mut connect = fixture.shared_connect().await;
+        let home = fixture.root.path();
+        connect.install("peer", &"W".repeat(43), install::Installation {
+            host: "opencode".into(), project: home.into(), executable: fixture.binary.clone(),
+        }).unwrap();
+        drop(connect);
         fixture.stop().await;
+        // Keep the registered paths and all child inodes, changing just the
+        // synthetic HOME directory that contains both project and registry.
+        let old = crate::test_support::protected_test_dir();
+        let prior = old.path().join("prior");
+        std::fs::rename(home, &prior).unwrap();
+        create_private_state_directory(home).unwrap();
+        for item in std::fs::read_dir(&prior).unwrap() {
+            let item = item.unwrap();
+            std::fs::rename(item.path(), home.join(item.file_name())).unwrap();
+        }
+        let home_config = home.join(".opencode/opencode.json");
+        let home_before = std::fs::read(&home_config).unwrap();
+        let mut stopped = fixture.record(Phase::RuntimeReady);
+        stopped.was_running = false;
+        stopped.executable = fixture.root.path().join("obsolete");
+        save(&SecureStateStore::open(&path).unwrap(), &stopped).unwrap();
+        let pending = read_update();
+        {
+            let connect = Connect::open(&fixture.root.path().join("registry")).unwrap();
+            assert_eq!(startup_update(&connect, "peer").unwrap_err().code,
+                "UPDATE_STOPPED_RUNTIME_REVIEW_REQUIRED");
+        }
+        assert_eq!(fixture.cli("reconcile")["state"], "FAILED");
+        assert_eq!(read_update(), pending);
+        let config = fixture.config.state_directory.join("config.json");
+        let original_config = std::fs::read(&config).unwrap();
+        let mut external = Command::new(&fixture.binary)
+            .args(["runtime", "run"]).arg(&config)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .spawn().unwrap();
+        for _ in 0..100 {
+            if observation(&stopped.original).await.is_ok() { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let status = fixture.cli("status");
+        assert_eq!(status["runtime"]["ownership"], "UNCONFIRMED", "{status}");
+        let check = &status["integrations"][0]["project_check"];
+        assert_eq!(check["directory"], "CHANGED", "{check}");
+        assert_eq!(check["next_action"], "REVIEW_REGISTRY_ANCESTOR_SEPARATELY");
+        assert_eq!(status["operation"]["replacement_check"], "NO_PREVIOUS_PROCESS");
+        assert_eq!(status["operation"]["reconcile_check"], "LIVE_ORIGINAL_VERIFIED", "{status}");
+        assert_eq!(read_update(), pending);
+
+        let mut wrong = stopped.clone();
+        wrong.original.config.engines[0].name = "changed".into();
+        save(&SecureStateStore::open(&path).unwrap(), &wrong).unwrap();
+        let changed = read_update();
+        assert_eq!(fixture.cli("reconcile")["error"]["code"], "ORIGINAL_RUNTIME_CONFIG_CHANGED");
+        assert_eq!(read_update(), changed);
+        save(&SecureStateStore::open(&path).unwrap(), &stopped).unwrap();
+
+        let mut connect = fixture.shared_connect().await;
+        connect.registry.verified_bindings.get_mut("peer").unwrap()["client_generation"] = json!(999);
+        connect.save().unwrap();
+        drop(connect);
+        let pending = read_update();
+        assert_eq!(fixture.cli("reconcile")["state"], "FAILED");
+        assert_eq!(read_update(), pending);
+        drop(fixture.shared_connect().await);
+        let result = fixture.cli("reconcile");
+        assert_eq!(result["previous_phase"], "RUNTIME_READY", "{result}");
+        assert_eq!(result["lifecycle_ownership"], "NOT_CLAIMED");
+        assert_eq!(result["runtime_restarted"], false);
+        assert_eq!(result["next_action"], "RESUME_ORIGINAL_OWNING_INTEGRATION");
+        assert!(fixture.state().phase == Phase::Reconciled);
+        let settled = read_update();
+        let repeated = fixture.cli("reconcile");
+        assert_eq!(repeated["lifecycle_ownership"], "NOT_CLAIMED", "{repeated}");
+        assert!(repeated["previous_phase"].is_null());
+        assert_eq!(read_update(), settled);
+        assert_eq!(SecureStateStore::read_snapshot(&launch, 65536).unwrap(), before);
+        assert_eq!(std::fs::read(&config).unwrap(), original_config);
+        assert_eq!(std::fs::read(home_config).unwrap(), home_before);
+        assert!(external.try_wait().unwrap().is_none());
+        drop(fixture);
+        external.wait().unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

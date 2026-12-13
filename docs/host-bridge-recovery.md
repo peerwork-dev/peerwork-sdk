@@ -496,18 +496,32 @@ applying another upgrade:
 peerwork connect --local ORIGINAL_REGISTRY --participant HANDLE --update reconcile
 ```
 
-For `RUNTIME_READY` the old transaction must have recorded a running
-runtime. Check `operation.was_running` and `operation.replacement_check`
-in status. Only `VERIFIED` indicates observed process replacement. Reconcile
-authenticates the live Runtime and checks the transaction again under the
-maintenance fence. This checkpoint can precede completion of project updates.
-Reconciliation does not certify or rewrite any project installation.
-If status reports `ORIGINAL_RUNTIME_WRITER_STILL_OWNED` with ownership
-`UNCONFIRMED`, use the inventory for diagnosis only. Resume the original
-owning integration and confirm process ownership before retrying.
+For a paused destination on a running original Runtime, use
+[verified live delivery](live-delivery-resume.md) independently of updater
+recovery. It leaves startup policy and all installations unchanged.
 
-The updater authenticates the live original installation and checks that the
-process recorded before the old stop is gone. It can accept a changed client or
+For `RUNTIME_READY`, check `operation.was_running` in status.
+
+* With `true`, only `replacement_check=VERIFIED` indicates process
+  replacement. Reconcile verifies that the previous process is gone.
+  For unconfirmed ownership resume the original owning integration first.
+* With `false`, `replacement_check=NO_PREVIOUS_PROCESS` is expected.
+  Automatic startup returns `UPDATE_STOPPED_RUNTIME_REVIEW_REQUIRED`
+  instead of replaying a historical launcher. If the original Runtime has
+  since started, look for `reconcile_check=LIVE_ORIGINAL_VERIFIED`.
+  Explicit reconcile checks the original storage, authenticated admin and
+  registered client binding again under the maintenance fence. A successful
+  receipt reports `lifecycle_ownership=NOT_CLAIMED`. Keep using the original
+  integration to manage the process. An offline Runtime cannot pass this check.
+
+Reconciliation only settles the interrupted transaction. It does not certify
+or rewrite any project. If a changed installation contains the registry,
+`REVIEW_REGISTRY_ANCESTOR_SEPARATELY` requires separate installation review.
+Leave that directory intact. Do not reconfirm it as an ordinary project or
+start a global update while the directory mismatch remains unresolved.
+
+For transactions that originally recorded a running process, the updater
+can accept a changed client or
 host inventory while the registered identity, engine configuration and storage
 stay bound to the original installation. `OWNED_RUNTIME_UPDATE_RECONCILED`
 preserves the current client and receiving configuration and leaves the

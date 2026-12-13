@@ -66,13 +66,15 @@ pub(crate) async fn recover_opened(mut connect:Connect,handle:Option<&str>,trigg
     let Some(handle)=connect.selected_handle(handle)? else {return Ok(observation("NOT_CONFIGURED","LOCAL_SELECTION_REQUIRED"));};
     if let Some(observation)=healthy_original(&connect,&handle,trigger).await? {return Ok(observation);}
     let Some(runtime)=original(&connect,&handle,trigger)? else {return Ok(observation("NOT_MANAGED","EXTERNAL_OR_MANUAL_LIFECYCLE"));};
+    // Reject a pending stopped-runtime checkpoint before changing startup intent.
+    let pending=connect.startup_update(Some(&handle))?;
     if trigger==Trigger::Resume {
         crate::runtime_startup::enroll(&runtime.config.state_directory)?;
         crate::runtime_startup::enable(&runtime.config.state_directory)?;
     } else if crate::runtime_startup::read(&runtime.config.state_directory)?.is_some_and(|p|!p.automatic) {
         return Ok(observation("DISABLED","USER_DISABLED_AUTOMATIC_START"));
     }
-    if let Some((registry,participant,executable))=connect.startup_update(Some(&handle))? {
+    if let Some((registry,participant,executable))=pending {
         let mut command=tokio::process::Command::new(executable);
         command.arg("connect").arg("--local").arg(registry).arg("--participant").arg(participant)
             .args(["--update","apply"]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).kill_on_drop(true);

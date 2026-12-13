@@ -16,6 +16,8 @@ pub fn help() -> Value {
 "peerwork agent claude-start SERVER --resume SESSION_ID [--select-session]",
 "peerwork agent claude-start SERVER --new-session",
 "peerwork agent --local PROTECTED_DIRECTORY --participant HANDLE --workspace WORKSPACE mcp --claude-channel",
+"peerwork agent --local ABS_REGISTRY --participant HANDLE --workspace WORKSPACE delivery-live inspect SCOPE",
+"peerwork agent --local ABS_REGISTRY --participant HANDLE --workspace WORKSPACE delivery-live resume SCOPE --decision-id ID",
 "peerwork agent --profile PROFILE.json mcp --claude-channel",
 "peerwork agent --profile PROFILE.json context",
 "peerwork agent --profile PROFILE.json reachability [--workspace WORKSPACE]",
@@ -100,6 +102,15 @@ pub fn cli(args: &[String]) -> Value {
     if args == ["tools"] {
         return json!({"tools":agent_tools::catalog(),"maturity":"EXPERIMENTAL"});
     }
+    // Live recovery requires the literal absolute path and an existing registration.
+    // Dispatch before local path normalization, store creation and lifecycle startup.
+    if let [flag, _, participant, _, workspace, _, command, ..] = args {
+        if flag == "--local" && participant == "--participant"
+            && workspace == "--workspace" && command == "delivery-live"
+        {
+            return crate::participant_connect::live_delivery::run(args);
+        }
+    }
     let run = || -> Result<Value> {
         if let [command, arguments @ ..] = args {
             if command == "claude-start" {
@@ -167,6 +178,33 @@ pub fn cli(args: &[String]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn live_delivery_requires_review_and_never_initializes_a_registry() {
+        let temp = crate::test_support::protected_test_dir();
+        let missing = temp.path().join("absent");
+        let mut args = ["--local", "relative", "--participant", "worker", "--workspace",
+            "workspace", "delivery-live", "inspect", "workspace"].map(str::to_owned).to_vec();
+        args[5] = "W".repeat(43);
+        let invalid = "EXACT_LIVE_DELIVERY_SELECTION_REQUIRED";
+        assert_eq!(cli(&args)["code"], invalid);
+        args[1] = missing.to_str().unwrap().into();
+        for action in ["inspect", "resume"] {
+            args[7] = action.into();
+            if action == "resume" {
+                assert_eq!(cli(&args)["code"], invalid);
+                args.extend(["--decision-id".into(), "a".repeat(64)]);
+            }
+            let response = cli(&args);
+            assert_eq!(response["resume_effect"], "NOT_SUBMITTED");
+            assert_ne!(response["code"], invalid);
+            assert!(!missing.exists());
+        }
+        args[7] = "inspect".into();
+        assert_eq!(cli(&args)["code"], invalid);
+        args.drain(2..4);
+        assert_eq!(cli(&args)["state"], "FAILED");
+        assert!(!missing.exists());
+    }
     #[test]
     fn member_target_is_explicit_and_never_reinterprets_a_contact(){
         let temp=crate::test_support::protected_test_dir();let file=temp.path().join("message");std::fs::write(&file,"Hello").unwrap();let path=file.to_str().unwrap();

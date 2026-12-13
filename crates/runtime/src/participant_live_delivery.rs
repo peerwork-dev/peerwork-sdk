@@ -14,14 +14,19 @@ struct Selection<'a> {
 
 fn parse(args: &[String]) -> Result<Selection<'_>> {
     let invalid = || local("EXACT_LIVE_DELIVERY_SELECTION_REQUIRED");
-    let [a, directory, b, participant, c, workspace, d, alias, action, tail @ ..] = args else {
+    let [a, directory, b, participant, c, workspace, command, first, second, tail @ ..] = args
+    else {
         return Err(invalid());
+    };
+    let (action, alias) = match command.as_str() {
+        "delivery-live" => (first, second),
+        "--scope" => (second, first), // Standalone utility.
+        _ => return Err(invalid()),
     };
     let directory = Path::new(directory);
     if a != "--local"
         || b != "--participant"
         || c != "--workspace"
-        || d != "--scope"
         || !directory.is_absolute()
         || !identifier(participant)
         || !token(workspace)
@@ -75,10 +80,14 @@ fn unique_watch(items: &[WatchOptions], scope: &MailScope) -> Result<WatchOption
     Ok(watch.clone())
 }
 
-async fn status(client: &RuntimeClient, watch: &WatchOptions) -> Result<Value> {
+async fn status(client: &RuntimeClient, watch: &WatchOptions, binding: &Value) -> Result<Value> {
     let value = client
         .call(json!({"method":"delivery","mode":"status","options":watch}))
         .await?;
+    checked_status(&value, watch, binding)
+}
+
+fn checked_status(value: &Value, watch: &WatchOptions, binding: &Value) -> Result<Value> {
     let invalid = || local("LIVE_DELIVERY_STATUS_UNCONFIRMED");
     let [item] = value["destinations"]
         .as_array()
@@ -98,7 +107,18 @@ async fn status(client: &RuntimeClient, watch: &WatchOptions) -> Result<Value> {
         || observed["binding"] != json!(watch)
         || item["revision"].as_u64().is_none()
         || observed["notification"]["revision"] != item["revision"]
-        || value["sdk_version"] != env!("CARGO_PKG_VERSION")
+        || !matches!(value["sdk_version"].as_str(), Some("1.0.6" | "1.0.7"))
+        || value["actor_id"] != binding["actor_id"]
+        || value["origin"] != binding["origin"]
+        || [
+            "client_name",
+            "client_generation",
+            "namespace",
+            "engine_digest",
+            "state_binding",
+        ]
+        .iter()
+        .any(|field| observed["receiving_binding"][*field] != binding[*field])
     {
         return Err(invalid());
     }
@@ -170,7 +190,7 @@ async fn review(s: &Selection<'_>, submitted: &mut bool) -> Result<Value> {
         serde_json::from_value(client.call(json!({"method":"bindings"})).await?)
             .map_err(|_| local("BINDINGS_RESPONSE_INVALID"))?;
     let watch = unique_watch(&watches, scope)?;
-    let before = status(&client, &watch).await?;
+    let before = status(&client, &watch, &binding).await?;
     let directory = registry.inspection_directory();
     let id = sha256_hex(
         json!([
@@ -183,6 +203,7 @@ async fn review(s: &Selection<'_>, submitted: &mut bool) -> Result<Value> {
             profile,
             pinned,
             watch,
+            before["runtime_version"],
             before["target_fingerprint"],
             before["revision"],
             before["control_state"]
@@ -223,14 +244,14 @@ async fn review(s: &Selection<'_>, submitted: &mut bool) -> Result<Value> {
     let check: Vec<WatchOptions> =
         serde_json::from_value(client.call(json!({"method":"bindings"})).await?)
             .map_err(|_| local("BINDINGS_RESPONSE_INVALID"))?;
-    if unique_watch(&check, scope)? != watch || status(&client, &watch).await? != before {
+    if unique_watch(&check, scope)? != watch || status(&client, &watch, &binding).await? != before {
         return Err(local("DELIVERY_DECISION_CHANGED_REINSPECT"));
     }
     *submitted = true;
     let response = client
         .call(json!({"method":"delivery","mode":"resume","options":watch}))
         .await?;
-    let after = status(&client, &watch).await?;
+    let after = status(&client, &watch, &binding).await?;
     // Resume installs a probe. Its admission and acknowledgement each
     // advance the revision and can precede our status readback.
     let receipt = &response["destinations"][0];
@@ -242,6 +263,7 @@ async fn review(s: &Selection<'_>, submitted: &mut bool) -> Result<Value> {
         && expected.is_some()
         && receipt["revision"].as_u64() == expected
         && after["revision"].as_u64() >= expected
+        && after["runtime_version"] == before["runtime_version"]
         && after["target_fingerprint"] == before["target_fingerprint"]
     {
         match after["control_state"].as_str() {
@@ -257,7 +279,7 @@ async fn review(s: &Selection<'_>, submitted: &mut bool) -> Result<Value> {
     Ok(result)
 }
 
-/// Parse the standalone utility's fixed selection. Keep error output free of
+/// Parse the CLI or standalone utility's fixed selection. Keep error output free of
 /// raw endpoint data. A lost response requires status inspection before retry.
 pub fn run(args: &[String]) -> Value {
     let mut submitted = false;
@@ -302,6 +324,38 @@ mod tests {
         assert!(parse(&args).unwrap().decision.is_some());
         args.push("--apply".into());
         assert!(parse(&args).is_err());
+    }
+
+    #[test]
+    fn status_requires_a_supported_receiver_and_matching_binding_and_revision() {
+        let watch = WatchOptions {
+            workspace_id: "W".repeat(43),
+            membership_id: "M".repeat(43),
+            mailbox_id: "B".repeat(43),
+            consumer_id: "primary".into(),
+            host_destination: None,
+        };
+        let binding = json!({"actor_id":"actor","origin":"origin","namespace":"receiver",
+            "client_generation":2,"client_name":"local","state_binding":"state","engine_digest":"engine"});
+        let mut status = json!({"actor_id":"actor","origin":"origin",
+            "destinations":[{"destination_digest":destination(&watch),"revision":19,"control_state":"PAUSED"}],
+            "observations":[{"binding":watch,"receiving_binding":binding,"notification":{"revision":19}}]});
+        for version in ["1.0.5", "1.0.8", "1.1.0"] {
+            status["sdk_version"] = json!(version);
+            assert!(checked_status(&status, &watch, &binding).is_err());
+        }
+        for version in ["1.0.6", "1.0.7"] {
+            status["sdk_version"] = json!(version);
+            assert_eq!(
+                checked_status(&status, &watch, &binding).unwrap()["runtime_version"],
+                version
+            );
+        }
+        let mut changed = binding.clone();
+        changed["client_generation"] = json!(3);
+        assert!(checked_status(&status, &watch, &changed).is_err());
+        status["observations"][0]["notification"]["revision"] = json!(20);
+        assert!(checked_status(&status, &watch, &binding).is_err());
     }
 
     #[test]
