@@ -435,10 +435,21 @@ mod tests {
         c.registry
             .verified_bindings
             .insert("worker".into(), json!({"client_generation":2}));
+        // The test runner can exceed the size limit for an installed CLI.
+        // Use an isolated, never launched fixture alongside the test runner.
+        use std::os::unix::fs::PermissionsExt;
+        let runner = std::env::current_exe().unwrap();
+        let bin = tempfile::tempdir_in(runner.parent().unwrap()).unwrap();
+        let executable = bin.path().join("peerwork");
+        let create_fixture = || {
+            std::fs::write(&executable, b"original fixture").unwrap();
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        create_fixture();
         let spec = Installation {
             host: "opencode".into(),
             project: project.clone(),
-            executable: std::env::current_exe().unwrap(),
+            executable: executable.clone(),
         };
         c.install("worker", &ws, spec.clone()).unwrap();
         assert!(
@@ -482,6 +493,19 @@ mod tests {
                 .unwrap()["failed_check"],
             "SERVER_EXECUTABLE"
         );
+        std::fs::remove_file(&executable).unwrap();
+        assert_eq!(
+            repair(&mut c, Some(restore)).unwrap_err().details.unwrap()["failed_check"],
+            "REGISTERED_EXECUTABLE_UNAVAILABLE"
+        );
+        create_fixture();
+        std::fs::write(&executable, b"replacement fixture").unwrap();
+        assert_eq!(
+            repair(&mut c, Some(restore)).unwrap_err().details.unwrap()["failed_check"],
+            "DECISION"
+        );
+        assert_eq!(std::fs::read(&config).unwrap(), edited);
+        create_fixture();
         let mut extra = modified.clone();
         extra["mcp"]["servers"]
             .as_object_mut()
