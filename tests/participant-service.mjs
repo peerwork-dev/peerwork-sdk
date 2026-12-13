@@ -152,7 +152,7 @@ const handle=async (request,env)=>{
   }
   if(options.advertise_action_features!==undefined)advertiseActionFeatures=options.advertise_action_features===true;
   if(options.rollback_control===true){
-   const rollbackRoot=process.env.PEERWORK_TEST_ROLLBACK_STRUCTURE_REFERENCE_ROOT;
+   const rollbackRoot=process.env.PEERWORK_TEST_ROLLBACK_STRUCTURE_REFERENCE_ROOT??process.env.PEERWORK_TEST_PRE_VALIDATOR_ROOT;
    if(!rollbackRoot)throw Error('explicit previous Control fixture required');
    if(!rollbackControl){
     const {PostgresKernel}=await import(pathToFileURL(join(rollbackRoot,'dist-workspace/src/workspace-postgres-kernel.js')));
@@ -307,6 +307,12 @@ const handle=async (request,env)=>{
   headers.set('Accept-Encoding','identity');
   request=new Request(request,{headers});
  }
+ if(captureDisclosure&&command?.action_id==='structure.conversation.messages.read'){
+  const headers=new Headers(request.headers);
+  headers.set('Accept-Encoding','identity');
+  headers.set('Accept','application/json');
+  request=new Request(request,{headers});
+ }
  const selectedControl=activeControl;
  const measured=queryObserver?await queryObserver.measure(()=>selectedControl.fetch(request,env)):null;
  let response=measured?measured.value:await selectedControl.fetch(request,env);
@@ -338,7 +344,7 @@ const handle=async (request,env)=>{
   const bytes=(await response.clone().arrayBuffer()).byteLength;
   counts.command_response_bytes+=bytes;
   bodyCounter.response_bytes+=bytes;
-  if(command.action_id==='structure.records.read'&&response.ok&&!response.headers.has('Content-Encoding')){
+  if(['structure.records.read','structure.instance.resolve','structure.instance.get','structure.protocol.resolve','structure.conversation.messages.read'].includes(command.action_id)&&response.ok&&!response.headers.has('Content-Encoding')){
    if((await response.clone().json()).result===null)bodyCounter.hits=(bodyCounter.hits??0)+1;
   }
   if(response.headers.get('Content-Encoding')==='deflate'){

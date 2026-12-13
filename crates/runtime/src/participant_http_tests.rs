@@ -5118,3 +5118,69 @@ async fn unified_events_native_subscriptions_watch_consumption_and_exact_stop() 
 
 #[path="participant_single_entry_approval_http_tests.rs"]
 mod single_entry_approval;
+
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[ignore="requires isolated PostgreSQL and the HTTP product fixture"]
+async fn verified_history_reuse_tracks_withdrawal_and_fresh_route_selection() {
+    let service=Service::start();
+    let root=crate::test_support::protected_test_dir();
+    let config=configuration(root.path(),&service.origin);
+    let client=ParticipantClient::open(config.clone()).await.unwrap();
+    let ws=mutate(&client,"create","structure.workspace.create",&Scope::default(),json!({"name":"Verified reads"})).await["workspace_id"].as_str().unwrap().to_owned();
+    let scope=Scope{workspace_id:Some(ws.clone()),..Default::default()};
+    let meta=selected(&client,"structure.workspace.get",&scope,json!({})).await;
+    mutate(&client,"grant","structure.communication.grant.set",&scope,json!({"actor_id":client.actor_id(),
+        "membership_id":meta["membership"]["membership_id"],"expected_revision":null,"send":true,"receive":true})).await;
+    let key=install_synthetic_key(&config,&ws,&[42;32],None);
+    mutate(&client,"key","structure.content-key.set",&scope,json!({"key_id":key,"expected_epoch":0,"expected_head_revision":null})).await;
+    let room=peerwork_core::communication::space_conversation_id(&ws).unwrap();
+    let mut post=Invoke::new("post","structure.conversation.post",scope.clone(),json!({
+        "conversation_id":room,"audience":"SPACE_MEMBERS","thread_root":null,"reply_to":null,
+        "context":null,"mentions":[client.actor_id()],"delivery_mode":"MENTIONS","content":{"mode":"WORKSPACE_E2EE"}}));
+    post.plaintext_message=Some("Synthetic encrypted message. ".repeat(60));
+    let sent=structure(&client.invoke(post,Duration::from_secs(10)).await.unwrap());
+    let action="structure.conversation.messages.read";
+    let query=json!({"conversation_id":room,"message_id":sent["message_id"]});
+    let first=selected(&client,action,&scope,query.clone()).await;
+    assert_eq!(first["messages"][0]["state"],"ACTIVE");
+    let cold=service.counts().await["command_bodies"][action]["response_bytes"].as_u64().unwrap();
+    assert_eq!(selected(&client,action,&scope,query.clone()).await,first);
+    let warm=service.counts().await["command_bodies"][action]["response_bytes"].as_u64().unwrap()-cold;
+    assert!(warm<cold);
+    eprintln!("verified history bytes cold={cold} warm={warm}");
+    let rollback=std::env::var_os("PEERWORK_TEST_PRE_VALIDATOR_ROOT").is_some();
+    if rollback {
+        service.config(json!({"rollback_control":true})).await;
+        assert_eq!(selected(&client,action,&scope,query.clone()).await,first);
+        let old=service.counts().await["command_bodies"][action].clone();
+        assert_eq!(old["hits"],1);
+        eprintln!("history previous control bytes {}",old["response_bytes"].as_u64().unwrap()-cold-warm);
+        service.config(json!({"rollback_control":false})).await;
+    }
+    mutate(&client,"withdraw","structure.message.withdraw",&scope,json!({"message_id":sent["message_id"]})).await;
+    let redacted=selected(&client,action,&scope,query.clone()).await;
+    assert_eq!(redacted["messages"][0]["state"],"WITHDRAWN");
+    assert!(redacted["messages"][0].get("author_intent").is_none());
+    assert_eq!(selected(&client,action,&scope,query).await,redacted);
+    let counts=service.counts().await;
+    let history=&counts["command_bodies"][action];
+    eprintln!("verified history {history}");
+    assert_eq!(history["hits"],2);
+    assert_eq!(history["deflated"],1);
+    let manifest=json!({"name":"route","display_version":"1","semantics":"peerwork.kernel.v1","dependencies":[],
+        "initial_state":{"count":0},"record_schemas":{},
+        "actions":[{"id":"advance","reads":[],"writes":[["count"]],"revisionEffects":{"control":true,"contentEntities":[]},
+            "variants":[{"when":[],"effects":[{"op":"set","path":["count"],"value":{"from":"literal","value":1}}]}]}]});
+    let adopted=mutate(&client,"adopt","structure.adopt",&scope,json!({"manifest":manifest,"bootstrap_grant":{"actions":["advance"]}})).await;
+    let action="structure.instance.resolve";
+    for minimal in [true,false,true,false] {
+        let mut body=json!({"instance_id":adopted["instance_id"]});
+        if minimal {body["view"]=json!("ROUTING");}
+        let route=selected(&client,action,&scope,body).await;
+        assert_eq!(route["view"]=="ROUTING",minimal);
+        assert_eq!(route["instance"]["instance_id"],adopted["instance_id"]);
+    }
+    let counts=service.counts().await;
+    eprintln!("verified route {}",counts["command_bodies"][action]);
+    assert_eq!(counts["command_bodies"][action]["hits"],2);
+}

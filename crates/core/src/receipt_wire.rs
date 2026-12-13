@@ -294,7 +294,8 @@ pub fn verify_http_response_with_record_objects(
         .ok_or(VerifyWireReceiptError::Invalid)?;
     let restored;
     let result = if matches!(result, WireValue::Null)
-        && crate::structure_execution::is_record_page_read(prepared.action_id())
+        && (crate::structure_execution::is_record_page_read(prepared.action_id())
+            || crate::structure_execution::is_conditional_result_read(prepared.action_id()))
     {
         let page = cached_page.ok_or(VerifyWireReceiptError::Invalid)?;
         if page.len() > 1024 * 1024 {

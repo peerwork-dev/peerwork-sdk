@@ -616,8 +616,7 @@ impl HttpTransport {
             request=request.header("prefer","return=minimal");
         }
         let page=peerwork_core::structure_execution::is_record_page_read(signed.proof().action_id());
-        let compressible=page || matches!(signed.proof().action_id(),
-            "structure.instance.get" | "structure.protocol.resolve");
+        let compressible=page || peerwork_core::structure_execution::is_conditional_result_read(signed.proof().action_id());
         if compressible {
             request=request.header("Accept-Encoding","deflate");
         }
@@ -633,6 +632,9 @@ impl HttpTransport {
                 accept.push_str(&inventory);
             }
             request=request.header("accept", accept);
+        } else if let Some(validator)=page_validator.filter(|_|compressible) {
+            let prefix=peerwork_core::structure_execution::RESULT_VALIDATOR;
+            request=request.header("accept",format!("{prefix}{validator}"));
         }
         let send=self.measured_send(request.body(signed.http_body().to_vec()).send());
         let response=tokio::select!{_=cancel.cancelled()=>return Err(TransportError::Cancelled),result=send=>result.map_err(map_network_error)?};
@@ -660,9 +662,9 @@ impl HttpTransport {
             .map(|cache| cache.authors.iter().cloned().collect()).unwrap_or_default()
     }
 
-    pub(crate) fn remember_record_page(&self, key: [u8; 32], scope: [u8; 32], result: &str) {
+    pub(crate) fn remember_verified_read(&self, key: [u8; 32], author_scope: Option<[u8; 32]>, result: &str) {
         if result.len() > 1024 * 1024 { return; }
-        let value = peerwork_core::wire_json::parse_wire_json_bounded(result.as_bytes(), 40, 1024 * 1024);
+        let value = author_scope.and_then(|_|peerwork_core::wire_json::parse_wire_json_bounded(result.as_bytes(), 40, 1024 * 1024).ok());
         if let Ok(mut cache) = self.record_page.lock() {
             let validator = peerwork_core::crypto::base64url(&peerwork_core::crypto::sha256(result.as_bytes()));
             cache.pages.retain(|(saved, _)| saved != &key);
@@ -671,11 +673,12 @@ impl HttpTransport {
                 || cache.pages.iter().map(|(_,page)| page.result.len()).sum::<usize>() > MAX_RECORD_CACHE_BYTES {
                 cache.pages.pop_front();
             }
+            let Some(scope)=author_scope else { return; };
             if cache.author_scope != Some(scope) {
                 cache.author_scope = Some(scope);
                 cache.authors.clear();
             }
-            let Ok(value) = value else { return; };
+            let Some(value) = value else { return; };
             let Some(peerwork_core::wire_json::WireValue::Object(sources)) = value.get("sources") else { return; };
             for (_, source) in sources {
                 let (Some(digest), Some(wire)) = (source.get("intent_digest").and_then(|v| v.as_string()),
@@ -1325,15 +1328,15 @@ mod tests {
     fn verified_pages_respect_count_and_total_byte_bounds() {
         let http = HttpTransport::new(local_config("http://127.0.0.1:9000/".into())).unwrap();
         for i in 0..=32 {
-            http.remember_record_page([i; 32], [1; 32], "{}");
+            http.remember_verified_read([i; 32], Some([1; 32]), "{}");
         }
         assert!(http.verified_record_page([0; 32]).is_none());
         assert!(http.verified_record_page([1; 32]).is_some());
-        http.remember_record_page([33; 32], [1; 32], "{}");
+        http.remember_verified_read([33; 32], Some([1; 32]), "{}");
         assert!(http.verified_record_page([2; 32]).is_none());
         let large = format!(r#""{}""#, "x".repeat(1024 * 1024 - 2));
         for i in 34..37 {
-            http.remember_record_page([i; 32], [1; 32], &large);
+            http.remember_verified_read([i; 32], Some([1; 32]), &large);
         }
         assert!(http.verified_record_page([34; 32]).is_none());
         assert_eq!(http.record_page.lock().unwrap().pages.len(), 2);

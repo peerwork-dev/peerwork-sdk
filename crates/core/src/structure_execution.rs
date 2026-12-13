@@ -7,6 +7,13 @@ pub const RECORD_PAGE_VALIDATOR: &str = "application/json; pw-page=";
 pub fn is_record_page_read(action: &str) -> bool {
     matches!(action, "structure.instance.records.read" | "structure.records.read")
 }
+/// Whole results that can be verified against a fresh signed receipt.
+/// Record pages have their own negotiation for author proofs.
+pub const RESULT_VALIDATOR: &str = "application/json; pw-result=";
+pub fn is_conditional_result_read(action: &str) -> bool {
+    matches!(action, "structure.instance.get" | "structure.instance.resolve"
+        | "structure.protocol.resolve" | "structure.conversation.messages.read")
+}
 pub const PROTOCOL_UPGRADE_FEATURE: &str = "protocol-instance-upgrade-v1";
 pub const ACTION_REVISION_DIAGNOSTICS_FEATURE: &str = "action-revision-diagnostics-v1";
 pub const ACTION_RECORD_CONCURRENCY_FEATURE: &str = "action-record-concurrency-v1";
