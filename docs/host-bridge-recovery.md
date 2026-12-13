@@ -453,8 +453,14 @@ Review status before applying. For each committed, owned OpenCode installation,
 files with local records. A matching Runtime version can coexist with a
 changed directory or a changed executable. Investigate any directory other
 than `CURRENT` or file result other than `MATCH` using the
-[OpenCode recovery guide](opencode-executable-recovery.md). The check does
-not attest to receiver readiness or key coverage.
+[OpenCode recovery guide](opencode-executable-recovery.md). When file review is required, `skill` independently reports a registered
+match, bundled match, unexpected change or unavailable file. The containment
+flags identify projects enclosing the registry or registered executable.
+These checks do not attest to receiver readiness or key coverage.
+Before starting a fresh owned Runtime transaction, apply checks all selected
+owned project directories with recorded identities. A detected remount
+stops the update before the Runtime transition. Review all installations
+because an update can touch multiple projects for the same participant.
 
 An existing project selection can supply the registry and handle. For an owned
 runtime, `status` inventories the recorded installation and its effective host
@@ -491,7 +497,10 @@ peerwork connect --local ORIGINAL_REGISTRY --participant HANDLE --update reconci
 ```
 
 For `RUNTIME_READY` the old transaction must have recorded a running
-runtime. This checkpoint can precede completion of project updates.
+runtime. Check `operation.was_running` and `operation.replacement_check`
+in status. Only `VERIFIED` indicates observed process replacement. Reconcile
+authenticates the live Runtime and checks the transaction again under the
+maintenance fence. This checkpoint can precede completion of project updates.
 Reconciliation does not certify or rewrite any project installation.
 If status reports `ORIGINAL_RUNTIME_WRITER_STILL_OWNED` with ownership
 `UNCONFIRMED`, use the inventory for diagnosis only. Resume the original

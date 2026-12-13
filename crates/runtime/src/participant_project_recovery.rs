@@ -114,13 +114,7 @@ fn checked_files(
     {
         return Err(changed("MARKER_CONTENT"));
     }
-    let skill = dir
-        .child("skills", false, false)?
-        .ok_or_else(|| changed("SKILL_FILE"))?
-        .child("peerwork", false, false)?
-        .ok_or_else(|| changed("SKILL_FILE"))?
-        .read("SKILL.md", 65536, false)?
-        .ok_or_else(|| changed("SKILL_FILE"))?;
+    let skill = read_skill(&dir)?;
     let skill_hash = sha256_hex(&skill);
     if skill_hash != installed.skill_hash && !(upgrade && skill == SKILL.as_bytes()) {
         return Err(changed("SKILL_HASH"));
@@ -131,6 +125,15 @@ fn checked_files(
         configured,
         skill_hash,
     })
+}
+
+fn read_skill(dir: &Directory) -> Result<Vec<u8>> {
+    dir.child("skills", false, false)?
+        .ok_or_else(|| changed("SKILL_FILE"))?
+        .child("peerwork", false, false)?
+        .ok_or_else(|| changed("SKILL_FILE"))?
+        .read("SKILL.md", 65536, false)?
+        .ok_or_else(|| changed("SKILL_FILE"))
 }
 
 // Local inventory reports drift even when Runtime versions match. Never
@@ -146,8 +149,22 @@ pub(super) fn inventory(record: &Installed) -> Value {
     };
     match checked_files(&root, record, false, false) {
         Ok(_) => json!({"directory":directory,"files":"MATCH"}),
-        Err(e) => json!({"directory":directory,"files":"REVIEW_REQUIRED",
-            "failed_check": e.details.as_ref().and_then(|v|v.get("failed_check"))}),
+        Err(e) => {
+            // Report Skill drift even when an earlier command check failed.
+            let skill = match root
+                .child(".opencode", false, false)
+                .ok()
+                .flatten()
+                .and_then(|dir| read_skill(&dir).ok())
+            {
+                Some(bytes) if sha256_hex(&bytes) == record.skill_hash => "REGISTERED",
+                Some(bytes) if bytes == SKILL.as_bytes() => "BUNDLED",
+                Some(_) => "CHANGED",
+                None => "UNAVAILABLE",
+            };
+            json!({"directory":directory,"files":"REVIEW_REQUIRED","skill":skill,
+                "failed_check": e.details.as_ref().and_then(|v|v.get("failed_check"))})
+        }
     }
 }
 
@@ -614,7 +631,9 @@ mod tests {
         assert!(!project.join(".peerwork/connect").exists());
 
         let old_key = id("worker", &ws, &spec);
-        let old_skill = sha256_hex(b"historical installed skill");
+        // SHA-256 of skills/peerwork/SKILL.md at v0.3.37.
+        let old_skill =
+            "fb1f295b4afe607ae4292fc98d489088a66f61bb37ad66e32af4afbad7120910".to_owned();
         c.registry
             .installations
             .get_mut(&old_key)
@@ -675,6 +694,7 @@ mod tests {
         };
         let drift = inventory(&c.registry.installations[&old_key]);
         assert_eq!(drift["directory"], "CHANGED");
+        assert_eq!(drift["skill"], "BUNDLED");
         assert_eq!(drift["failed_check"], "SERVER_EXECUTABLE");
         let plan = adopt(&mut c, None).unwrap();
         assert_eq!(plan["state"], "UPGRADE_CONFIRMATION_REQUIRED");

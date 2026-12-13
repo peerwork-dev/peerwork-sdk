@@ -352,7 +352,11 @@ impl Connect {
             update.phase = Phase::Reconciled;
             save(&store, &update)?;
         }
-        Ok(reconciled_update("OWNED_RUNTIME_UPDATE_RECONCILED", previous_phase, version))
+        let mut receipt = reconciled_update("OWNED_RUNTIME_UPDATE_RECONCILED", previous_phase, version);
+        if !self.registry.installations.is_empty() {
+            receipt["next_action"] = json!("REVIEW_INSTALLATIONS_BEFORE_APPLY");
+        }
+        Ok(receipt)
     }
 
     /// Explicit local-owner takeover for a directly launched shared runtime.
@@ -513,7 +517,18 @@ impl Connect {
                     .map_err(|_| local("UPDATE_STATE_UNAVAILABLE"))?;
                 let state: Update =
                     serde_json::from_slice(&wire).map_err(|_| local("UPDATE_STATE_INVALID"))?;
-                json!({"phase":state.phase,"target_executable":state.executable})
+                let mut info = json!({"phase":state.phase,"target_executable":state.executable,"was_running":state.was_running});
+                if state.phase == Phase::RuntimeReady {
+                    info["replacement_check"] = json!(match &owned {
+                        _ if !state.was_running => "NO_PREVIOUS_PROCESS",
+                        Some(o) if state.registration != o.registration || state.participant != handle
+                            || state.format != "peerwork.owned-update.v1" => "SELECTION_CHANGED",
+                        Some(o) if state.original.same_runtime_storage(o).is_err() => "STORAGE_CHANGED",
+                        Some(o) if runtime["state"] == "RUNNING" && state.original.verify_recovered_owned_process(o).is_ok() => "VERIFIED",
+                        _ => "UNCONFIRMED",
+                    });
+                }
+                info
             } else {
                 Value::Null
             };
@@ -571,6 +586,9 @@ impl Connect {
                 saved
             }
             _ => {
+                // A changed directory will fail install even after a successful
+                // Runtime transition. Reject it before starting a new transaction.
+                install::check_update_directories(self, &handle)?;
                 let running = owned.running()?;
                 let mut phase = Phase::Prepared;
                 // Authenticate the selected live endpoint before recording an
@@ -919,7 +937,7 @@ mod process_tests {
             let update = Update {
                 format: "peerwork.owned-update.v1".into(),
                 participant: "peer".into(),
-                registration: self.registration.clone(),
+                registration: original.registration.clone(),
                 executable: self.binary.clone(),
                 executable_digest: executable_digest(&self.binary).unwrap(),
                 required_features: REQUIRED.iter().map(|s| s.to_string()).collect(),
@@ -1295,9 +1313,15 @@ mod process_tests {
         assert_eq!(legacy["error"]["code"], "UPDATE_INTERRUPTED_TRANSACTION_REQUIRED", "{legacy}");
         let status = fixture.cli("status");
         assert_eq!(status["operation"]["phase"], "RUNTIME_READY", "{status}");
+        assert_eq!(status["operation"]["replacement_check"], "VERIFIED", "{status}");
         assert_eq!(status["integrations"][0]["project_check"]["directory"], "CHANGED");
         assert_eq!(status["integrations"][0]["project_check"]["failed_check"], "SERVER_EXECUTABLE");
-        assert_eq!(fixture.cli("reconcile")["previous_phase"], "RUNTIME_READY");
+        let reconciled = fixture.cli("reconcile");
+        assert_eq!(reconciled["previous_phase"], "RUNTIME_READY", "{reconciled}");
+        assert_eq!(reconciled["next_action"], "REVIEW_INSTALLATIONS_BEFORE_APPLY");
+        let blocked = fixture.cli("apply");
+        assert_eq!(blocked["error"]["code"], "PROJECT_DIRECTORY_CHANGED_RESELECT_ORIGINAL", "{blocked}");
+        assert!(fixture.state().phase == Phase::Reconciled);
         let inspect = run(&fixture.binary, "inspect-upgrade", None);
         assert_eq!(inspect["state"], "UPGRADE_CONFIRMATION_REQUIRED", "{inspect}");
         let adopt = run(&fixture.binary, "adopt-upgrade", inspect["decision_id"].as_str());
@@ -1339,6 +1363,7 @@ mod process_tests {
             assert_eq!(status["runtime"]["ownership"], "UNCONFIRMED");
             assert_eq!(status["runtime"]["code"], "ORIGINAL_RUNTIME_WRITER_STILL_OWNED");
             assert_eq!(status["operation"]["phase"], "RUNTIME_READY");
+            assert_eq!(status["operation"]["replacement_check"], "UNCONFIRMED");
             assert!(status["integrations"].is_array());
             assert_eq!(fixture.cli("reconcile")["state"], "FAILED");
             assert_eq!(read_update(), pending);

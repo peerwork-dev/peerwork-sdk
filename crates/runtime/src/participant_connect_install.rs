@@ -1384,9 +1384,24 @@ pub(super) fn update_inventory(connect:&Connect, participant:&str)->Vec<Value> {
             "owned":r.entry_owned,"committed":r.committed,"loaded_version":"UNKNOWN"});
         if r.spec.host == "opencode" && r.committed && r.entry_owned {
             item["project_check"] = project_recovery::inventory(r);
+            item["project_check"]["contains_registry"] = json!(connect.directory.starts_with(&r.spec.project));
+            item["project_check"]["contains_registered_executable"] = json!(r.spec.executable.starts_with(&r.spec.project));
         }
         item
     }).collect()
+}
+pub(super) fn check_update_directories(connect: &Connect, participant: &str) -> Result<()> {
+    for record in connect.registry.installations.values()
+        .filter(|r| r.participant == participant && r.entry_owned)
+    {
+        if let Some(expected) = &record.project_identity {
+            let root = crate::onboarding_project::Directory::open(&record.spec.project)?;
+            if expected != &root.identity()? {
+                return Err(local("PROJECT_DIRECTORY_CHANGED_RESELECT_ORIGINAL"));
+            }
+        }
+    }
+    Ok(())
 }
 pub(super) fn update_owned(connect:&mut Connect,participant:&str,executable:&Path)->Result<Vec<Value>> {
     let selected:Vec<_>=connect.registry.installations.values().filter(|r|r.participant==participant && r.entry_owned)
