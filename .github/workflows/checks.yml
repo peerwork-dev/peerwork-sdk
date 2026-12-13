@@ -77,3 +77,24 @@ jobs:
           node examples/research/agensh/run.mjs --offline
       - name: Test shared native core, runtime and CLI
         run: cargo test --locked -p peerwork-core -p peerwork-runtime -p peerwork-cli -- --test-threads=2
+      - name: Exercise interrupted OpenCode upgrades against the released Linux CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p peerwork-cli --bin peerwork
+          stage=$(mktemp -d "$GITHUB_WORKSPACE/recovery.XXXXXXXX")
+          trap 'rm -rf -- "$stage"' EXIT
+          curl --proto '=https' --fail --silent --show-error --location --retry 3 \
+            https://github.com/peerwork-dev/peerwork-sdk/releases/download/v1.0.5/peerwork-native-candidate-1.0.5-linux-x64-gnu.tar.gz \
+            --output "$stage/baseline.tar.gz"
+          echo "ac9c284edfdb665b35dfaea5efe183d32af61fa5979c7789dea6d7080248d1ed  $stage/baseline.tar.gz" | sha256sum --check
+          tar -xOzf "$stage/baseline.tar.gz" peerwork > "$stage/previous"
+          chmod 700 "$stage/previous"
+          strip -o "$stage/candidate" target/debug/peerwork
+          export PEERWORK_UPDATE_PREVIOUS_BINARY="$stage/previous"
+          export PEERWORK_UPDATE_TEST_BINARY="$stage/candidate"
+          export XDG_STATE_HOME="$stage/state"
+          mkdir -m 700 "$XDG_STATE_HOME"
+          cargo test --locked -p peerwork-runtime --lib 'update::process_tests::runtime_ready_' \
+            -- --ignored --test-threads=1 | tee "$stage/results"
+          grep -F 'test result: ok. 2 passed; 0 failed' "$stage/results"
