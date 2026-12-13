@@ -72,7 +72,8 @@ pub(super) async fn request_after_remount(
         project: project.clone(),
         executable: std::env::current_exe().unwrap(),
     };
-    registry.install("worker", ws, spec.clone()).unwrap();
+    let installed = registry.install("worker", ws, spec.clone()).unwrap();
+    let name = installed["server_name"].as_str().unwrap();
     let previous = root.path().join("old");
     std::fs::rename(&project, &previous).unwrap();
     std::fs::create_dir(&project).unwrap();
@@ -101,9 +102,14 @@ pub(super) async fn request_after_remount(
         args.push("inspect".into());
         tokio::task::spawn_blocking(move || cli(&args))
     };
-    let skill = project.join(".opencode/skills/peerwork/SKILL.md");
-    let saved = std::fs::read(&skill).unwrap();
-    std::fs::write(&skill, b"changed").unwrap();
+    let path = project.join(".opencode/opencode.json");
+    let mut expected: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    expected["mcp"]["servers"]["other"] = json!({"type":"local","command":["other-tool"]});
+    expected["theme"] = json!("dark");
+    let mut changed = expected.clone();
+    changed["mcp"]["servers"][name]["command"][0] = json!("/opt/peerwork-next/peerwork");
+    let edited = serde_json::to_vec(&changed).unwrap();
+    std::fs::write(&path, &edited).unwrap();
     if let Some(binary) = std::env::var_os("PEERWORK_TEST_RECOVERY_BASELINE") {
         let output = Command::new(binary)
             .arg("connect")
@@ -120,10 +126,31 @@ pub(super) async fn request_after_remount(
     }
     let blocked = inspect(args.clone()).await.unwrap();
     assert_eq!(
-        blocked["error"]["details"]["failed_check"], "SKILL_HASH",
+        blocked["error"]["details"]["failed_check"], "SERVER_EXECUTABLE",
         "{blocked}"
     );
-    std::fs::write(&skill, saved).unwrap();
+    let mut review = args.clone();
+    review.push("inspect-executable".into());
+    let proposal = tokio::task::spawn_blocking(move || cli(&review))
+        .await
+        .unwrap();
+    assert_eq!(
+        proposal["state"], "EXECUTABLE_CONFIRMATION_REQUIRED",
+        "{proposal}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), edited);
+    let mut restore = args.clone();
+    restore.extend([
+        "restore-executable".into(),
+        "--decision-id".into(),
+        proposal["decision_id"].as_str().unwrap().into(),
+    ]);
+    let restored = tokio::task::spawn_blocking(move || cli(&restore))
+        .await
+        .unwrap();
+    assert_eq!(restored["state"], "EXECUTABLE_RESTORED", "{restored}");
+    let actual: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(actual, expected);
     let decision = inspect(args.clone()).await.unwrap();
     assert_eq!(
         decision["state"], "PROJECT_CONFIRMATION_REQUIRED",

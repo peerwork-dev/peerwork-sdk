@@ -21,7 +21,39 @@ pub(crate) fn changed(check: &'static str) -> ParticipantError {
     error
 }
 
-fn checked_files(root: &Directory, installed: &Installed) -> Result<String> {
+// Preserve all bytes outside the first command string, including unrelated
+// numbers, whitespace and escaped names. Strict parsing has rejected duplicate keys.
+fn replace_command_path(raw: &[u8], installed: &Installed) -> Result<Vec<u8>> {
+    use serde_json::value::RawValue;
+    let invalid = || changed("SERVER_COMMAND");
+    let mut object = raw;
+    for field in ["mcp", "servers", installed.name.as_str(), "command"] {
+        let entries: BTreeMap<String, &RawValue> =
+            serde_json::from_slice(object).map_err(|_| invalid())?;
+        let field_value: &RawValue = *entries.get(field).ok_or_else(invalid)?;
+        object = field_value.get().as_bytes();
+    }
+    let args: Vec<&RawValue> = serde_json::from_slice(object).map_err(|_| invalid())?;
+    let token = args.first().ok_or_else(invalid)?.get();
+    let start = token.as_ptr() as usize - raw.as_ptr() as usize;
+    let mut result = raw.to_vec();
+    result.splice(
+        start..start + token.len(),
+        serde_json::to_vec(&installed.spec.executable).map_err(|_| invalid())?,
+    );
+    if result.len() > 256 * 1024 {
+        return Err(changed("CONFIG_FILE"));
+    }
+    Ok(result)
+}
+
+#[derive(PartialEq)]
+struct Evidence {
+    raw: Vec<u8>,
+    configured: Option<String>,
+}
+
+fn checked_files(root: &Directory, installed: &Installed, repair: bool) -> Result<Evidence> {
     let dir = root
         .child(".opencode", false, false)?
         .ok_or_else(|| changed("PROJECT_FILES"))?;
@@ -36,16 +68,28 @@ fn checked_files(root: &Directory, installed: &Installed) -> Result<String> {
     let server = servers
         .get(&installed.name)
         .ok_or_else(|| changed("SERVER_NAME"))?;
+    let mut configured = None;
     if server != &installed.entry {
-        return Err(changed(
-            if server["command"][0] != installed.entry["command"][0] {
-                "SERVER_EXECUTABLE"
-            } else if server["command"] != installed.entry["command"] {
-                "SERVER_COMMAND"
-            } else {
-                "SERVER_ENTRY"
-            },
-        ));
+        let mut compared = server.clone();
+        if server["command"][0] != installed.entry["command"][0] {
+            if !repair {
+                return Err(changed("SERVER_EXECUTABLE"));
+            }
+            let actual = server["command"]
+                .as_array()
+                .and_then(|v| v.first())
+                .and_then(Value::as_str)
+                .filter(|p| !p.is_empty() && !p.contains(char::is_control))
+                .ok_or_else(|| changed("SERVER_COMMAND"))?;
+            configured = Some(actual.to_owned());
+            compared["command"][0] = installed.entry["command"][0].clone();
+        }
+        if compared["command"] != installed.entry["command"] {
+            return Err(changed("SERVER_COMMAND"));
+        }
+        if compared != installed.entry {
+            return Err(changed("SERVER_ENTRY"));
+        }
     }
     if servers
         .keys()
@@ -75,15 +119,16 @@ fn checked_files(root: &Directory, installed: &Installed) -> Result<String> {
         return Err(changed("SKILL_HASH"));
     }
     root.verify()?;
-    Ok(sha256_hex(&raw))
+    Ok(Evidence { raw, configured })
 }
 
 pub(crate) fn cli(values: &BTreeMap<String, String>) -> Result<Value> {
     let invalid = || local("PROJECT_RECOVERY_REQUIRES_EXACT_ORIGINAL_SELECTION");
     let get = |name: &str| values.get(name).map(String::as_str).ok_or_else(invalid);
-    let decision = match get("--project-recovery")? {
-        "inspect" if values.len() == 5 => None,
-        "apply" if values.len() == 6 => Some(get("--decision-id")?),
+    let action = get("--project-recovery")?;
+    let decision = match action {
+        "inspect" | "inspect-executable" if values.len() == 5 => None,
+        "apply" | "restore-executable" if values.len() == 6 => Some(get("--decision-id")?),
         _ => return Err(invalid()),
     };
     let directory = Path::new(get("--local")?);
@@ -108,15 +153,34 @@ pub(crate) fn cli(values: &BTreeMap<String, String>) -> Result<Value> {
         let client = original.original_client(participant).await?;
         original.verify_registered(participant, &client).await
     })?;
-    review(&mut original, project, participant, workspace, decision)
+    review_selection(
+        &mut original,
+        project,
+        participant,
+        workspace,
+        decision,
+        matches!(action, "inspect-executable" | "restore-executable"),
+    )
 }
 
+#[cfg(all(test, target_os = "linux"))]
 fn review(
     original: &mut Connect,
     project: &Path,
     participant: &str,
     workspace: &str,
     decision: Option<&str>,
+) -> Result<Value> {
+    review_selection(original, project, participant, workspace, decision, false)
+}
+
+fn review_selection(
+    original: &mut Connect,
+    project: &Path,
+    participant: &str,
+    workspace: &str,
+    decision: Option<&str>,
+    repair: bool,
 ) -> Result<Value> {
     original.require_writer()?;
     let root = Directory::open(project)?;
@@ -164,7 +228,8 @@ fn review(
         .verified_bindings
         .get(participant)
         .ok_or_else(|| changed("BINDING"))?;
-    let digest = checked_files(&root, installed)?;
+    let evidence = checked_files(&root, installed, repair)?;
+    let digest = sha256_hex(&evidence.raw);
     let decision_id = sha256_hex(
         json!([
             "peerwork.project-review.v1",
@@ -226,6 +291,75 @@ fn review(
         return Err(changed("TRUSTED_IDENTITY"));
     }
     let mut index = discovery::recovery_index(project, original, participant, old, &current)?;
+    if repair {
+        let Some(configured) = &evidence.configured else {
+            return Ok(
+                json!({"state":"EXECUTABLE_CURRENT","remote_effect":"NONE","next_action":"INSPECT_PROJECT_IDENTITY"}),
+            );
+        };
+        let target = &installed.spec.executable;
+        let unavailable = || {
+            let mut error = changed("REGISTERED_EXECUTABLE_UNAVAILABLE");
+            error.details = Some(
+                json!({"failed_check":"REGISTERED_EXECUTABLE_UNAVAILABLE","registered_executable":target,"remote_effect":"NONE"}),
+            );
+            error.recovery = "VERIFY_AND_RESTORE_ORIGINAL_EXECUTABLE".into();
+            error
+        };
+        let meta = std::fs::symlink_metadata(target).map_err(|_| unavailable())?;
+        if !meta.is_file()
+            || meta.len() == 0
+            || meta.len() > 256 * 1024 * 1024
+            || persistent_executable(target).map_err(|_| unavailable())? != *target
+        {
+            return Err(unavailable());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 == 0 {
+                return Err(unavailable());
+            }
+        }
+        let artifact =
+            crate::runtime_startup::Launcher::capture(target.clone()).map_err(|_| unavailable())?;
+        let replacement = replace_command_path(&evidence.raw, installed)?;
+        let restore_id = sha256_hex(
+            json!([
+                "peerwork.restore-executable.v1",
+                decision_id,
+                artifact,
+                sha256_hex(&replacement),
+                sha256_hex(&bytes)
+            ])
+            .to_string()
+            .as_bytes(),
+        );
+        if decision.is_none() {
+            return Ok(
+                json!({"state":"EXECUTABLE_CONFIRMATION_REQUIRED","decision_id":restore_id,
+                "actor_id":registration.actor_id,"workspace_id":workspace,"server_name":installed.name,
+                "configured_executable":configured,"registered_executable":target,"registered_sha256":artifact.sha256,
+                "next_action":"VERIFY_REGISTERED_BINARY_AND_CONFIRM_PATH_RESTORE","remote_effect":"NONE"}),
+            );
+        }
+        if decision != Some(restore_id.as_str()) {
+            return Err(changed("DECISION"));
+        }
+        let dir = root
+            .child(".opencode", false, false)?
+            .ok_or_else(|| changed("PROJECT_FILES"))?;
+        if checked_files(&root, installed, true)? != evidence {
+            return Err(changed("CONFIG_RECHECK"));
+        }
+        dir.replace("opencode.json", Some(&evidence.raw), &replacement)?;
+        if checked_files(&root, installed, false)?.raw != replacement {
+            return Err(changed("CONFIG_RECHECK"));
+        }
+        return Ok(
+            json!({"state":"EXECUTABLE_RESTORED","remote_effect":"NONE","next_action":"INSPECT_PROJECT_IDENTITY"}),
+        );
+    }
     if old == &current {
         return Ok(json!({"state":"PROJECT_IDENTITY_CURRENT","remote_effect":"NONE"}));
     }
@@ -239,7 +373,7 @@ fn review(
     if decision != Some(decision_id.as_str()) {
         return Err(changed("DECISION"));
     }
-    if checked_files(&root, installed)? != digest {
+    if checked_files(&root, installed, false)? != evidence {
         return Err(changed("CONFIG_RECHECK"));
     }
     // Keep the original record until last. A crash between atomic stores can
@@ -333,6 +467,56 @@ mod tests {
         let reason = review(&mut c, &project, "worker", &ws, None).unwrap_err();
         assert_eq!(reason.code, "PROJECT_RECOVERY_EVIDENCE_CHANGED");
         assert_eq!(reason.details.unwrap()["failed_check"], "SERVER_EXECUTABLE");
+        let edited = std::fs::read(&config).unwrap();
+        let repair = |c: &mut Connect, id: Option<&str>| {
+            review_selection(c, &project, "worker", &ws, id, true)
+        };
+        let plan = repair(&mut c, None).unwrap();
+        assert_eq!(plan["state"], "EXECUTABLE_CONFIRMATION_REQUIRED");
+        let restore = plan["decision_id"].as_str().unwrap();
+        assert_eq!(std::fs::read(&config).unwrap(), edited);
+        assert_eq!(
+            review(&mut c, &project, "worker", &ws, Some(restore))
+                .unwrap_err()
+                .details
+                .unwrap()["failed_check"],
+            "SERVER_EXECUTABLE"
+        );
+        let mut extra = modified.clone();
+        extra["mcp"]["servers"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+            .next()
+            .unwrap()["command"][1] = json!("different");
+        files::replace(&config, &serde_json::to_vec(&extra).unwrap()).unwrap();
+        assert_eq!(
+            repair(&mut c, None).unwrap_err().details.unwrap()["failed_check"],
+            "SERVER_COMMAND"
+        );
+        let mut concurrent = edited.clone();
+        concurrent.push(b' ');
+        files::replace(&config, &concurrent).unwrap();
+        assert_eq!(
+            repair(&mut c, Some(restore)).unwrap_err().details.unwrap()["failed_check"],
+            "DECISION"
+        );
+        assert_eq!(std::fs::read(&config).unwrap(), concurrent);
+        files::replace(&config, &edited).unwrap();
+        assert_eq!(
+            repair(&mut c, Some(restore)).unwrap()["state"],
+            "EXECUTABLE_RESTORED"
+        );
+        assert_eq!(repair(&mut c, None).unwrap()["state"], "EXECUTABLE_CURRENT");
+        assert_eq!(
+            std::fs::read(c.directory.join("connect.state")).unwrap(),
+            before
+        );
+        let expected: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            std::fs::read(&config).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
         files::replace(&config, &bytes).unwrap();
         let skill = project.join(".opencode/skills/peerwork/SKILL.md");
         let saved = std::fs::read(&skill).unwrap();

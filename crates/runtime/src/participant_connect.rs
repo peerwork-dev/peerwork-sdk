@@ -1780,6 +1780,8 @@ pub fn cli(args: &[String]) -> Value {
             "peerwork connect --local ORIGINAL_REGISTRY --participant HANDLE --workspace WORKSPACE --management protocol.register,protocol.adopt,access.approve",
             "peerwork connect --local DIRECTORY --resume ORIGINAL_SETUP_ID --install claude",
             "peerwork connect --local DIRECTORY --context",
+            "peerwork connect --local ORIGINAL_REGISTRY --project PROJECT --participant HANDLE --workspace WORKSPACE --project-recovery inspect-executable",
+            "peerwork connect --local ORIGINAL_REGISTRY --project PROJECT --participant HANDLE --workspace WORKSPACE --project-recovery restore-executable --decision-id REVIEWED_DIGEST",
             "peerwork connect --local ORIGINAL_REGISTRY --project PROJECT --participant HANDLE --workspace WORKSPACE --project-recovery inspect",
             "peerwork connect --local ORIGINAL_REGISTRY --project PROJECT --participant HANDLE --workspace WORKSPACE --project-recovery apply --decision-id REVIEWED_DIGEST",
             "peerwork connect --local ORIGINAL_DIRECTORY --participant HANDLE --update status|reconcile|apply",
