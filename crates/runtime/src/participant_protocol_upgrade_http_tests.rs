@@ -45,6 +45,12 @@ async fn normal_alias_upgrade_routes_old_work_new_roots_and_preserves_original_i
     let reader=ipc::RuntimeClient::connect(initial.protocol_views.values().find(|view|view.selected.read_only).unwrap().endpoint_path.clone(),&service.origin,&config.expected_actor).await.unwrap();
     let mut race_old=Invoke::new("same-intent-cross-view-race","structure.action",initial.protocols["tickets"].clone(),json!({"action_id":"ticket.create","structure":{"title":"one original intent"}}));race_old.expected_instance_revision=Some(2);
     let race_old_selected=reader.call(json!({"method":"resolve_execution","request":race_old})).await.unwrap();
+    let mut referenced=race_old.clone();
+    referenced.exact_input_refs=serde_json::from_value(json!([old_ref])).unwrap();
+    let routed=reader.call(json!({"method":"resolve_execution","request":referenced})).await.unwrap();
+    assert!(routed["body"]["expected_binding_revision"].is_u64(),"{routed}");
+    assert_eq!(routed["body"]["expected_binding_revision"],race_old_selected["body"]["expected_binding_revision"]);
+    assert_eq!(routed["body"]["execution_context_id"],race_old_selected["body"]["execution_context_id"]);
     // Freeze and send a v1 CREATE before changing the default, but hold its
     // HTTP arrival. It must later reject unchanged, rather than become v2.
     service.config(json!({"delay_action":"structure.action"})).await;
@@ -66,7 +72,7 @@ async fn normal_alias_upgrade_routes_old_work_new_roots_and_preserves_original_i
     let counts=service.counts().await;let again=mcp(&mut cr,&mut cw,call,"act",frozen_args).await;call+=1;assert_eq!(again["state"],"REJECTED_NO_EFFECT");assert_eq!(service.counts().await["actions"]["structure.action"],counts["actions"]["structure.action"]);
     let schema=mcp(&mut cr,&mut cw,call,"protocol",json!({"protocol":"tickets","record_id":old_record,"role":"WORKER"})).await;call+=1;
     assert!(schema["runtime"]["tools"].as_array().unwrap().iter().any(|tool|tool["action"]=="ticket.update"));assert!(!schema["runtime"]["tools"].as_array().unwrap().iter().any(|tool|tool["action"]=="ticket.revise"));
-    let discovery:Value=serde_json::from_str(&reqwest::get(format!("{}/api/workspace/v1/discovery",service.origin)).await.unwrap().text().await.unwrap()).unwrap();
+    let discovery:Value=serde_json::from_str(&reqwest::Client::new().get(format!("{}/api/workspace/v1/discovery",service.origin)).header("X-Peerwork-Client","probe/1").send().await.unwrap().error_for_status().unwrap().text().await.unwrap()).unwrap();
     let supports_routing=discovery["extensions"]["action_features"].as_array().is_some_and(|features|features.iter().any(|feature|feature=="instance-routing-view-v1"));
     let before_resolve=service.counts().await["instance_resolve"].clone();
     let current=mcp(&mut cr,&mut cw,call,"read",json!({"protocol":"tickets"})).await;call+=1;assert_eq!(current["execution_context_id"],context2);assert_eq!(current["revision"],1);

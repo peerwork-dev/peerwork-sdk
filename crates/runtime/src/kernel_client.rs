@@ -888,7 +888,7 @@ impl KernelClient {
         let proof=match self.journal.record_verified_response(&saved,&response.wire,self.discovery.receipt_public_key()) {
             Ok(proof)=>proof,
             Err(error)=>{
-                if !(200..300).contains(&response.status)&&matches!(&error,JournalError::InvalidReceipt){
+                if !(200..300).contains(&response.status)&&matches!(&error,JournalError::InvalidReceipt|JournalError::ReceiptMismatch){
                     let has_receipt=parse_wire_json_bounded(&response.wire,33,1024*1024).is_ok_and(|v|v.get("receipt").is_some());
                     if !has_receipt{return Err(classify_http_rejection(response.status,&response.wire));}
                 }
@@ -1351,7 +1351,7 @@ mod tests {
             client
                 .submit_saved(&command_id, &kid, &CancellationToken::new())
                 .await,
-            Err(KernelClientError::Store(JournalError::InvalidReceipt))
+            Err(KernelClientError::Store(JournalError::ReceiptMismatch))
         ));
         assert_eq!(client.pending(&kid).unwrap().len(), 1);
         let verified = client

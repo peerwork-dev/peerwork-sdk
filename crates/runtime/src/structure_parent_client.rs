@@ -26,7 +26,7 @@ impl KernelClient {
                     KernelClientError::Transport(TransportError::Network|TransportError::Timeout|TransportError::SubmittedUncertain)=>if phase=="SUBMISSION"{"OUTCOME_UNKNOWN"}else{"PREPARATION_UNAVAILABLE"},
                     KernelClientError::PrerequisitePending{..}=>"PREREQUISITE_PENDING",
                     KernelClientError::CryptoPrerequisitePending{code,retryable,..}=>return Ok(StructureIntentOutcome::Pending{command_id:id.into(),code,phase,retryable,recovery:"RESUME_SAME_INTENT"}),
-                    KernelClientError::InvalidResult|KernelClientError::Store(JournalError::InvalidReceipt) if phase=="PREPARATION"=>return Ok(StructureIntentOutcome::Pending{command_id:id.into(),code:"VERIFICATION_FAILED",phase,retryable:false,recovery:"RESUME_SAME_INTENT"}),
+                    KernelClientError::InvalidResult|KernelClientError::Store(JournalError::InvalidReceipt|JournalError::ReceiptMismatch) if phase=="PREPARATION"=>return Ok(StructureIntentOutcome::Pending{command_id:id.into(),code:"VERIFICATION_FAILED",phase,retryable:false,recovery:"RESUME_SAME_INTENT"}),
                     KernelClientError::ServerRejected(429)=>"RATE_LIMITED",
                     KernelClientError::ServerRejected(500..=599)=>"SERVICE_UNAVAILABLE",
                     other=>return Err(other),

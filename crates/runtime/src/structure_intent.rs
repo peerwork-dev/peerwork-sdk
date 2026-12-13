@@ -202,7 +202,7 @@ impl KernelClient {
                     KernelClientError::ServerRejected(429)=>("RATE_LIMITED",true),
                     KernelClientError::ServerRejected(401|403)=>("UNVERIFIED_AUTHORIZATION_RESPONSE",true),
                     KernelClientError::ServerRejected(500..=599)=>("SERVICE_UNAVAILABLE",true),
-                    KernelClientError::Store(JournalError::InvalidReceipt)|KernelClientError::InvalidResult=>("VERIFICATION_FAILED",false),
+                    KernelClientError::Store(JournalError::InvalidReceipt|JournalError::ReceiptMismatch)|KernelClientError::InvalidResult=>("VERIFICATION_FAILED",false),
                     other=>return Err(other),
                 };pending(&observed_id,code,phase,retryable)
             },
@@ -326,7 +326,7 @@ impl KernelClient {
                     KernelClientError::Transport(TransportError::Cancelled)=>("CANCELLED",true),
                     KernelClientError::Transport(TransportError::Network|TransportError::Timeout|TransportError::SubmittedUncertain)=>("OUTCOME_UNKNOWN",true),
                     KernelClientError::Store(JournalError::IntentConflict)=>("COMMAND_CONFLICT",false),
-                    KernelClientError::Store(JournalError::InvalidReceipt)|KernelClientError::InvalidResult=>("VERIFICATION_FAILED",false),
+                    KernelClientError::Store(JournalError::InvalidReceipt|JournalError::ReceiptMismatch)|KernelClientError::InvalidResult=>("VERIFICATION_FAILED",false),
                     KernelClientError::UnsupportedStructureProfile=>("CAPABILITY_UNAVAILABLE",false),
                     KernelClientError::ServerResource(code)=>(code,false),
                     KernelClientError::ServerRejected(429)=>("RATE_LIMITED",true),
@@ -934,7 +934,9 @@ impl KernelClient {
                         return Err(match error {KernelClientError::ServerRejected(status)=>KernelClientError::ReadRejected(status),other=>other});
                     }
                     let (code,phase,retryable)=match error {
-                        KernelClientError::Store(JournalError::InvalidReceipt)|KernelClientError::InvalidResult=>("VERIFICATION_FAILED","VERIFICATION",false),
+                        KernelClientError::Store(JournalError::ReceiptMismatch)=>("VERIFICATION_FAILED","RECEIPT_MISMATCH",false),
+                        KernelClientError::Store(JournalError::InvalidReceipt)=>("VERIFICATION_FAILED","INVALID_RECEIPT",false),
+                        KernelClientError::InvalidResult=>("VERIFICATION_FAILED","INVALID_RESULT",false),
                         KernelClientError::Transport(TransportError::Cancelled)=>("CANCELLED","SUBMISSION",true),
                         KernelClientError::ServerResource(code)=>(code,"SUBMISSION",false),
                         KernelClientError::ServerRejected(429)=>("RATE_LIMITED","SUBMISSION",true),

@@ -456,7 +456,7 @@ impl KernelClient {
                     error,
                     Ok(Err(KernelClientError::Access(_)
                         | KernelClientError::InvalidResult
-                        | KernelClientError::Store(JournalError::InvalidReceipt)))
+                        | KernelClientError::Store(JournalError::InvalidReceipt|JournalError::ReceiptMismatch)))
                 ) {
                     "KEY_GRANT_INVALID"
                 } else {

@@ -380,7 +380,7 @@ impl KernelClient {
             }
             Ok(Err(
                 KernelClientError::InvalidResult
-                | KernelClientError::Store(JournalError::InvalidReceipt),
+                | KernelClientError::Store(JournalError::InvalidReceipt|JournalError::ReceiptMismatch),
             )) => Ok(StructureIntentOutcome::Pending {
                 command_id: id,
                 code: "VERIFICATION_FAILED",

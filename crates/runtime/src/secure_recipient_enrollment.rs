@@ -1175,7 +1175,7 @@ fn map_kernel(error: KernelClientError) -> RecipientEnrollmentError {
         KernelClientError::UnsupportedDiscovery | KernelClientError::UnsupportedStructureProfile | KernelClientError::InvalidResult
             | KernelClientError::InvalidCommand | KernelClientError::InvalidDocumentTime => RecipientEnrollmentError::Verification,
         KernelClientError::Store(JournalError::DiscoveryChanged) => RecipientEnrollmentError::Identity,
-        KernelClientError::Store(JournalError::InvalidReceipt) => RecipientEnrollmentError::Verification,
+        KernelClientError::Store(JournalError::InvalidReceipt|JournalError::ReceiptMismatch) => RecipientEnrollmentError::Verification,
         KernelClientError::Store(JournalError::InvalidIntent | JournalError::IntentConflict)
             | KernelClientError::IntentNotFound | KernelClientError::Migration(_) => RecipientEnrollmentError::Invalid,
         KernelClientError::ArchiveMigration(_) | KernelClientError::HistoryDeliveryBlocked{..} | KernelClientError::CryptoPrerequisitePending{..} | KernelClientError::PrerequisitePending{..} | KernelClientError::OperationRefused(_) | KernelClientError::Store(_) | KernelClientError::ContentKey(_) | KernelClientError::LegacyModeRetired | KernelClientError::Access(_) | KernelClientError::AccessState(_) => RecipientEnrollmentError::Local,

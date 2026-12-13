@@ -113,7 +113,7 @@ impl KernelClient {
    Ok(Err(error))=>{let (code,retryable)=match error{
     KernelClientError::Transport(_)=> ("DELIVERY_TRANSPORT_UNAVAILABLE",true),
     KernelClientError::ServerRejected(429|500..=599)=>("DELIVERY_SERVICE_UNAVAILABLE",true),
-    KernelClientError::Access(_)|KernelClientError::Store(JournalError::InvalidReceipt)|KernelClientError::InvalidResult=>("RECIPIENT_PROOF_INVALID",false),
+    KernelClientError::Access(_)|KernelClientError::Store(JournalError::InvalidReceipt|JournalError::ReceiptMismatch)|KernelClientError::InvalidResult=>("RECIPIENT_PROOF_INVALID",false),
     KernelClientError::ContentKey(_)=>("DELIVERY_KEY_STATE_UNAVAILABLE",false),
     _=>("DELIVERY_RECONCILIATION_REQUIRED",false),
    };Ok(waiting(parent,code,retryable))}

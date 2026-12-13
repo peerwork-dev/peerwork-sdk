@@ -97,7 +97,7 @@ impl KernelClient{
   result.key_history=Some(waiting(&job,ceiling,"HISTORY_DELIVERY_IN_PROGRESS"));
   match Box::pin(self.drive_retained_job(identity,authority,&workspace,&job,cancel)).await{
    Ok(mut ready)=>{if ready.through_epoch==0{ready.through_epoch=ceiling;}result.key_history=Some(ready);},
-   Err(error)=>{let code=match error{KernelClientError::ContentKey(ContentKeyError::Missing)=>"OWNER_HISTORY_KEY_MISSING",KernelClientError::Access(_)|KernelClientError::Store(JournalError::InvalidReceipt)=>"HISTORY_AUTHORITY_INVALID",_=>"HISTORY_DELIVERY_UNAVAILABLE"};result.key_history=Some(waiting(&job,ceiling,code));},
+   Err(error)=>{let code=match error{KernelClientError::ContentKey(ContentKeyError::Missing)=>"OWNER_HISTORY_KEY_MISSING",KernelClientError::Access(_)|KernelClientError::Store(JournalError::InvalidReceipt|JournalError::ReceiptMismatch)=>"HISTORY_AUTHORITY_INVALID",_=>"HISTORY_DELIVERY_UNAVAILABLE"};result.key_history=Some(waiting(&job,ceiling,code));},
   }
  }
  pub(super) async fn coordinate_retained_keys(&mut self,identity:&KernelIdentity,authority:&str,workspace:&str,cancel:&CancellationToken)->Result<bool,KernelClientError>{

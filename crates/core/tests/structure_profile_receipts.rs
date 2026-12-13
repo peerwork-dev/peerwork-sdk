@@ -1070,3 +1070,45 @@ fn presence_reset_binds_snapshot_scope_continuation_and_independent_business_fro
     let continuation=prepare(&continued);
     verify_http_response_for_prepared(&receipt(&service,&continued,continuation.proof().intent_digest(),&value),continuation.proof(),&kid).unwrap();
 }
+
+#[test]
+fn signed_legacy_quota_refusals_recover_without_opening_the_terminal_schema() {
+    let actor = SigningKey::from_bytes(&[21;32]);
+    let service = SigningKey::from_bytes(&[22;32]);
+    let discovery = terminal_discovery(&service);
+    let kid = key_id(&service.verifying_key().to_bytes());
+    for action in ["structure.action","structure.protocol.upgrade"] {
+        let mut c = command(&actor,action);
+        if action=="structure.action" { c["body"]["revision_conflict_details"]=json!(true); }
+        let wire=serde_json::to_vec(&c).unwrap();
+        let signed=prepare_signed_command_wire(&parse_wire_json_bounded(&wire,40,180000).unwrap(),&actor,&discovery,None).unwrap();
+        let check=|r:&Value| verify_http_response_for_prepared(
+            &receipt(&service,&c,signed.proof().intent_digest(),r),signed.proof(),&kid);
+        let mut result=refusal_for(&c);
+        result["author_intent"]=json!(signed.jws());
+        result.as_object_mut().unwrap().remove("effect_certainty");
+        result["error"]=if action=="structure.action" {
+            json!({"phase":"EXECUTION","code":"STALE_REVISION","retryable":false,
+                "recovery":"REFRESH_CURRENT_STATE_AND_NEW_INTENT","details":{
+                "conflict_scope":"EXECUTION_BINDING","execution_context_id":c["instance_id"],
+                "expected_revision":null,"actual_revision":2}})
+        } else {
+            json!({"phase":"EXECUTION","code":"PROTOCOL_UPGRADE_AUTHORITY_INCOMPATIBLE",
+                "retryable":false,"recovery":"NEW_INTENT_REQUIRED","details":{
+                "field":"manifest.role_conflicts","constraint":"UNCHANGED_CROSS_GENERATION_CONFLICTS"}})
+        };
+        check(&result).unwrap();
+        let quota:Value=serde_json::from_str(include_str!("fixtures/refusal-quota.json")).unwrap();
+        result["capacity"]=quota["capacity"].clone();
+        assert!(check(&result).is_err());
+        result["warnings"]=quota["warnings"].clone();
+        check(&result).unwrap();
+        for path in ["/capacity/used_objects","/warnings/0/workspace_id","/error/details"] {
+            let mut bad=result.clone();
+            *bad.pointer_mut(path).unwrap()=json!("wrong");
+            assert!(check(&bad).is_err());
+        }
+        result["capacity"]["records"]=json!([]);
+        assert!(check(&result).is_err());
+    }
+}

@@ -172,6 +172,9 @@ impl From<KernelAccessError> for KernelPublicError {
                 "kernel response exceeds the supported resource limit",
             ),
             A::Client(C::Transport(_)) => ("TRANSPORT_FAILED", "kernel transport failed"),
+            A::Client(C::Store(J::ReceiptMismatch)) => (
+                "VERIFICATION_FAILED", "receipt fields do not match the saved command or result schema",
+            ),
             A::Client(C::Store(J::InvalidReceipt)) => {
                 ("VERIFICATION_FAILED", "kernel receipt verification failed")
             }

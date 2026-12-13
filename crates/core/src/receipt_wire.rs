@@ -412,6 +412,106 @@ fn record_author_references_require_retained_objects() {
         .and_then(WireValue::as_string).as_deref(), Some("signed-wire"));
 }
 
+// Older services attached signed storage telemetry even to terminal refusals.
+// Validate the closed pair after signature verification. Never remove fields
+// from the signed result or use capacity to infer a business effect.
+fn verify_refusal_quota(result: &WireValue) -> Result<(), VerifyWireReceiptError> {
+    let invalid = VerifyWireReceiptError::Mismatch;
+    let (Some(cap), Some(WireValue::Array(items))) =
+        (result.get("capacity"), result.get("warnings"))
+    else {
+        return Err(invalid);
+    };
+    let [warning] = items.as_slice() else {
+        return Err(invalid);
+    };
+    let n = |field| number(cap, field).ok_or(VerifyWireReceiptError::Mismatch);
+    let bytes = n("used_bytes")?;
+    let objects = n("used_objects")?;
+    let byte_limit = n("write_limit_bytes")?;
+    let object_limit = n("write_limit_objects")?;
+    if byte_limit == 0 || object_limit == 0 {
+        return Err(invalid);
+    }
+    let b = bytes as f64 / byte_limit as f64;
+    let o = objects as f64 / object_limit as f64;
+    let percent = b.max(o) * 100.0;
+    let severity = if percent >= 95.0 {
+        "CRITICAL"
+    } else if percent >= 80.0 {
+        "WARNING"
+    } else {
+        return Err(invalid);
+    };
+    let dimension = if b == o {
+        "BOTH"
+    } else if b > o {
+        "BYTES"
+    } else {
+        "OBJECTS"
+    };
+    let shared = [
+        "used_bytes",
+        "write_limit_bytes",
+        "remaining_write_bytes",
+        "percent_used",
+        "used_objects",
+        "write_limit_objects",
+        "remaining_write_objects",
+        "limiting_dimension",
+        "percent_bytes",
+        "percent_objects",
+        "usage_basis",
+    ];
+    if warning.object_len() != Some(shared.len() + 3)
+        || shared.iter().any(|key| cap.get(key) != warning.get(key))
+        || ascii_field(warning, "code").as_deref() != Some("WORKSPACE_STORAGE_NEAR_LIMIT")
+        || ascii_field(warning, "severity").as_deref() != Some(severity)
+        || result
+            .get("workspace_id")
+            .and_then(WireValue::as_string)
+            .is_none()
+        || warning.get("workspace_id") != result.get("workspace_id")
+        || ascii_field(cap, "status").as_deref() != Some(severity)
+        || ascii_field(cap, "limiting_dimension").as_deref() != Some(dimension)
+        || ascii_field(cap, "usage_basis").as_deref() != Some("COMMITTED_LOGICAL_ROWS")
+        || ascii_field(cap, "history_retention").as_deref() != Some("CANONICAL_HISTORY_RETAINED")
+        || ascii_field(cap, "consumption_reclaims").as_deref() != Some("PENDING_BACKLOG_ONLY")
+        || cap.get("physical_disk_bytes") != Some(&WireValue::Bool(false))
+        || n("percent_bytes")? != (b * 100.0) as u64
+        || n("percent_objects")? != (o * 100.0) as u64
+        || n("percent_used")? != percent as u64
+        || n("warning_percent")? != 80
+        || n("critical_percent")? != 95
+        || n("remaining_write_bytes")? != byte_limit.saturating_sub(bytes)
+        || n("remaining_write_objects")? != object_limit.saturating_sub(objects)
+        || n("security_headroom_bytes")? != 1048576
+        || n("security_headroom_objects")? != 1000
+        || n("limit_bytes")? != byte_limit + 1048576
+        || n("limit_objects")? != object_limit + 1000
+        || cap.object_len()
+            != Some(shared.len() + 10 + usize::from(cap.get("object_counts").is_some()))
+    {
+        return Err(invalid);
+    }
+    if let Some(counts) = cap.get("object_counts") {
+        let WireValue::Object(entries) = counts else {
+            return Err(invalid);
+        };
+        for (key, _) in entries {
+            let name = String::from_utf16(key).map_err(|_| VerifyWireReceiptError::Mismatch)?;
+            if name.is_empty()
+                || name.len() > 128
+                || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                || number(counts, &name).is_none()
+            {
+                return Err(invalid);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Terminal observations have a deliberately small schema. They cannot carry
 /// records/state while bypassing the normal selected-author checks.
 fn verify_structure_terminal(result:&WireValue,command:&WireValue,prepared:&VerifiedPreparedCommand)->Result<bool,VerifyWireReceiptError>{
@@ -421,7 +521,11 @@ fn verify_structure_terminal(result:&WireValue,command:&WireValue,prepared:&Veri
     if prepared.action_id()=="structure.operation.get"&&result.get("response").is_some(){return Ok(false);}
     let status=ascii_field(result,"status");let committed=status.as_deref()==Some("COMMITTED_RESULT_UNAVAILABLE");
     if !committed&&status.as_deref()!=Some("REJECTED_NO_EFFECT"){return Ok(false);}
-    let allowed=["profile","assurance","workspace_id","instance_id","protocol_digest","status","effect_certainty","error","author_intent"];
+    if result.get("capacity").is_some()||result.get("warnings").is_some(){
+        if committed{return Err(invalid());}
+        verify_refusal_quota(result)?;
+    }
+    let allowed=["profile","assurance","workspace_id","instance_id","protocol_digest","status","effect_certainty","error","author_intent","capacity","warnings"];
     let WireValue::Object(fields)=result else{return Err(invalid());};
     if fields.iter().any(|(key,_)|!allowed.iter().any(|name|key.iter().copied().eq(name.encode_utf16()))){return Err(invalid());}
     if committed&&(!crate::structure_execution::is_structure_mutation(prepared.action_id())||ascii_field(result,"effect_certainty").as_deref()!=Some("COMMITTED"))
@@ -447,6 +551,13 @@ fn verify_structure_terminal(result:&WireValue,command:&WireValue,prepared:&Veri
         }
         if !committed&&phase=="EXECUTION"&&ascii_field(error,"code").as_deref()==Some("STALE_REVISION") {
             verify_action_conflict(details,command)?;
+            return Ok(true);
+        }
+        if !committed && phase=="EXECUTION" && prepared.action_id()=="structure.protocol.upgrade"
+            && ascii_field(error,"code").as_deref()==Some("PROTOCOL_UPGRADE_AUTHORITY_INCOMPATIBLE")
+            && details.object_len()==Some(2)
+            && matches!(ascii_field(details,"field").as_deref(),Some("manifest.role_conflicts"|"manifest.historical_role_conflicts"))
+            && ascii_field(details,"constraint").as_deref()==Some("UNCHANGED_CROSS_GENERATION_CONFLICTS") {
             return Ok(true);
         }
         if phase!="AUTHORIZATION"||committed{return Err(invalid());}

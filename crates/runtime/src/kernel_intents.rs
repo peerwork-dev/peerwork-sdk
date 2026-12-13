@@ -14,6 +14,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
+fn receipt_error(error:peerwork_core::receipt_wire::VerifyWireReceiptError)->JournalError {
+    use peerwork_core::receipt_wire::VerifyWireReceiptError;
+    match error {
+        VerifyWireReceiptError::Invalid => JournalError::InvalidReceipt,
+        VerifyWireReceiptError::Mismatch => JournalError::ReceiptMismatch,
+    }
+}
+
 fn parse_status(wire:&str)->Result<Option<String>,JournalError>{
     let value=peerwork_core::wire_json::parse_wire_json_bounded(wire.as_bytes(),32,1024*1024).map_err(|_|JournalError::InvalidReceipt)?;
     Ok(value.get("status").and_then(|v|v.as_string()))
@@ -75,6 +83,8 @@ pub enum JournalError {
     DiscoveryChanged,
     #[error("signed receipt does not bind the saved command and result")]
     InvalidReceipt,
+    #[error("receipt fields do not match the expected command or result schema")]
+    ReceiptMismatch,
     #[error("pending index requires explicit bounded maintenance; selected operations remain available")]
     PendingIndexIncomplete,
     #[error("pending list exceeds one page; use pending_page")]
@@ -780,7 +790,7 @@ impl KernelIntentJournal {
         receipt_key: &str,
     ) -> Result<VerifiedCommandResponse, JournalError> {
         let verified = verify_http_response_for_prepared(response_wire, &saved.proof, receipt_key)
-            .map_err(|_| JournalError::InvalidReceipt)?;
+            .map_err(receipt_error)?;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -802,7 +812,7 @@ impl KernelIntentJournal {
                 .map_err(|_|JournalError::IncompatibleStore)?;
             if path!=current.path()||digest!=current.intent_digest()||saved.proof.structure_business_intent().is_none()
                 ||current.structure_business_intent()!=saved.proof.structure_business_intent(){return Err(JournalError::IncompatibleStore);}
-            verify_http_response_for_prepared(response_wire,&current,receipt_key).map_err(|_|JournalError::InvalidReceipt)?;
+            verify_http_response_for_prepared(response_wire,&current,receipt_key).map_err(receipt_error)?;
         }
         let existing: Option<Vec<u8>> = tx
             .query_row(

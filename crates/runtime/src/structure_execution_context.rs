@@ -81,6 +81,12 @@ impl KernelClient {
         let workspace=request["workspace_id"].as_str().ok_or_else(invalid)?.to_owned();
         let Some(instance)=request["instance_id"].as_str().or_else(||request["body"]["instance_id"].as_str()).map(str::to_owned)else{return encode(&request);};
         if let Some(context)=request["body"]["execution_context_id"].as_str().map(str::to_owned){
+            if action=="structure.action" && request["body"].get("expected_binding_revision").is_none() {
+                let data=self.execution_instance(identity,authority,&workspace,&instance,json!({"execution_context_id":context}),false,cancel).await?;
+                let protocol=bind_selected_action(&mut request,&data,&context)?;
+                request["protocol_digest"]=json!(protocol);
+                return encode(&request);
+            }
             let key=json!([self.origin(),self.discovery.receipt_public_key(),identity.actor_id(),workspace,instance,format!("ctx:{context}")]).to_string();
             let found=cache().lock().map_err(|_|invalid())?.get(&key).cloned();
             let protocol=if let Some((_,protocol))=found{protocol}else{let data=self.execution_instance(identity,authority,&workspace,&instance,json!({"execution_context_id":context}),true,cancel).await?;let protocol=data["instance"]["protocol_digest"].as_str().ok_or(KernelClientError::InvalidResult)?.to_owned();let mut saved=cache().lock().map_err(|_|invalid())?;if saved.len()>=128{if let Some(first)=saved.keys().next().cloned(){saved.remove(&first);}}saved.insert(key,(context,protocol.clone()));protocol};
@@ -141,6 +147,14 @@ impl KernelClient {
             if selected.is_none(){selected=Some((legacy["instance"]["execution_context_id"].as_str().unwrap_or(&instance).to_owned(),legacy["instance"]["protocol_digest"].as_str().ok_or(KernelClientError::InvalidResult)?.to_owned()));}
         }
         if let Some((context,protocol))=selected {
+            // Exact inputs select an immutable context, but CREATE_ROOT still
+            // needs the mutable default revision. Never move the inputs.
+            if action=="structure.action" && request["body"].get("expected_binding_revision").is_none()
+                && (request["record_id"].is_string() || request["default_execution"]==true
+                    || request["exact_input_refs"].as_array().is_some_and(|refs|!refs.is_empty())) {
+                let data=self.execution_instance(identity,authority,&workspace,&instance,json!({"execution_context_id":context}),false,cancel).await?;
+                if bind_selected_action(&mut request,&data,&context)?!=protocol{return Err(KernelClientError::InvalidResult);}
+            }
             let key=json!([self.origin(),self.discovery.receipt_public_key(),identity.actor_id(),workspace,instance,format!("ctx:{context}")]).to_string();
             let mut saved=cache().lock().map_err(|_|invalid())?;if saved.len()>=128{if let Some(first)=saved.keys().next().cloned(){saved.remove(&first);}}saved.insert(key,(context.clone(),protocol.clone()));drop(saved);
             if !peerwork_core::structure_execution::has_body_instance_selector(&action){request["protocol_digest"]=json!(protocol);}
@@ -150,4 +164,15 @@ impl KernelClient {
         }
         encode(&request)
     }
+}
+
+fn bind_selected_action(request:&mut Value,data:&Value,context:&str)->Result<String,KernelClientError>{
+    let instance=&data["instance"];
+    if instance["execution_context_id"]!=context{return Err(KernelClientError::InvalidResult);}
+    let action=request["body"]["action_id"].as_str().ok_or_else(invalid)?;
+    if instance["manifest"]["execution_contexts"]["actions"][action]["kind"]=="CREATE_ROOT" {
+        let revision=data["default_binding"]["default_revision"].as_u64().ok_or(KernelClientError::InvalidResult)?;
+        request["body"]["expected_binding_revision"]=json!(revision);
+    }
+    instance["protocol_digest"].as_str().map(str::to_owned).ok_or(KernelClientError::InvalidResult)
 }

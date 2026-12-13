@@ -1,0 +1,46 @@
+{
+  "capacity": {
+    "limiting_dimension": "OBJECTS",
+    "percent_bytes": 0,
+    "percent_objects": 80,
+    "object_counts": {
+      "records": 159973
+    },
+    "history_retention": "CANONICAL_HISTORY_RETAINED",
+    "consumption_reclaims": "PENDING_BACKLOG_ONLY",
+    "physical_disk_bytes": false,
+    "limit_bytes": 2097152,
+    "write_limit_bytes": 1048576,
+    "used_bytes": 200,
+    "remaining_write_bytes": 1048376,
+    "limit_objects": 200000,
+    "write_limit_objects": 199000,
+    "used_objects": 159973,
+    "remaining_write_objects": 39027,
+    "percent_used": 80,
+    "status": "WARNING",
+    "warning_percent": 80,
+    "critical_percent": 95,
+    "usage_basis": "COMMITTED_LOGICAL_ROWS",
+    "security_headroom_bytes": 1048576,
+    "security_headroom_objects": 1000
+  },
+  "warnings": [
+    {
+      "code": "WORKSPACE_STORAGE_NEAR_LIMIT",
+      "severity": "WARNING",
+      "workspace_id": "GhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGho",
+      "used_bytes": 200,
+      "write_limit_bytes": 1048576,
+      "remaining_write_bytes": 1048376,
+      "percent_used": 80,
+      "used_objects": 159973,
+      "write_limit_objects": 199000,
+      "remaining_write_objects": 39027,
+      "limiting_dimension": "OBJECTS",
+      "percent_bytes": 0,
+      "percent_objects": 80,
+      "usage_basis": "COMMITTED_LOGICAL_ROWS"
+    }
+  ]
+}
