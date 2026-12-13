@@ -1915,7 +1915,7 @@ async fn stream(
 ) -> std::result::Result<(), Failure> {
     let actor=identity.actor_id();
     let grant=stream_grant(access,session,&mut pins,cancel).await?;
-    let expires = grant["expires_at"]
+    let mut expires = grant["expires_at"]
         .as_u64()
         .ok_or_else(|| Failure::code("STREAM_GRANT_INVALID"))?;
     let stream_id = grant["stream_id"]
@@ -1930,7 +1930,7 @@ async fn stream(
     if remaining == 0 {
         return Err(Failure::code("STREAM_GRANT_EXPIRED"));
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(remaining);
+    let mut deadline = tokio::time::Instant::now() + Duration::from_millis(remaining);
     let (tx, rx) = oneshot::channel();
     tokio::select! {_=cancel.cancelled()=>return Ok(()),sent=frames.send(Frame::Bootstrap(generation,pins.clone(),tx))=>sent.map_err(|_|Failure::code("INBOX_DRIVER_STOPPED"))?};
     tokio::select! {_=cancel.cancelled()=>return Ok(()),stored=rx=>stored.map_err(|_|Failure::code("INBOX_DRIVER_STOPPED"))?.map_err(|e|Failure::code(&e.code))?};
@@ -1977,13 +1977,27 @@ async fn stream(
         }
         })
     }else{None};
+    let mut can_rotate=compact.as_ref().is_some_and(|(channel,_)|channel.supports_rotation());
+    let mut pending_grant=None;
     let mut buffer = SseBuffer::default();
     loop {
         let next=async {
             if let Some((_,rx))=&mut compact {Ok(rx.recv().await)}
             else {response.as_mut().unwrap().chunk().await.map(|value|value.map(participant_compact_receiving::Input::Data)).map_err(|_|Failure::code("STREAM_DISCONNECTED"))}
         };
-        let chunk = tokio::select! {_=cancel.cancelled()=>return Ok(()),_=tokio::time::sleep_until(deadline)=>return Ok(()),chunk=next=>chunk?};
+        let rotate_at=deadline.checked_sub(Duration::from_secs(5)).unwrap_or(deadline);
+        let chunk = tokio::select! {
+            _=cancel.cancelled()=>return Ok(()),
+            _=tokio::time::sleep_until(deadline)=>return Ok(()),
+            _=tokio::time::sleep_until(rotate_at),if can_rotate=>{
+                can_rotate=false;
+                if pins.len()==1 && buffer.bytes.is_empty() && tokio::time::Instant::now()<deadline {
+                    pending_grant=compact.as_ref().and_then(|(channel,_)|channel.rotate(token,identity,&pins[0],expires));
+                }
+                continue;
+            },
+            chunk=next=>chunk?,
+        };
         let Some(chunk) = chunk else {
             // The server and client can reach the signed deadline in adjacent
             // scheduling ticks. A clean close at that boundary rotates normally.
@@ -1993,8 +2007,20 @@ async fn stream(
             return Err(Failure::code(if buffer.bytes.is_empty(){"STREAM_DISCONNECTED"}else{"STREAM_TRUNCATED"}));
         };
         let chunk=match chunk{
+            participant_compact_receiving::Input::Grant(bytes)=>{
+                let Some((next,until))=pending_grant.take().and_then(|proof|proof.verify(&bytes,&session.service_key,expires,deadline))
+                    else{return Err(Failure::code("STREAM_GRANT_INVALID"));};
+                if !compact.as_ref().is_some_and(|(channel,_)|channel.confirm_rotation(until)){
+                    return Err(Failure::code("STREAM_DISCONNECTED"));
+                }
+                deadline=until;
+                expires=next;
+                can_rotate=true;
+                continue;
+            },
             participant_compact_receiving::Input::Data(bytes)=>bytes,
             participant_compact_receiving::Input::Attached(pin)=>{
+                can_rotate=false;
                 let (reply,stored)=oneshot::channel();
                 tokio::select!{
                     _=cancel.cancelled()=>return Ok(()),
@@ -2020,6 +2046,7 @@ async fn stream(
                 continue;
             },
             participant_compact_receiving::Input::Detached(pin)=>{
+                can_rotate=false;
                 pins.retain(|p|!participant_compact_receiving::same_scope(p,&pin));
                 tokio::select!{
                     _=cancel.cancelled()=>return Ok(()),

@@ -79,6 +79,7 @@ struct Request {
 }
 
 pub(crate) enum Input {
+    Grant(Bytes),
     Data(Bytes),
     Attached(MailboxPins),
     Detached(MailboxPins),
@@ -106,6 +107,7 @@ pub(crate) struct CompactChannel {
     scopes:Arc<Mutex<Vec<Option<MailboxPins>>>>,
     changes:Option<mpsc::Sender<ScopeRequest>>,
     requests:mpsc::Sender<Request>,
+    rotation:Option<([u8;32],mpsc::Sender<Rotation>)>,
     connection:KernelCancellationToken,
 }
 
@@ -117,7 +119,52 @@ pub(crate) fn observation_tag(body:&Value)->[u8;16]{
     digest[..16].try_into().unwrap()
 }
 
+enum Rotation {
+    Request(Vec<u8>),
+    Verified(tokio::time::Instant),
+}
+
+pub(crate) struct PendingGrant {
+    binding: Vec<u8>,
+    sent: tokio::time::Instant,
+}
+
+impl PendingGrant {
+    pub(crate) fn verify(self, reply:&[u8], service_key:&str, expires:u64,
+        deadline:tokio::time::Instant) -> Option<(u64,tokio::time::Instant)> {
+        if reply.len()!=81 || reply[0]!=17 || tokio::time::Instant::now()>=deadline {return None;}
+        let server=u64::from_be_bytes(reply[1..9].try_into().ok()?);
+        let next=u64::from_be_bytes(reply[9..17].try_into().ok()?);
+        let lifetime=next.checked_sub(server)?;
+        if server>=expires || expires-server>8000 || !(240_000..=300_000).contains(&lifetime) {return None;}
+        let signed=[b"peerwork.rotate.grant.v1\0".as_slice(), &self.binding, &reply[1..17]].concat();
+        let key=peerwork_core::crypto::verifying_key(service_key).ok()?;
+        key.verify_strict(&signed,&ed25519_dalek::Signature::from_slice(&reply[17..]).ok()?).ok()?;
+        // Network delay must never extend the signed grant.
+        let until=(self.sent+Duration::from_millis(lifetime))
+            .min(deadline+Duration::from_millis(next.checked_sub(expires)?));
+        Some((next,until))
+    }
+}
+
 impl CompactChannel {
+    pub(crate) fn supports_rotation(&self)->bool {self.rotation.is_some()}
+    pub(crate) fn rotate(&self,token:&str,identity:&KernelIdentity,pin:&MailboxPins,expires:u64)->Option<PendingGrant>{
+        let (challenge,tx)=self.rotation.as_ref()?;
+        if self.slot(pin)!=Some(0) || self.active_pins().len()!=1 {return None;}
+        let cursors=[pin.after_sequence.to_be_bytes(),pin.after_control_sequence?.to_be_bytes()].concat();
+        let binding=[sha256(token.as_bytes()).as_slice(),challenge,&expires.to_be_bytes(),&cursors].concat();
+        let signed=[b"peerwork.rotate.request.v1\0".as_slice(),&binding].concat();
+        let signature=identity.signing_key().sign(&signed);
+        let wire=[&[16u8][..],&cursors,&signature.to_bytes()].concat();
+        let sent=tokio::time::Instant::now();
+        tx.try_send(Rotation::Request(wire)).ok()?;
+        Some(PendingGrant{binding,sent})
+    }
+    pub(crate) fn confirm_rotation(&self,until:tokio::time::Instant)->bool{
+        self.rotation.as_ref().is_some_and(|(_,tx)|tx.try_send(Rotation::Verified(until)).is_ok())
+    }
+
     pub(crate) fn slot(&self,pin:&MailboxPins)->Option<u8>{
         self.scopes.lock().ok()?.iter()
             .position(|scope|scope.as_ref().is_some_and(|scope|same_scope(scope,pin)))
@@ -325,33 +372,36 @@ pub(crate) async fn connect(transport:&HttpTransport,token:&str,stream_id:&str,i
             reply.extend_from_slice(&identity.signing_key().sign(&proof).to_bytes());
             socket.send(Message::Binary(reply.into())).await.ok()?;
             match next_handshake_frame(&mut socket).await?.as_ref(){
-                [ACCEPTED]=>Some((false,false,false)),
-                [ACCEPTED,1] if scoped=>Some((true,false,false)),
-                [ACCEPTED,3] if scoped&&connection_lease=>Some((true,true,false)),
-                [ACCEPTED,7] if scoped&&connection_lease&&batched=>Some((true,true,true)),
+                [ACCEPTED]=>Some((false,false,false,None)),
+                [ACCEPTED,1] if scoped=>Some((true,false,false,None)),
+                [ACCEPTED,3] if scoped&&connection_lease=>Some((true,true,false,None)),
+                [ACCEPTED,7] if scoped&&connection_lease&&batched=>Some((true,true,true,None)),
+                [ACCEPTED,15] if scoped&&connection_lease&&batched&&pins.len()==1=>
+                    Some((true,true,true,Some(challenge[1..].try_into().ok()?))),
                 _=>None,
             }
         };
-        let (scoped,connection_lease,short)=tokio::time::timeout(Duration::from_secs(2),authenticate).await
+        let (scoped,connection_lease,short,rotation)=tokio::time::timeout(Duration::from_secs(2),authenticate).await
             .map_err(|_|"COMPACT_AUTH_TIMEOUT")?.ok_or("COMPACT_AUTH_FAILED")?;
-        Ok::<_, &'static str>((socket,scoped,connection_lease,short))
+        Ok::<_, &'static str>((socket,scoped,connection_lease,short,rotation))
     };
-    let (socket,scoped,connection_lease,short)=tokio::select! {
+    let (socket,scoped,connection_lease,short,rotation)=tokio::select! {
         _=cancel.cancelled()=>return Err("CANCELLED"),
         _=tokio::time::sleep_until(deadline)=>return Err("COMPACT_GRANT_EXPIRED"),
         result=establish=>result?,
     };
-    Ok(drive(socket,pins,cancel,deadline,batched,scoped,connection_lease,short))
+    Ok(drive(socket,pins,cancel,deadline,batched,scoped,connection_lease,short,rotation))
 }
 
 fn drive<S>(
     mut socket:WebSocketStream<S>,pins:Vec<MailboxPins>,cancel:KernelCancellationToken,
-    deadline:tokio::time::Instant,batched:bool,scoped:bool,connection_lease:bool,short:bool,
+    mut deadline:tokio::time::Instant,batched:bool,scoped:bool,connection_lease:bool,short:bool,rotation:Option<[u8;32]>,
 )->(CompactChannel,mpsc::Receiver<Input>)
 where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
 {
     let (requests,mut rx)=mpsc::channel::<Request>(8);
     let (delivery,frames)=mpsc::channel(8);
+    let (rotate,mut rotations)=mpsc::channel(1);
     let (changes,mut change_rx)=mpsc::channel(1);
     let scopes=Arc::new(Mutex::new(pins.into_iter().map(Some).collect::<Vec<_>>()));
     let channel_scopes=scopes.clone();
@@ -376,6 +426,15 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
                         result=tokio::time::timeout(PROBE_TIMEOUT,socket.send(Message::Binary(wire.to_vec().into())))=>result,
                     };
                     if !matches!(sent,Ok(Ok(()))){break;}
+                },
+                request=rotations.recv(),if rotation.is_some()=>{
+                    match request {
+                        Some(Rotation::Request(wire))=>{
+                            if !matches!(tokio::time::timeout_at(deadline,socket.send(Message::Binary(wire.into()))).await,Ok(Ok(()))){break;}
+                        }
+                        Some(Rotation::Verified(until)) if tokio::time::Instant::now()<deadline=>deadline=until,
+                        _=>break,
+                    }
                 },
                 request=rx.recv()=>{
                     let Some(request)=request else{break;};
@@ -423,6 +482,9 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
                     if sent.is_err(){break;}
                 },
                 message=socket.next()=>match message{
+                    Some(Ok(Message::Binary(data))) if rotation.is_some()&&data.first()==Some(&17)=>{
+                        if delivery.try_send(Input::Grant(data)).is_err(){break;}
+                    },
                     Some(Ok(Message::Binary(data))) if data.first()==Some(&DELIVERY)=>{
                         if delivery.try_send(Input::Data(data.slice(1..))).is_err(){break;}
                     },
@@ -496,13 +558,37 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
             }
         }
     });
-    (CompactChannel{scopes,changes:scoped.then_some(changes),requests,connection},frames)
+    (CompactChannel{scopes,rotation:rotation.map(|challenge|(challenge,rotate)),changes:scoped.then_some(changes),requests,connection},frames)
 }
 
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_rotation_binds_the_connection_and_cannot_revive_an_expired_stream() {
+        let key=ed25519_dalek::SigningKey::from_bytes(&[1;32]);
+        let public=base64url(key.verifying_key().as_bytes());
+        let sent=tokio::time::Instant::now();
+        let deadline=sent+Duration::from_secs(5);
+        let request=||PendingGrant{binding:vec![23;88],sent};
+        let grant=|server:u64,lifetime:u64|{
+            let times=[server.to_be_bytes(),(server+lifetime).to_be_bytes()].concat();
+            let message=[b"peerwork.rotate.grant.v1\0".as_slice(),&request().binding,&times].concat();
+            [&[17u8][..],&times,&key.sign(&message).to_bytes()].concat()
+        };
+        let valid=grant(10000,240000);
+        assert_eq!(request().verify(&valid,&public,15000,deadline),
+            Some((250000,sent+Duration::from_secs(240))));
+        assert!(request().verify(&valid,&public,15000,sent).is_none());
+        assert!(request().verify(&grant(15000,240000),&public,15000,deadline).is_none());
+        assert!(request().verify(&grant(10000,300001),&public,15000,deadline).is_none());
+        let mut other=request();
+        other.binding[32]^=1;
+        assert!(other.verify(&valid,&public,15000,deadline).is_none());
+        assert!(request().verify(&valid[..80],&public,15000,deadline).is_none());
+    }
 
     #[test]
     fn short_renewals_use_only_confirmed_scopes_and_matching_anchors() {
@@ -618,7 +704,7 @@ mod tests {
             let moved=test_pin("moved");
             let cancel=KernelCancellationToken::new();
             let deadline=tokio::time::Instant::now()+Duration::from_secs(4);
-            let (channel,mut input)=drive(client,vec![retained.clone()],cancel.clone(),deadline,true,true,false,false);
+            let (channel,mut input)=drive(client,vec![retained.clone()],cancel.clone(),deadline,true,true,false,false,None);
             let peer=async{
                 let Message::Binary(attach)=server.next().await.unwrap().unwrap() else{panic!("attach frame");};
                 assert_eq!(attach[0],ATTACH);
@@ -680,7 +766,7 @@ mod tests {
         let (requests, mut rx) = mpsc::channel::<Request>(1);
         let connection = KernelCancellationToken::new();
         let cancel = KernelCancellationToken::new();
-        let channel = CompactChannel { scopes: Arc::new(Mutex::new(Vec::new())), changes:None, requests, connection: connection.clone() };
+        let channel = CompactChannel { rotation:None, scopes: Arc::new(Mutex::new(Vec::new())), changes:None, requests, connection: connection.clone() };
         let body = json!({});
         let (answer, ()) = tokio::join!(
             channel.renew(0, 1, &body, [0; 16], &cancel),

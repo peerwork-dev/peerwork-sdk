@@ -1248,7 +1248,7 @@ async fn idle_tls_including_signed_grant_rotation() {
 }
 
 async fn measure_idle_tls(rotate: bool) {
-    let c = Cohort::with_destination(1, Some("d".repeat(64))).await;
+    let mut c = Cohort::with_destination(1, Some("d".repeat(64))).await;
     assert!(c.service.bootstrap["tls_root"].is_string());
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
@@ -1297,7 +1297,24 @@ async fn measure_idle_tls(rotate: bool) {
     assert!(encrypted > socket && socket > 0);
     assert_eq!(before["compact_wire"]["opened"], 1);
     if rotate {
-        assert!(after["compact_wire"]["opened"].as_u64().unwrap() >= 2);
+        let expected=std::env::var("PEERWORK_TEST_SIGNED_ROTATION").ok();
+        let continued=after["compact_wire"]["opened"]==1;
+        if let Some(mode)=expected {assert_eq!(continued,mode=="1");}
+        if continued {
+            assert_eq!(after["compact_wire"]["opened"],1);
+            assert_eq!(after["commands"],before["commands"]);
+            assert_eq!(delta("encrypted_wire","connections"),0);
+            assert_eq!(meta["transport_diagnostics"]["disconnects"],0);
+            // Test delivery beyond the old grant outside the idle counters.
+            c.service.config(json!({"resident_worker":true})).await;
+            let sent=c.post_to_watch(0,"mail-after-signed-rotation").await;
+            let delivered=watch_until(&mut c.members[0].watch,|page|page.receiver_link_verified
+                &&page.items.iter().any(|item|item["envelope"]["message"]["message_id"]==sent["message_id"])).await;
+            assert_eq!(delivered.items.iter().filter(|item|item["envelope"]["message"]["message_id"]==sent["message_id"]).count(),1);
+            assert_eq!(c.service.counts().await["compact_wire"]["opened"],1);
+        } else {
+            assert!(after["compact_wire"]["opened"].as_u64().unwrap() >= 2);
+        }
         assert!(c.members[0].watch.page(0, 8).await.unwrap().receiver_link_verified);
     } else {
         assert_eq!(after["compact_wire"]["opened"], 1);
