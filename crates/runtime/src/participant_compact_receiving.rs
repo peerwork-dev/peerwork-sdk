@@ -108,6 +108,7 @@ pub(crate) struct CompactChannel {
     changes:Option<mpsc::Sender<ScopeRequest>>,
     requests:mpsc::Sender<Request>,
     rotation:Option<([u8;32],mpsc::Sender<Rotation>)>,
+    pulse_clock:Arc<Mutex<Option<VerifiedGrant>>>,
     connection:KernelCancellationToken,
 }
 
@@ -124,6 +125,24 @@ enum Rotation {
     Verified(tokio::time::Instant),
 }
 
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub(crate) struct VerifiedGrant {
+    pub(crate) expires:u64,
+    pub(crate) deadline:tokio::time::Instant,
+    server:u64,
+    sent:tokio::time::Instant,
+}
+
+impl VerifiedGrant {
+    // Used only for compact pulses on this authenticated socket. Never seed
+    // the HTTP authorization context or move a signed expiry forward.
+    fn pulse_time(&self,now:tokio::time::Instant)->Option<u64>{
+        if now>=self.deadline{return None;}
+        let elapsed=u64::try_from(now.checked_duration_since(self.sent)?.as_millis()).ok()?;
+        self.server.checked_add(elapsed).filter(|at|*at<self.expires)
+    }
+}
+
 pub(crate) struct PendingGrant {
     binding: Vec<u8>,
     sent: tokio::time::Instant,
@@ -131,7 +150,7 @@ pub(crate) struct PendingGrant {
 
 impl PendingGrant {
     pub(crate) fn verify(self, reply:&[u8], service_key:&str, expires:u64,
-        deadline:tokio::time::Instant) -> Option<(u64,tokio::time::Instant)> {
+        deadline:tokio::time::Instant) -> Option<VerifiedGrant> {
         if reply.len()!=81 || reply[0]!=17 || tokio::time::Instant::now()>=deadline {return None;}
         let server=u64::from_be_bytes(reply[1..9].try_into().ok()?);
         let next=u64::from_be_bytes(reply[9..17].try_into().ok()?);
@@ -143,7 +162,7 @@ impl PendingGrant {
         // Network delay must never extend the signed grant.
         let until=(self.sent+Duration::from_millis(lifetime))
             .min(deadline+Duration::from_millis(next.checked_sub(expires)?));
-        Some((next,until))
+        Some(VerifiedGrant{expires:next,deadline:until,server,sent:self.sent})
     }
 }
 
@@ -161,8 +180,20 @@ impl CompactChannel {
         tx.try_send(Rotation::Request(wire)).ok()?;
         Some(PendingGrant{binding,sent})
     }
-    pub(crate) fn confirm_rotation(&self,until:tokio::time::Instant)->bool{
-        self.rotation.as_ref().is_some_and(|(_,tx)|tx.try_send(Rotation::Verified(until)).is_ok())
+    pub(crate) fn confirm_rotation(&self,grant:VerifiedGrant)->bool{
+        if !self.rotation.as_ref().is_some_and(|(_,tx)|tx.try_send(Rotation::Verified(grant.deadline)).is_ok()){
+            return false;
+        }
+        if let Ok(mut clock)=self.pulse_clock.lock(){
+            // Cap time uncertainty to one second. Delayed receipts leave the
+            // signed HTTP fallback available once the original clock expires.
+            *clock=(grant.sent.elapsed()<=Duration::from_secs(1)).then_some(grant);
+        }
+        true
+    }
+    pub(crate) fn pulse_time(&self)->Option<u64>{
+        if self.connection.is_cancelled(){return None;}
+        self.pulse_clock.lock().ok()?.as_ref()?.pulse_time(tokio::time::Instant::now())
     }
 
     pub(crate) fn slot(&self,pin:&MailboxPins)->Option<u8>{
@@ -579,7 +610,7 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
             }
         }
     });
-    (CompactChannel{scopes,rotation:rotation.map(|(challenge,_)|(challenge,rotate)),changes:scoped.then_some(changes),requests,connection},frames)
+    (CompactChannel{scopes,pulse_clock:Default::default(),rotation:rotation.map(|(challenge,_)|(challenge,rotate)),changes:scoped.then_some(changes),requests,connection},frames)
 }
 
 
@@ -617,8 +648,12 @@ mod tests {
             [&[17u8][..],&times,&key.sign(&message).to_bytes()].concat()
         };
         let valid=grant(10000,240000);
-        assert_eq!(request().verify(&valid,&public,15000,deadline),
-            Some((250000,sent+Duration::from_secs(240))));
+        let verified=request().verify(&valid,&public,15000,deadline).unwrap();
+        assert_eq!(verified.expires,250000);
+        assert_eq!(verified.deadline,sent+Duration::from_secs(240));
+        assert_eq!(verified.pulse_time(sent+Duration::from_secs(110)),Some(120000));
+        assert_eq!(verified.pulse_time(verified.deadline),None);
+        assert_eq!(verified.pulse_time(sent-Duration::from_millis(1)),None);
         assert!(request().verify(&valid,&public,15000,sent).is_none());
         assert!(request().verify(&grant(15000,240000),&public,15000,deadline).is_none());
         assert!(request().verify(&grant(10000,300001),&public,15000,deadline).is_none());
@@ -804,7 +839,7 @@ mod tests {
         let (requests, mut rx) = mpsc::channel::<Request>(1);
         let connection = KernelCancellationToken::new();
         let cancel = KernelCancellationToken::new();
-        let channel = CompactChannel { rotation:None, scopes: Arc::new(Mutex::new(Vec::new())), changes:None, requests, connection: connection.clone() };
+        let channel = CompactChannel { pulse_clock:Default::default(),rotation:None, scopes: Arc::new(Mutex::new(Vec::new())), changes:None, requests, connection: connection.clone() };
         let body = json!({});
         let (answer, ()) = tokio::join!(
             channel.renew(0, 1, &body, [0; 16], &cancel),

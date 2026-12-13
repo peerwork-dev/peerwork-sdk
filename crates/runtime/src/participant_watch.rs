@@ -1492,8 +1492,8 @@ pub(crate) async fn run(
                         let mut fallback=None;
                         let result=async {
                             if let Some((channel,slot,generation))=compact {
-                                if let Ok(clock)=clock.clock() {
-                                    if let Some(lease)=channel.renew(slot,clock.server_time_ms(),&fence,tag,&stop).await {
+                                if let Some(issued)=clock.clock().ok().map(|clock|clock.server_time_ms()).or_else(||channel.pulse_time()) {
+                                    if let Some(lease)=channel.renew(slot,issued,&fence,tag,&stop).await {
                                         compact_generation=Some(generation);
                                         return Ok(lease);
                                     }
@@ -2015,13 +2015,13 @@ async fn stream(
         };
         let chunk=match chunk{
             participant_compact_receiving::Input::Grant(bytes)=>{
-                let Some((next,until))=pending_grant.take().and_then(|proof|proof.verify(&bytes,&session.service_key,expires,deadline))
+                let Some(verified)=pending_grant.take().and_then(|proof|proof.verify(&bytes,&session.service_key,expires,deadline))
                     else{return Err(Failure::code("STREAM_GRANT_INVALID"));};
-                if !compact.as_ref().is_some_and(|(channel,_)|channel.confirm_rotation(until)){
+                if !compact.as_ref().is_some_and(|(channel,_)|channel.confirm_rotation(verified)){
                     return Err(Failure::code("STREAM_DISCONNECTED"));
                 }
-                deadline=until;
-                expires=next;
+                deadline=verified.deadline;
+                expires=verified.expires;
                 can_rotate=true;
                 continue;
             },

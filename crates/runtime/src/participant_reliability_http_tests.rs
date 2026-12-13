@@ -1263,6 +1263,7 @@ async fn measure_idle_tls(rotate: bool) {
     let start = std::time::Instant::now();
     let seconds = match (rotate, std::env::var("PEERWORK_TEST_STREAM_GRANT_MS")) {
         (true, Ok(ms)) => ms.parse::<u64>().unwrap().div_ceil(1000) + 9,
+        (true, Err(_)) if std::env::var("PEERWORK_TEST_TWO_ROTATIONS").as_deref()==Ok("1") => 630,
         (true, Err(_)) => 330,
         (false, _) => 70,
     };
@@ -1285,6 +1286,7 @@ async fn measure_idle_tls(rotate: bool) {
     assert!(encrypted >= plain && plain >= socket);
     eprintln!("idle_layers {}",json!({"commands":actions,"plaintext":plain,"tls_overhead":encrypted-plain,
         "tls_opens":delta("encrypted_wire","connections"),"separate_probes":delta("scope_wire","connection_probes"),
+        "rotations":delta("scope_wire","signed_rotations"),
         "discovery":after["discovery"].as_u64().unwrap()-before["discovery"].as_u64().unwrap(),
         "context":after["context"].as_u64().unwrap()-before["context"].as_u64().unwrap()}));
     let meta = c.client.inbox_metadata(&c.members[0].options).await.unwrap();
@@ -1301,6 +1303,7 @@ async fn measure_idle_tls(rotate: bool) {
         let continued=after["compact_wire"]["opened"]==1;
         if let Some(mode)=expected {assert_eq!(continued,mode=="1");}
         if continued {
+            assert_eq!(delta("scope_wire","signed_rotations"),if seconds==630 {2} else {1});
             assert_eq!(after["compact_wire"]["opened"],1);
             assert_eq!(after["commands"],before["commands"]);
             assert_eq!(delta("encrypted_wire","connections"),0);
