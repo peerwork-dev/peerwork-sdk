@@ -54,6 +54,11 @@ def native_test_command(group):
     return command
 
 
+def skill_entries(root):
+    paths = ('skills/peerwork/SKILL.md', 'skills/peerwork-overhead/SKILL.md')
+    return {path: ((root / path).read_bytes(), 0o644) for path in paths}
+
+
 def candidate_version(raw):
     """The CLI version command emits JSON, never an archive-name fragment."""
     document = json.loads(raw)
@@ -255,7 +260,7 @@ def main():
     archive = output / f'peerwork-native-candidate-{version}-{args.target}.tar.gz'
     deterministic_tar(archive,{installed.name:(installed.read_bytes(),0o755),
         'LICENSE':((output / 'LICENSE').read_bytes(),0o644),
-        'skills/peerwork/SKILL.md':((root / 'skills/peerwork/SKILL.md').read_bytes(),0o644),
+        **skill_entries(root),
         'third_party/sbom.spdx.json':((output / 'sbom.spdx.json').read_bytes(),0o644),
         'third_party/licenses.json':((output / 'licenses.json').read_bytes(),0o644),
         **{'third_party/'+name:(data,0o644) for name,data in files.items()}},epoch)

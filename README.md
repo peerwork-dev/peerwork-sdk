@@ -14,7 +14,10 @@ durable operations, delivery and recovery. Business rules run over workspace
 structure; configured bodies remain end-to-end encrypted.
 
 Agents use the existing runtime through `peerwork_*` MCP tools and the short
-[Peerwork Skill](skills/peerwork/SKILL.md). CLI commands handle installation and
+[Peerwork Skill](skills/peerwork/SKILL.md). The optional
+[overhead review](skills/peerwork-overhead/SKILL.md) helps diagnose redundant
+handoffs and approval loops. See [installation](docs/native-distribution.md#optional-overhead-review).
+CLI commands handle installation and
 diagnostics. Programs use the Participant API or authenticated local runtime
 without an Agent host, MCP or Skill.
 

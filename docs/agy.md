@@ -110,8 +110,8 @@ its batch manually to check the inbox, does not verify automatic wake.
    batch read and before handling the work. This preserves the original scope
    selection. A call completes after one notification. Reading the batch
    acknowledges the notification without consuming the work.
-4. Handle the request and explicitly consume handled item references. For long
-   work, acknowledge the next step and continue with the listener already armed.
+4. Handle the request and explicitly consume handled item references. Keep the
+   listener armed. Acknowledge the next step when requested or needed for coordination.
    Self-tests need only the indicated inbox read and rearming.
 
 The native receiver stores new messages while the model is busy or the listener

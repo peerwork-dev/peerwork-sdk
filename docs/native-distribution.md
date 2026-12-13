@@ -14,6 +14,17 @@ programs can use bounded JSON requests to the native CLI or authenticated local
 runtime. The same engine owns signatures, encryption and durable recovery. A
 Codex/AGY host is needed only for delivery into that selected host.
 
+## Optional overhead review
+
+The archive also includes [peerwork-overhead](../skills/peerwork-overhead/SKILL.md).
+Connect manages the primary Peerwork Skill. To enable the separate review,
+copy the verified archive's `skills/peerwork-overhead` directory alongside
+the host's `skills/peerwork` directory without overwriting local edits.
+Reload skills as required by the host. Update or remove this optional copy manually.
+
+Try “Use peerwork-overhead to review the last handoff. Which
+messages could we skip while preserving independent acceptance?”
+
 ## Build and verify
 
 `python3 tools/release/version.py check --native` checks Cargo/lock versions and

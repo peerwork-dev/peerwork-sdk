@@ -17,6 +17,13 @@ spec.loader.exec_module(qualifier)
 
 
 class NativeGraphTests(unittest.TestCase):
+    def test_portable_skills_match_source(self):
+        entries = qualifier.skill_entries(ROOT)
+        self.assertEqual(set(entries), {'skills/peerwork/SKILL.md', 'skills/peerwork-overhead/SKILL.md'})
+        for path, (data, mode) in entries.items():
+            self.assertEqual(data, (ROOT / path).read_bytes())
+            self.assertEqual(mode, 0o644)
+
     def test_platform_groups_keep_ipc_cases_but_exclude_service_fixture(self):
         command = qualifier.native_test_command('participant_connect::')
         self.assertIn('--include-ignored', command)
