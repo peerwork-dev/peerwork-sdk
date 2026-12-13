@@ -1601,3 +1601,20 @@ mod tests {
         running.await.unwrap().unwrap();
     }
 }
+
+/// Only a redirect to the selected original registration can follow a remount.
+pub(super) fn recovery_index(project:&Path, original:&Connect, participant:&str, old:&Value, current:&Value)->Result<Option<Connect>> {
+    let Some(dir)=crate::onboarding_state::project(project,"projects",false)? else{return Ok(None)};
+    if dir==original.directory {return Ok(None);}
+    Connect::inspect(&dir)?;
+    let index=Connect::open(&dir)?;
+    let changed=||local("PROJECT_RECOVERY_EVIDENCE_CHANGED");
+    let target=index.registry.project_target.as_ref().ok_or_else(changed)?;
+    if target.directory!=original.directory || target.participant!=participant
+        || original.registry.participants.get(participant)!=Some(&target.registration)
+        || target.binding.as_ref().is_some_and(|v|original.registry.verified_bindings.get(participant)!=Some(v))
+        || !index.registry.project_identity.as_ref().is_some_and(|v|v==old||v==current) {
+        return Err(changed());
+    }
+    Ok(Some(index))
+}

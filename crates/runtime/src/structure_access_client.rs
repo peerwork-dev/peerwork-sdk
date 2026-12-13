@@ -26,6 +26,9 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StructureAccessRequest {
+    /// Recovery requests must never create a replacement recipient.
+    #[serde(default, skip_serializing_if="is_false")]
+    pub existing_recipient_only: bool,
     pub workspace_id: String,
     pub label: String,
     #[serde(default = "agent")]
@@ -156,13 +159,8 @@ impl KernelClient {
         cancel: &CancellationToken,
     ) -> Result<Value, KernelClientError> {
         let (nonce, wire, context) = self.access_context(cancel).await?;
-        let recipient = match RecipientState::open(recipient_path, identity) {
-            Ok(v) => v,
-            Err(RecipientStateError::NotFound) => {
-                RecipientState::create(recipient_path, identity, context.server_time_ms())?
-            }
-            Err(e) => return Err(e.into()),
-        };
+        let recipient = request_recipient(recipient_path, identity, context.server_time_ms(),
+            selection.existing_recipient_only, cancel).await?;
         let request = create_access_request(
             identity.signing_key(),
             recipient.recipient(),
@@ -665,5 +663,69 @@ impl KernelClient {
         Ok(
             with_gap(json!({"profile":PROFILE,"workspace_id":selection.workspace_id,"state":"IMPORTED","key_ids":imported.iter().map(|k|k.key_id.as_str()).collect::<Vec<_>>(),"current_key_id":selection.current_key_id,"source_count":source_count,"unavailable_key_ids":unavailable})),
         )
+    }
+}
+
+// Background delivery can hold the same recipient while fetching a grant.
+// Retry only contention, within the caller's cancellation and time budget.
+async fn request_recipient(
+    path: &Path, identity: &KernelIdentity, now: u64, existing_only: bool,
+    cancel: &CancellationToken,
+) -> Result<RecipientState, KernelClientError> {
+    use crate::secure_state::SecureStateError;
+    let mut delays = [25, 50, 100, 200, 400].into_iter();
+    loop {
+        if cancel.is_cancelled() {
+            return Err(KernelClientError::Transport(TransportError::Cancelled));
+        }
+        let opened = match RecipientState::open(path, identity) {
+            Err(RecipientStateError::NotFound) if !existing_only =>
+                RecipientState::create(path, identity, now),
+            other => other,
+        };
+        match opened {
+            Ok(recipient) => return Ok(recipient),
+            Err(error @ RecipientStateError::Store(SecureStateError::Busy)) => {
+                let Some(ms) = delays.next() else { return Err(error.into()); };
+                tokio::select! {
+                    _ = cancel.cancelled() => return Err(KernelClientError::Transport(TransportError::Cancelled)),
+                    _ = tokio::time::sleep(Duration::from_millis(ms)) => {}
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    #[tokio::test]
+    async fn recovery_requires_original_recipient_and_retries_only_transient_contention() {
+        let root = crate::test_support::protected_test_dir();
+        let signer = KernelIdentity::create(&root.path().join("original")).unwrap();
+        let other = KernelIdentity::create(&root.path().join("other")).unwrap();
+        let path = root.path().join("recipient");
+        let token = CancellationToken::new();
+        let now = 1_700_000_000_000;
+        assert!(matches!(request_recipient(&path,&signer,now,true,&token).await,
+            Err(KernelClientError::AccessState(RecipientStateError::NotFound))));
+        assert!(!path.exists());
+        let held = request_recipient(&path,&signer,now,false,&token).await.unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let expected = held.recipient().encryption_key_id().to_owned();
+        let (_, recovered) = tokio::join!(async {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            drop(held);
+        }, request_recipient(&path,&signer,now,true,&token));
+        let recovered = recovered.unwrap();
+        assert_eq!(recovered.recipient().encryption_key_id(),expected);
+        let stop = CancellationToken::new();
+        stop.cancel();
+        assert!(matches!(request_recipient(&path,&signer,now,true,&stop).await,Err(KernelClientError::Transport(TransportError::Cancelled))));
+        drop(recovered);
+        assert!(matches!(request_recipient(&path,&other,now,true,&token).await,
+            Err(KernelClientError::AccessState(RecipientStateError::IdentityChanged))));
+        assert_eq!(std::fs::read(&path).unwrap(),before);
     }
 }

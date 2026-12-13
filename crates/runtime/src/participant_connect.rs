@@ -55,7 +55,11 @@ mod presentation_tests;
 pub use intent::ConnectIntent;
 
 fn local(code: &str) -> ParticipantError {
-    ParticipantError::local(code, "CONNECT")
+    let mut error = ParticipantError::local(code, "CONNECT");
+    if code == "PROJECT_DIRECTORY_CHANGED_RESELECT_ORIGINAL" {
+        error.recovery = "INSPECT_ORIGINAL_PROJECT_WITH_CONNECT_PROJECT_RECOVERY".into();
+    }
+    error
 }
 fn token(s: &str) -> bool {
     crate::workspace_urls::token(s)
@@ -1709,6 +1713,7 @@ pub fn cli(args: &[String]) -> Value {
                 "--codex-host",
                 "--binding-recovery",
                 "--decision-id",
+                "--project-recovery",
                 "--codex-endpoint",
                 "--codex-thread",
                 "--codex-session",
@@ -1775,6 +1780,8 @@ pub fn cli(args: &[String]) -> Value {
             "peerwork connect --local ORIGINAL_REGISTRY --participant HANDLE --workspace WORKSPACE --management protocol.register,protocol.adopt,access.approve",
             "peerwork connect --local DIRECTORY --resume ORIGINAL_SETUP_ID --install claude",
             "peerwork connect --local DIRECTORY --context",
+            "peerwork connect --local ORIGINAL_REGISTRY --project PROJECT --participant HANDLE --workspace WORKSPACE --project-recovery inspect",
+            "peerwork connect --local ORIGINAL_REGISTRY --project PROJECT --participant HANDLE --workspace WORKSPACE --project-recovery apply --decision-id REVIEWED_DIGEST",
             "peerwork connect --local ORIGINAL_DIRECTORY --participant HANDLE --update status|reconcile|apply",
             "peerwork connect --local ORIGINAL_DIRECTORY --participant HANDLE --update apply --runtime-config ORIGINAL_CONFIG --admin ORIGINAL_ADMIN --rollback-executable ORIGINAL_BINARY",
             "peerwork connect --local ORIGINAL_DIRECTORY --context --confirm-original",
@@ -1787,6 +1794,9 @@ pub fn cli(args: &[String]) -> Value {
     }
     let result = || -> Result<Value> {
         let mut values = parse(args)?;
+        if values.contains_key("--project-recovery") {
+            return install::project_recovery::cli(&values);
+        }
         if values.contains_key("--new") && ["--context","--uninstall","--update","--approve-request","--approve-code","--binding-recovery","--confirm-original"].iter().any(|key|values.contains_key(*key)) {
             return Err(local("NEW_PEER_USES_CREATION_INTENT_ONLY"));
         }

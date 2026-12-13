@@ -128,15 +128,26 @@ impl From<KernelAccessError> for KernelPublicError {
                 let (code, message, details) = gap.diagnostic();
                 return Self { code, message, details: Some(details) };
             }
-            A::Client(C::AccessState(crate::secure_recipient_state::RecipientStateError::Store(
-                crate::secure_state::SecureStateError::Busy
-            ))) => return Self {
-                code: "ACCESS_STATE_BUSY",
-                message: "The protected recipient state is in use.",
-                details: Some(serde_json::json!({"phase":"RECIPIENT_OPEN","retryable":true,
-                    "recovery":"RESUME_ORIGINAL_OWNING_INTEGRATION"})),
-            },
-            A::Client(C::AccessState(_)) => ("ACCESS_STATE_INVALID", "protected recipient state is missing, invalid or belongs to another identity"),
+            A::Client(C::AccessState(reason)) => {
+                use crate::secure_recipient_state::RecipientStateError as R;
+                use crate::secure_state::SecureStateError as S;
+                let (code, cause, recovery, retryable) = match reason {
+                    R::Store(S::Busy) => ("ACCESS_STATE_BUSY","BUSY","RESUME_ORIGINAL_OWNING_INTEGRATION",true),
+                    R::Store(S::Protection) => ("ACCESS_STATE_UNSAFE","PROTECTION","VERIFY_ORIGINAL_PRIVATE_STATE",false),
+                    R::Store(S::Io(_)) => ("ACCESS_STATE_IO","IO","CHECK_ORIGINAL_STORAGE",true),
+                    R::IdentityChanged => ("ACCESS_IDENTITY_CHANGED","SIGNER_MISMATCH","RESELECT_ORIGINAL_SIGNING_IDENTITY",false),
+                    R::NotFound => ("ACCESS_STATE_MISSING","NOT_FOUND","RESTORE_ORIGINAL_RECIPIENT_STATE",false),
+                    R::AlreadyExists => ("ACCESS_STATE_CHANGED","ALREADY_EXISTS","RECHECK_ORIGINAL_RECIPIENT",false),
+                    R::Store(S::Corrupt) | R::Invalid | R::Recipient(_) =>
+                        ("ACCESS_STATE_INVALID","INVALID_RECIPIENT","RECOVER_ORIGINAL_STATE_FROM_VALID_COPY",false),
+                    _ => ("ACCESS_STATE_INVALID","UNAVAILABLE","INSPECT_ORIGINAL_RECIPIENT_STATE",false),
+                };
+                return Self {
+                    code, message:"The original recipient state could not be used. Preserve the existing identity.",
+                    details:Some(serde_json::json!({"phase":"RECIPIENT_OPEN","retryable":retryable,
+                        "recovery":recovery,"local_state":{"component":"ACCESS_RECIPIENT","cause":cause}})),
+                };
+            }
             A::Client(C::LegacyModeRetired) => (crate::runtime_contract::RETIRED_CODE,crate::runtime_contract::RETIRED_MESSAGE),
             A::Client(C::ContentKey(crate::kernel_intents::ContentKeyError::Missing)) => (
                 "CONTENT_KEY_MISSING", "the selected local identity has no body key for this workspace; obtain authorized key delivery",

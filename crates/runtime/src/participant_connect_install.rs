@@ -1,6 +1,8 @@
 //! Owned project MCP/Skill integration, selected only by the local host owner.
 //! No tool argument can choose arbitrary commands, user homes or config paths.
 use super::*;
+#[path = "participant_project_recovery.rs"]
+pub(super) mod project_recovery;
 use crate::onboarding_files as files;
 const SKILL: &str = include_str!("../../../skills/peerwork/SKILL.md");
 

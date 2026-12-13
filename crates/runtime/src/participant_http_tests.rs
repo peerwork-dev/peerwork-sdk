@@ -5069,7 +5069,8 @@ async fn one_time_recipient_recovers_and_follows_the_next_rotation() {
     assert_eq!(missing.presence["body_key"]["code"], "CONTENT_KEY_FOLLOW_NOT_REGISTERED");
     assert_eq!(missing.presence["body_key"]["next_actor"], "OWNER");
     let fresh = worker.request(Invoke::new("refresh", "participant.access.request",
-        scope.clone(), json!({"label":"Ongoing"}))).await.unwrap();
+        scope.clone(), json!({"label":"Ongoing","existing_recipient_only":true}))).await.unwrap();
+    assert_eq!(fresh["recipient_key_id"],request["recipient_key_id"]);
     mutate(&owner, "follow", "participant.access.approve", &scope,
         json!({"request_jws":fresh["request_jws"],"mode":"KEYS_ONLY","follow_current_key":true})).await;
     watch_until(&mut watch, |s| s.presence["body_key"]["state"]=="READY"
