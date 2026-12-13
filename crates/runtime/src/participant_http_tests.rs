@@ -96,6 +96,16 @@ impl Drop for Service {
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL and the HTTP product fixture"]
 async fn negotiated_record_pages_verify_after_reuse_and_change() {
+    check_record_reads(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and the HTTP product fixture"]
+async fn verified_cursor_scans_preserve_pages_after_a_new_append() {
+    check_record_reads(true).await;
+}
+
+async fn check_record_reads(scan: bool) {
     let service=Service::start();
     let directory=crate::test_support::protected_test_dir();
     let identity=KernelIdentity::create(&directory.path().join("identity")).unwrap();
@@ -114,14 +124,57 @@ async fn negotiated_record_pages_verify_after_reuse_and_change() {
     };
     let create=json!({"action":"structure.workspace.create","idempotency_key":"workspace","body":{"name":"Compressed records"}});
     let workspace=accepted(client.execute_structure_intent(&identity,&authority,create.to_string().as_bytes(),&cancel).await.unwrap()).workspace_id.unwrap();
-    let manifest=json!({"name":"compressed-records","display_version":"1","semantics":"peerwork.kernel.v1","dependencies":[],
+    let mut manifest=json!({"name":"compressed-records","display_version":"1","semantics":"peerwork.kernel.v1","dependencies":[],
         "initial_state":{"count":0},"record_schemas":{"note":{"type":"object","fields":{"text":"string"},"required":["text"],"max_bytes":128}},
         "actions":[{"id":"append","reads":[],"writes":[],"concurrency":"RECORD_HEADS","revisionEffects":{"control":false,"contentEntities":[]},
             "variants":[{"when":[],"effects":[{"op":"append","schema":"note","value":{"from":"literal","value":{"text":"note"}},"relations":[]}]}]}]});
+    if scan {
+        let effects=&mut manifest["actions"][0]["variants"][0]["effects"];
+        *effects=Value::Array(vec![effects[0].clone(); 8]);
+    }
     let adopt=json!({"action":"structure.adopt","workspace_id":workspace,"idempotency_key":"adopt","body":{"manifest":manifest,"bootstrap_grant":{"actions":["append"]}}});
     let adopted=accepted(client.execute_structure_intent(&identity,&authority,adopt.to_string().as_bytes(),&cancel).await.unwrap());
     let page=json!({"action":"structure.records.read","workspace_id":workspace,
         "instance_id":adopted.instance_id,"protocol_digest":adopted.protocol_digest,"body":{"limit":32}});
+    if scan {
+        let mut prior=Vec::new();
+        for (pass, writes) in [0..12,12..12,12..13,13..13].into_iter().enumerate() {
+            for index in writes {
+                let action=json!({"action":"structure.action","workspace_id":workspace,
+                    "instance_id":adopted.instance_id,"protocol_digest":adopted.protocol_digest,
+                    "idempotency_key":format!("append-{index}"),"body":{"action_id":"append","structure":{}}});
+                let write=accepted(client.execute_structure_intent(&identity,&authority,action.to_string().as_bytes(),&cancel).await.unwrap());
+                assert_eq!(write.outcome_state(),"ACCEPTED");
+            }
+            let mut query=page.clone();
+            query["body"]["limit"]=json!(8);
+            let mut pages=Vec::new();
+            let mut ids=std::collections::HashSet::new();
+            let start=std::time::Instant::now();
+            loop {
+                let output=accepted(client.execute_structure_intent(&identity,&authority,query.to_string().as_bytes(),&cancel).await.unwrap());
+                let data:Value=serde_json::from_str(output.structure_result_json.as_ref().unwrap()).unwrap();
+                for item in data["records"].as_array().unwrap(){
+                    assert!(ids.insert(item["record_id"].as_str().unwrap().to_owned()));
+                }
+                query["body"]["cursor"]=data["next_cursor"].clone();
+                pages.push(data);
+                assert!(pages.len()<=13);
+                if query["body"]["cursor"].is_null(){break;}
+            }
+            let elapsed=start.elapsed().as_millis();
+            let expected=if pass<2 {12} else {13};
+            assert_eq!(pages.len(),expected);
+            assert_eq!(ids.len(),expected*8);
+            if pass%2==1 {assert_eq!(pages,prior);}
+            prior=pages;
+            let counts=service.counts().await;
+            let bodies=&counts["command_bodies"]["structure.records.read"];
+            assert_eq!(bodies["hits"].as_u64().unwrap_or(0), [0,12,12,25][pass]);
+            eprintln!("cursor pass {pass} ms {elapsed} cumulative {bodies}");
+        }
+        return;
+    }
     let mut first=None;
     for (pass, count) in [8, 8, 9].into_iter().enumerate() {
         for index in (if pass == 0 { 0 } else { 8 })..count {

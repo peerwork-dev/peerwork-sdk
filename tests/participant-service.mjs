@@ -234,6 +234,9 @@ const handle=async (request,env)=>{
   bodyCounter=commandBodies[command.action_id]??={request_bytes:0,response_bytes:0,requests:0};
   bodyCounter.requests++;
   bodyCounter.request_bytes+=Buffer.byteLength(wire);
+  if(command.action_id==='structure.records.read'){
+   bodyCounter.accept_bytes=(bodyCounter.accept_bytes??0)+Buffer.byteLength(request.headers.get('Accept')??'');
+  }
   if(command.action_id==='structure.mailbox.pulse'&&env?.outgoing){
    const {incoming,outgoing}=env,socket=incoming.socket,baseline=socket.bytesWritten;
    pulseTraffic.request_bytes+=Buffer.byteLength(wire)+Buffer.byteLength(incoming.method+' '+incoming.url+' HTTP/'+incoming.httpVersion+'\r\n\r\n');
@@ -335,6 +338,9 @@ const handle=async (request,env)=>{
   const bytes=(await response.clone().arrayBuffer()).byteLength;
   counts.command_response_bytes+=bytes;
   bodyCounter.response_bytes+=bytes;
+  if(command.action_id==='structure.records.read'&&response.ok&&!response.headers.has('Content-Encoding')){
+   if((await response.clone().json()).result===null)bodyCounter.hits=(bodyCounter.hits??0)+1;
+  }
   if(response.headers.get('Content-Encoding')==='deflate'){
    bodyCounter.deflated=(bodyCounter.deflated??0)+1;
   }

@@ -36,16 +36,17 @@ fn prefers_instance_routing(request: &WireValue) -> bool {
     request.get("action").and_then(WireValue::as_string).as_deref()==Some("structure.instance.resolve")
         && request.get("body").and_then(|body|body.get("view")).and_then(WireValue::as_string).as_deref()==Some("ROUTING")
 }
-fn record_page_key(signed: &SignedPreparedCommand, receipt_key: &str) -> Option<[u8; 32]> {
+fn record_page_key(signed: &SignedPreparedCommand, receipt_key: &str) -> Option<([u8; 32], bool)> {
     if !peerwork_core::structure_execution::is_record_page_read(signed.proof().action_id()) {
         return None;
     }
     let mut command = parse_wire_json_bounded(signed.proof().command_canonical_json().as_bytes(),40,180_000).ok()?;
+    let continuation = matches!(command.get("body").and_then(|body| body.get("cursor")), Some(WireValue::String(_)));
     let WireValue::Object(fields) = &mut command else { return None; };
     fields.retain(|(key, _)| !["command_id", "issued_at", "expires_at"].iter()
         .any(|name| key.iter().copied().eq(name.encode_utf16())));
     let key = canonical_wire_value(&command, CanonicalPath::STRUCTURED).ok()?;
-    Some(sha256(format!("{receipt_key}:{key}").as_bytes()))
+    Some((sha256(format!("{receipt_key}:{key}").as_bytes()), continuation))
 }
 fn set(value: &mut WireValue, key: &str, field: WireValue) {
     let WireValue::Object(fields) = value else { unreachable!("constructed object"); };
@@ -791,11 +792,16 @@ impl KernelClient {
     /// caller IDs/keys retain the durable historical-query behavior.
     pub(super) async fn submit_structure_read(&self,signed:&SignedPreparedCommand,cancel:&CancellationToken,prefer_minimal:bool)->Result<KernelAcceptedResult,KernelClientError>{
         let receipt_key=self.discovery.receipt_public_key();
-        let page_key=record_page_key(signed,receipt_key);
+        let (page_key,continuation)=record_page_key(signed,receipt_key)
+            .map_or((None,false),|(key,continuation)|(Some(key),continuation));
         let page=page_key.and_then(|key| self.transport.verified_record_page(key));
         let author_scope=page_key.and_then(|_|signed.proof().workspace_id())
             .map(|workspace|sha256(format!("{receipt_key}:{}:{workspace}",signed.proof().actor_id()).as_bytes()));
-        let known_authors=author_scope.map(|scope|self.transport.verified_record_authors(scope)).unwrap_or_default();
+        // Continuation keys include the signed cursor and its frontier. A known
+        // page can use its exact validator without resending an author list.
+        // A changed page still returns all proofs needed for verification.
+        let known_authors=author_scope.filter(|_| !continuation || page.is_none())
+            .map(|scope|self.transport.verified_record_authors(scope)).unwrap_or_default();
         let response=if peerwork_core::structure_execution::operation_kind(signed.proof().action_id())==Some(peerwork_core::structure_execution::StructureOperationKind::Read){
             self.transport.post_structure_read(signed,cancel,prefer_minimal,page.as_ref().map(|page|page.validator.as_str()),&known_authors).await?
         }else{

@@ -8,7 +8,9 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use std::sync::{Arc,atomic::{AtomicU64,Ordering}};
 
-const MAX_VERIFIED_RECORD_PAGES: usize = 8;
+// Leave room for multi-page scans of small results. The independent byte
+// limit still bounds total retained result bytes.
+const MAX_VERIFIED_RECORD_PAGES: usize = 32;
 const MAX_VERIFIED_RECORD_AUTHORS: usize = 24;
 const MAX_RECORD_CACHE_BYTES: usize = 2 * 1024 * 1024;
 
@@ -1317,6 +1319,25 @@ mod tests {
             Err(TransportError::Timeout)
         ));
         server.abort();
+    }
+
+    #[test]
+    fn verified_pages_respect_count_and_total_byte_bounds() {
+        let http = HttpTransport::new(local_config("http://127.0.0.1:9000/".into())).unwrap();
+        for i in 0..=32 {
+            http.remember_record_page([i; 32], [1; 32], "{}");
+        }
+        assert!(http.verified_record_page([0; 32]).is_none());
+        assert!(http.verified_record_page([1; 32]).is_some());
+        http.remember_record_page([33; 32], [1; 32], "{}");
+        assert!(http.verified_record_page([2; 32]).is_none());
+        let large = format!(r#""{}""#, "x".repeat(1024 * 1024 - 2));
+        for i in 34..37 {
+            http.remember_record_page([i; 32], [1; 32], &large);
+        }
+        assert!(http.verified_record_page([34; 32]).is_none());
+        assert_eq!(http.record_page.lock().unwrap().pages.len(), 2);
+        assert_eq!(&*http.verified_record_page([35; 32]).unwrap().result, large);
     }
 
     #[tokio::test]
