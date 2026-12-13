@@ -103,7 +103,9 @@ function socketTraffic(){
  return traffic;
 }
 const pulseTraffic={request_bytes:0,response_bytes:0};
-const encryptedTraffic={request_bytes:0,response_bytes:0};
+const encryptedTraffic={request_bytes:0,response_bytes:0,connections:0};
+const plainTraffic={request_bytes:0,response_bytes:0};
+const commandBodies=Object.create(null);
 const app=(f.control??createPostgresControlApp)(f.kernel,{source:()=> '127.0.0.1',compactReceiving});
 let activeControl=app;
 let rollbackControl=null;
@@ -210,7 +212,7 @@ const handle=async (request,env)=>{
   delete manifest.record_schemas['entity.note'].protection;
   return Response.json(manifest);
  }
- if(path==='/__test/counts')return Response.json({...counts,instance_resolve:instanceResolve,lease_replies:leaseReplies,compact_wire:socketTraffic(),scope_wire:scopeTraffic,pulse_wire:pulseTraffic,encrypted_wire:encryptedTraffic,...(captureDisclosure?{last_disclosure:lastDisclosure}:{}),unique_commands:commandIds.size,resident_worker_running:residentWorker!==null&&residentWorker.exitCode===null,
+ if(path==='/__test/counts')return Response.json({...counts,instance_resolve:instanceResolve,lease_replies:leaseReplies,compact_wire:socketTraffic(),scope_wire:scopeTraffic,pulse_wire:pulseTraffic,encrypted_wire:encryptedTraffic,plain_wire:plainTraffic,command_bodies:commandBodies,...(captureDisclosure?{last_disclosure:lastDisclosure}:{}),unique_commands:commandIds.size,resident_worker_running:residentWorker!==null&&residentWorker.exitCode===null,
   workspaces:Number((await f.store.pool.query(`SELECT count(*) n FROM "${f.schema}".workspaces`)).rows[0].n),
   key_epochs:Number((await f.store.pool.query(`SELECT count(*) n FROM "${f.schema}".structure_content_key_epochs`)).rows[0].n),
   events:Number((await f.store.pool.query(`SELECT count(*) n FROM "${f.schema}".events`)).rows[0].n),
@@ -223,11 +225,14 @@ const handle=async (request,env)=>{
   if(rejectSocket)return new Response(null,{status:503});
  }
  if(offline)return new Response('synthetic disconnected link',{status:503});
- let command=null,commandJws=null,wasDelayed=false;
+ let command=null,commandJws=null,wasDelayed=false,bodyCounter;
  if(path==='/api/workspace/v1/commands'&&request.method==='POST'){
   const wire=await request.clone().text();counts.command_request_bytes+=Buffer.byteLength(wire);const envelope=JSON.parse(wire);
   commandJws=envelope.jws;
   command=JSON.parse(Buffer.from(envelope.jws.split('.')[1],'base64url').toString('utf8'));
+  bodyCounter=commandBodies[command.action_id]??={request_bytes:0,response_bytes:0,requests:0};
+  bodyCounter.requests++;
+  bodyCounter.request_bytes+=Buffer.byteLength(wire);
   if(command.action_id==='structure.mailbox.pulse'&&env?.outgoing){
    const {incoming,outgoing}=env,socket=incoming.socket,baseline=socket.bytesWritten;
    pulseTraffic.request_bytes+=Buffer.byteLength(wire)+Buffer.byteLength(incoming.method+' '+incoming.url+' HTTP/'+incoming.httpVersion+'\r\n\r\n');
@@ -295,7 +300,7 @@ const handle=async (request,env)=>{
  }
  const selectedControl=activeControl;
  const measured=queryObserver?await queryObserver.measure(()=>selectedControl.fetch(request,env)):null;
- const response=measured?measured.value:await selectedControl.fetch(request,env);
+ let response=measured?measured.value:await selectedControl.fetch(request,env);
  if(shortGrant&&command?.action_id==='structure.communication.stream.get'&&response.ok){
   const {result}=await response.json();
   if(result.stream){
@@ -305,7 +310,7 @@ const handle=async (request,env)=>{
    result.stream.expires_at=claims.expires_at;
    result.stream.token=signTypedJws(claims,type,f.kernel.receiptKey);
   }
-  return Response.json(f.kernel.response(command,hash(commandJws),result),{headers:response.headers});
+  response=Response.json(f.kernel.response(command,hash(commandJws),result),{headers:response.headers});
  }
  if(path.endsWith('/discovery')&&response.ok&&!advertiseActionFeatures){
   const discovery=await response.json();
@@ -323,6 +328,7 @@ const handle=async (request,env)=>{
  if(command){
   const bytes=(await response.clone().arrayBuffer()).byteLength;
   counts.command_response_bytes+=bytes;
+  bodyCounter.response_bytes+=bytes;
   if(command.action_id==='structure.mailbox.get'&&command.body?.view==='KEY_HEAD')counts.key_head_bytes+=bytes;
   if(command.action_id==='structure.instance.resolve'){
    if(request.headers.get('Prefer')==='return=minimal')instanceResolve.preferred++;
@@ -405,9 +411,15 @@ const pipe=(left,right)=>{
 };
 const wireSockets=new Set();
 if(tlsKey&&tlsCert&&tlsRoot){
- tlsServer=createTlsServer({key:readFileSync(tlsKey),cert:readFileSync(tlsCert),minVersion:'TLSv1.3'},socket=>pipe(socket,connect(backendPort,'127.0.0.1')));
+ tlsServer=createTlsServer({key:readFileSync(tlsKey),cert:readFileSync(tlsCert),minVersion:'TLSv1.3'},socket=>{
+  const backend=connect(backendPort,'127.0.0.1');
+  socket.on('data',chunk=>{plainTraffic.request_bytes+=chunk.length;});
+  backend.on('data',chunk=>{plainTraffic.response_bytes+=chunk.length;});
+  pipe(socket,backend);
+ });
  tlsServer.listen(0,'127.0.0.1');await once(tlsServer,'listening');
  wire=createServer(client=>{
+  encryptedTraffic.connections++;
   const tls=connect(tlsServer.address().port,'127.0.0.1');
   wireSockets.add(client);client.once('close',()=>wireSockets.delete(client));
   client.on('data',chunk=>{encryptedTraffic.request_bytes+=chunk.length;});

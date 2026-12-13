@@ -1261,12 +1261,32 @@ async fn measure_idle_tls(rotate: bool) {
     tokio::time::sleep(Duration::from_secs(3)).await;
     let before = c.service.counts().await;
     let start = std::time::Instant::now();
-    tokio::time::sleep(Duration::from_secs(if rotate {330} else {70})).await;
+    let seconds = match (rotate, std::env::var("PEERWORK_TEST_STREAM_GRANT_MS")) {
+        (true, Ok(ms)) => ms.parse::<u64>().unwrap().div_ceil(1000) + 9,
+        (true, Err(_)) => 330,
+        (false, _) => 70,
+    };
+    tokio::time::sleep(Duration::from_secs(seconds)).await;
     let after = c.service.counts().await;
     let elapsed = start.elapsed().as_millis();
     let delta = |kind: &str, field: &str| after[kind][field].as_u64().unwrap() - before[kind][field].as_u64().unwrap();
     let encrypted = delta("encrypted_wire", "request_bytes") + delta("encrypted_wire", "response_bytes");
     let socket = delta("compact_wire", "request_bytes") + delta("compact_wire", "response_bytes");
+    let plain = delta("plain_wire","request_bytes") + delta("plain_wire","response_bytes");
+    let mut actions = serde_json::Map::new();
+    for (name, counters) in after["command_bodies"].as_object().unwrap() {
+        let change = |field: &str| counters[field].as_u64().unwrap()
+            - before["command_bodies"][name][field].as_u64().unwrap_or(0);
+        if change("requests") + change("response_bytes") > 0 {
+            actions.insert(name.clone(), json!({"requests":change("requests"),
+                "request_bytes":change("request_bytes"),"response_bytes":change("response_bytes")}));
+        }
+    }
+    assert!(encrypted >= plain && plain >= socket);
+    eprintln!("idle_layers {}",json!({"commands":actions,"plaintext":plain,"tls_overhead":encrypted-plain,
+        "tls_opens":delta("encrypted_wire","connections"),
+        "discovery":after["discovery"].as_u64().unwrap()-before["discovery"].as_u64().unwrap(),
+        "context":after["context"].as_u64().unwrap()-before["context"].as_u64().unwrap()}));
     let meta = c.client.inbox_metadata(&c.members[0].options).await.unwrap();
     eprintln!("idle_tls {}", json!({"elapsed_ms":elapsed,"encrypted":encrypted,"socket":socket,
         "opens":after["compact_wire"]["opened"],"streams":after["native_streams"],
