@@ -1378,10 +1378,15 @@ impl Connect {
 /// Inventory only installations already recorded for this exact participant.
 /// A matching user-authored entry is not installation ownership.
 pub(super) fn update_inventory(connect:&Connect, participant:&str)->Vec<Value> {
-    connect.registry.installations.values().filter(|r|r.participant==participant).map(|r|
-        json!({"host":r.spec.host,"project":r.spec.project,"workspace_id":r.workspace_id,
+    connect.registry.installations.values().filter(|r|r.participant==participant).map(|r| {
+        let mut item = json!({"host":r.spec.host,"project":r.spec.project,"workspace_id":r.workspace_id,
             "server_name":r.name,"installed_executable":r.spec.executable,
-            "owned":r.entry_owned,"committed":r.committed,"loaded_version":"UNKNOWN"})).collect()
+            "owned":r.entry_owned,"committed":r.committed,"loaded_version":"UNKNOWN"});
+        if r.spec.host == "opencode" && r.committed && r.entry_owned {
+            item["project_check"] = project_recovery::inventory(r);
+        }
+        item
+    }).collect()
 }
 pub(super) fn update_owned(connect:&mut Connect,participant:&str,executable:&Path)->Result<Vec<Value>> {
     let selected:Vec<_>=connect.registry.installations.values().filter(|r|r.participant==participant && r.entry_owned)

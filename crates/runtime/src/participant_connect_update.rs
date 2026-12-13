@@ -234,10 +234,10 @@ fn reconciled_update(state: &str, phase: Option<&str>, version: &str) -> Value {
         "next_action":"APPLY_UPDATE_FROM_CURRENT_RUNTIME","model_wake":"NOT_ATTESTED"})
 }
 
-fn resume_original_update(starting: bool) -> ParticipantError {
+fn resume_original_update(phase: Option<&str>) -> ParticipantError {
     let mut error = local("UPDATE_RESUME_ORIGINAL_ARTIFACT_AND_SELECTION");
-    if starting {
-        error.details = Some(json!({"phase":"STARTING",
+    if let Some(phase) = phase {
+        error.details = Some(json!({"phase":phase,
             "next_action":"RECONCILE_IF_ORIGINAL_RUNTIME_IS_RUNNING"}));
     }
     error
@@ -276,7 +276,7 @@ async fn reconcile_rollback(store: &SecureStateStore, mut update: SharedUpdate,
 }
 
 impl Connect {
-    /// Close an interrupted stop or start against the authenticated live runtime.
+    /// Close an interrupted runtime transition against the authenticated live runtime.
     /// Reconciliation never starts or stops a process.
     pub(super) async fn reconcile_update(&mut self, participant: Option<&str>,
         shared: Option<(&bootstrap::RuntimeSelection, &Path)>) -> Result<Value> {
@@ -338,6 +338,9 @@ impl Connect {
         let previous_phase = match update.phase {
             Phase::Stopping => Some("STOPPING"),
             Phase::Starting => Some("STARTING"),
+            // A ready checkpoint may precede target commit. Require the same
+            // proof of a replacement process as an interrupted stop or start.
+            Phase::RuntimeReady if update.was_running => Some("RUNTIME_READY"),
             Phase::Reconciled => None,
             _ => return Err(local("UPDATE_INTERRUPTED_TRANSACTION_REQUIRED")),
         };
@@ -381,7 +384,7 @@ impl Connect {
             _ => true,
         }) {
             if saved.original.registration != registration || saved.original.path() != *selection.config_path.as_ref().unwrap() {
-                return Err(resume_original_update(saved.phase == SharedPhase::Starting));
+                return Err(resume_original_update((saved.phase == SharedPhase::Starting).then_some("STARTING")));
             }
             let same_artifacts = saved.target == target && saved.rollback == rollback;
             if saved.phase == SharedPhase::RollingBack && !same_artifacts {
@@ -392,7 +395,7 @@ impl Connect {
                 return reconcile_rollback(&store, saved, &rollback).await;
             }
             if !same_artifacts || serde_json::to_value(&saved.original.config).ok() != serde_json::to_value(&config).ok() {
-                return Err(resume_original_update(saved.phase == SharedPhase::Starting));
+                return Err(resume_original_update((saved.phase == SharedPhase::Starting).then_some("STARTING")));
             }
             saved
         } else {
@@ -482,18 +485,27 @@ impl Connect {
         };
         if !apply {
             let (runtime, hosts) = match owned.as_ref() {
-                Some(o) if o.running()? => {
-                    let status = observation(o).await?;
-                    (
-                        json!({"ownership":"OWNED","state":"RUNNING","loaded_version":status["sdk_version"],
-                        "compatible":compatible(&status,&required),"required_features":required}),
-                        host_inventory(o, Some(&status))?,
-                    )
-                }
-                Some(o) => (
-                    json!({"ownership":"OWNED","state":"STOPPED","loaded_version":"NOT_RUNNING"}),
-                    host_inventory(o, None)?,
-                ),
+                Some(o) => match o.running() {
+                    Ok(true) => {
+                        let status = observation(o).await?;
+                        (
+                            json!({"ownership":"OWNED","state":"RUNNING","loaded_version":status["sdk_version"],
+                            "compatible":compatible(&status,&required),"required_features":required}),
+                            host_inventory(o, Some(&status))?,
+                        )
+                    }
+                    Ok(false) => (
+                        json!({"ownership":"OWNED","state":"STOPPED","loaded_version":"NOT_RUNNING"}),
+                        host_inventory(o, None)?,
+                    ),
+                    // An unrelated writer cannot attest to the registered runtime.
+                    // Only report local installation and transaction inventory.
+                    Err(e) if e.code == "ORIGINAL_RUNTIME_WRITER_STILL_OWNED" => (
+                        json!({"ownership":"UNCONFIRMED","state":"UNKNOWN","loaded_version":"UNKNOWN","code":e.code}),
+                        Vec::new(),
+                    ),
+                    Err(e) => return Err(e),
+                },
                 None => (external_runtime_status(self, &handle, &required).await, Vec::new()),
             };
             let pending = if path.exists() {
@@ -505,10 +517,15 @@ impl Connect {
             } else {
                 Value::Null
             };
+            let next = if runtime["ownership"] == "UNCONFIRMED" {
+                json!({"action":"RESUME_ORIGINAL_OWNING_INTEGRATION","runtime":"UNCONFIRMED"})
+            } else {
+                continuation(self, &handle, owned.is_none(), &hosts)
+            };
             return Ok(
                 json!({"state":"UPDATE_INVENTORY","participant":handle,"frontend_version":env!("CARGO_PKG_VERSION"),
                 "runtime":runtime,"integrations":install::update_inventory(self,&handle),"operation":pending,
-                "continuation":continuation(self,&handle,owned.is_none(),&hosts)}),
+                "continuation":next}),
             );
         }
         self.require_writer()?;
@@ -540,7 +557,11 @@ impl Connect {
                     || saved.executable != executable
                     || saved.required_features != required
                 {
-                    return Err(resume_original_update(saved.phase == Phase::Starting));
+                    return Err(resume_original_update(match saved.phase {
+                        Phase::Starting => Some("STARTING"),
+                        Phase::RuntimeReady if saved.was_running => Some("RUNTIME_READY"),
+                        _ => None,
+                    }));
                 }
                 if serde_json::to_value(&saved.original.config).ok()
                     != serde_json::to_value(&owned.config).ok()
@@ -1232,6 +1253,126 @@ mod process_tests {
         assert_eq!(fixture.cli("status")["runtime"]["compatible"], true);
         fixture.stop().await;
     }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires the native CLI and the released 1.0.5 CLI"]
+    async fn runtime_ready_with_an_upgraded_opencode_project() {
+        let fixture = Fixture::new().await;
+        let project = fixture.root.path().join("project");
+        let registry = fixture.root.path().join("registry");
+        let ws = "W".repeat(43);
+        std::fs::create_dir(&project).unwrap();
+        let mut connect = fixture.shared_connect().await;
+        let installed = connect.install("peer", &ws, install::Installation {
+            host: "opencode".into(), project: project.clone(), executable: fixture.binary.clone()
+        }).unwrap();
+        drop(connect);
+        let saved = fixture.record(Phase::RuntimeReady);
+        let old = fixture.root.path().join("old");
+        std::fs::rename(&project, &old).unwrap();
+        std::fs::create_dir(&project).unwrap();
+        std::fs::rename(old.join(".opencode"), project.join(".opencode")).unwrap();
+        let path = project.join(".opencode/opencode.json");
+        let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        config["mcp"]["servers"][installed["server_name"].as_str().unwrap()]["command"][0] = json!(fixture.previous);
+        let edited = serde_json::to_vec(&config).unwrap();
+        std::fs::write(&path, &edited).unwrap();
+        saved.original.stop().await.unwrap();
+        saved.original.restart_pinned(&fixture.config, &Launcher::capture(fixture.previous.clone()).unwrap()).await.unwrap();
+        let run = |binary: &Path, action: &str, decision: Option<&str>| {
+            let mut cmd = Command::new(binary);
+            cmd.arg("connect").arg("--local").arg(&registry).arg("--project").arg(&project)
+                .args(["--participant", "peer", "--workspace", &ws, "--project-recovery", action]);
+            if action.ends_with("-upgrade") {
+                cmd.arg("--verified-executable").arg(&fixture.previous)
+                    .arg("--verified-sha256").arg(executable_digest(&fixture.previous).unwrap());
+            }
+            if let Some(id) = decision { cmd.args(["--decision-id", id]); }
+            serde_json::from_slice::<Value>(&cmd.output().unwrap().stdout).unwrap()
+        };
+        let baseline = run(&fixture.previous, "inspect", None);
+        assert_eq!(baseline["error"]["details"]["failed_check"], "SERVER_EXECUTABLE", "{baseline}");
+        let legacy = fixture.cli_using(&fixture.previous, "reconcile");
+        assert_eq!(legacy["error"]["code"], "UPDATE_INTERRUPTED_TRANSACTION_REQUIRED", "{legacy}");
+        let status = fixture.cli("status");
+        assert_eq!(status["operation"]["phase"], "RUNTIME_READY", "{status}");
+        assert_eq!(status["integrations"][0]["project_check"]["directory"], "CHANGED");
+        assert_eq!(status["integrations"][0]["project_check"]["failed_check"], "SERVER_EXECUTABLE");
+        assert_eq!(fixture.cli("reconcile")["previous_phase"], "RUNTIME_READY");
+        let inspect = run(&fixture.binary, "inspect-upgrade", None);
+        assert_eq!(inspect["state"], "UPGRADE_CONFIRMATION_REQUIRED", "{inspect}");
+        let adopt = run(&fixture.binary, "adopt-upgrade", inspect["decision_id"].as_str());
+        assert_eq!(adopt["state"], "INSTALLED_UPGRADE_ADOPTED", "{adopt}");
+        let pin = run(&fixture.binary, "inspect", None);
+        assert_eq!(pin["state"], "PROJECT_CONFIRMATION_REQUIRED", "{pin}");
+        let applied = run(&fixture.binary, "apply", pin["decision_id"].as_str());
+        assert_eq!(applied["state"], "PROJECT_RECONFIRMED", "{applied}");
+        assert_eq!(run(&fixture.previous, "inspect", None)["state"], "PROJECT_IDENTITY_CURRENT");
+        assert_eq!(std::fs::read(&path).unwrap(), edited);
+        fixture.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires the native CLI and a previous resident binary"]
+    async fn runtime_ready_reconciles_current_process() {
+        let fixture = Fixture::new().await;
+        let path = fixture.root.path().join("registry/update-peer.state");
+        let read_update = || SecureStateStore::read_snapshot(&path, 2 * 1024 * 1024).unwrap();
+        let mut saved = fixture.record(Phase::RuntimeReady);
+        saved.executable = fixture.root.path().join("obsolete");
+        save(&SecureStateStore::open(&path).unwrap(), &saved).unwrap();
+        let pending = read_update();
+        let blocked = fixture.cli("apply");
+        assert_eq!(blocked["error"]["code"], "UPDATE_RESUME_ORIGINAL_ARTIFACT_AND_SELECTION", "{blocked}");
+        assert_eq!(blocked["error"]["details"]["phase"], "RUNTIME_READY");
+        let unchanged = fixture.cli("reconcile");
+        assert_eq!(unchanged["error"]["code"], "UPDATE_RECOVERED_RUNTIME_UNCONFIRMED", "{unchanged}");
+        assert_eq!(read_update(), pending);
+        saved.original.stop().await.unwrap();
+        let offline = fixture.cli("reconcile");
+        assert_eq!(offline["state"], "FAILED", "{offline}");
+        assert_eq!(read_update(), pending);
+
+        {
+            let _writer = SecureStateStore::open(&fixture.config.state_directory.join("runtime.state")).unwrap();
+            let status = fixture.cli("status");
+            assert_eq!(status["state"], "UPDATE_INVENTORY", "{status}");
+            assert_eq!(status["runtime"]["ownership"], "UNCONFIRMED");
+            assert_eq!(status["runtime"]["code"], "ORIGINAL_RUNTIME_WRITER_STILL_OWNED");
+            assert_eq!(status["operation"]["phase"], "RUNTIME_READY");
+            assert!(status["integrations"].is_array());
+            assert_eq!(fixture.cli("reconcile")["state"], "FAILED");
+            assert_eq!(read_update(), pending);
+        }
+
+        let current = Launcher::capture(fixture.binary.clone()).unwrap();
+        saved.original.restart_pinned(&fixture.config, &current).await.unwrap();
+        let launch = fixture.config.state_directory.join("bootstrap.state");
+        let before = SecureStateStore::read_snapshot(&launch, 65536).unwrap();
+        saved.was_running = false;
+        save(&SecureStateStore::open(&path).unwrap(), &saved).unwrap();
+        let inactive = read_update();
+        let rejected = fixture.cli("reconcile");
+        assert_eq!(rejected["error"]["code"], "UPDATE_INTERRUPTED_TRANSACTION_REQUIRED", "{rejected}");
+        assert_eq!(read_update(), inactive);
+        saved.was_running = true;
+        save(&SecureStateStore::open(&path).unwrap(), &saved).unwrap();
+
+        let reconciled = fixture.cli("reconcile");
+        assert_eq!(reconciled["state"], "OWNED_RUNTIME_UPDATE_RECONCILED", "{reconciled}");
+        assert_eq!(reconciled["previous_phase"], "RUNTIME_READY");
+        assert_eq!(reconciled["runtime_version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(reconciled["runtime_restarted"], false);
+        assert!(fixture.state().phase == Phase::Reconciled);
+        let settled = read_update();
+        let repeated = fixture.cli("reconcile");
+        assert_eq!(repeated["state"], "OWNED_RUNTIME_UPDATE_RECONCILED", "{repeated}");
+        assert!(repeated["previous_phase"].is_null());
+        assert_eq!(repeated["runtime_restarted"], false);
+        assert_eq!(read_update(), settled);
+        assert_eq!(SecureStateStore::read_snapshot(&launch, 65536).unwrap(), before);
+        fixture.stop().await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires the native CLI and a previous resident binary"]
     async fn starting_update_reconciles_recovered_runtime_before_new_apply() {

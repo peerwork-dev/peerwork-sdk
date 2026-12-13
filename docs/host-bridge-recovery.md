@@ -448,6 +448,14 @@ peerwork connect --local ORIGINAL_REGISTRY --participant HANDLE --update status
 peerwork connect --local ORIGINAL_REGISTRY --participant HANDLE --update apply
 ```
 
+Review status before applying. For each committed, owned OpenCode installation,
+`integrations[].project_check` compares the directory identity and project
+files with local records. A matching Runtime version can coexist with a
+changed directory or a changed executable. Investigate any directory other
+than `CURRENT` or file result other than `MATCH` using the
+[OpenCode recovery guide](opencode-executable-recovery.md). The check does
+not attest to receiver readiness or key coverage.
+
 An existing project selection can supply the registry and handle. For an owned
 runtime, `status` inventories the recorded installation and its effective host
 configurations.
@@ -474,13 +482,20 @@ place. An already stopped owned runtime stays stopped. It is not reported as
 running the new version until it is started through its original lifecycle.
 The command does not replace a running binary on disk or download a release.
 
-If an old update is still `STOPPING` or `STARTING` after the original runtime
+If an owned update is still `STOPPING`, `STARTING` or `RUNTIME_READY` after the original runtime
 has recovered, use the current updater to close that transaction before
 applying another upgrade:
 
 ```sh
 peerwork connect --local ORIGINAL_REGISTRY --participant HANDLE --update reconcile
 ```
+
+For `RUNTIME_READY` the old transaction must have recorded a running
+runtime. This checkpoint can precede completion of project updates.
+Reconciliation does not certify or rewrite any project installation.
+If status reports `ORIGINAL_RUNTIME_WRITER_STILL_OWNED` with ownership
+`UNCONFIRMED`, use the inventory for diagnosis only. Resume the original
+owning integration and confirm process ownership before retrying.
 
 The updater authenticates the live original installation and checks that the
 process recorded before the old stop is gone. It can accept a changed client or

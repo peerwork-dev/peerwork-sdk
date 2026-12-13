@@ -51,9 +51,15 @@ fn replace_command_path(raw: &[u8], installed: &Installed) -> Result<Vec<u8>> {
 struct Evidence {
     raw: Vec<u8>,
     configured: Option<String>,
+    skill_hash: String,
 }
 
-fn checked_files(root: &Directory, installed: &Installed, repair: bool) -> Result<Evidence> {
+fn checked_files(
+    root: &Directory,
+    installed: &Installed,
+    repair: bool,
+    upgrade: bool,
+) -> Result<Evidence> {
     let dir = root
         .child(".opencode", false, false)?
         .ok_or_else(|| changed("PROJECT_FILES"))?;
@@ -115,11 +121,56 @@ fn checked_files(root: &Directory, installed: &Installed, repair: bool) -> Resul
         .ok_or_else(|| changed("SKILL_FILE"))?
         .read("SKILL.md", 65536, false)?
         .ok_or_else(|| changed("SKILL_FILE"))?;
-    if sha256_hex(&skill) != installed.skill_hash {
+    let skill_hash = sha256_hex(&skill);
+    if skill_hash != installed.skill_hash && !(upgrade && skill == SKILL.as_bytes()) {
         return Err(changed("SKILL_HASH"));
     }
     root.verify()?;
-    Ok(Evidence { raw, configured })
+    Ok(Evidence {
+        raw,
+        configured,
+        skill_hash,
+    })
+}
+
+// Local inventory reports drift even when Runtime versions match. Never
+// resolve or execute a command obtained from the project during inventory.
+pub(super) fn inventory(record: &Installed) -> Value {
+    let Ok(root) = Directory::open(&record.spec.project) else {
+        return json!({"directory":"UNAVAILABLE","files":"UNCHECKED"});
+    };
+    let directory = match (record.project_identity.as_ref(), root.identity()) {
+        (Some(expected), Ok(current)) if expected == &current => "CURRENT",
+        (Some(_), Ok(_)) => "CHANGED",
+        _ => "UNKNOWN",
+    };
+    match checked_files(&root, record, false, false) {
+        Ok(_) => json!({"directory":directory,"files":"MATCH"}),
+        Err(e) => json!({"directory":directory,"files":"REVIEW_REQUIRED",
+            "failed_check": e.details.as_ref().and_then(|v|v.get("failed_check"))}),
+    }
+}
+
+fn checked_launcher(target: &Path) -> Result<crate::runtime_startup::Launcher> {
+    let unavailable = || changed("UPGRADE_EXECUTABLE_UNAVAILABLE");
+    let meta = std::fs::symlink_metadata(target).map_err(|_| unavailable())?;
+    if !meta.is_file()
+        || meta.len() == 0
+        || meta.len() > 256 * 1024 * 1024
+        || persistent_executable(target).map_err(|_| unavailable())? != target
+    {
+        return Err(unavailable());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return Err(unavailable());
+        }
+    }
+    let artifact =
+        crate::runtime_startup::Launcher::capture(target.to_owned()).map_err(|_| unavailable())?;
+    Ok(artifact)
 }
 
 pub(crate) fn cli(values: &BTreeMap<String, String>) -> Result<Value> {
@@ -127,6 +178,8 @@ pub(crate) fn cli(values: &BTreeMap<String, String>) -> Result<Value> {
     let get = |name: &str| values.get(name).map(String::as_str).ok_or_else(invalid);
     let action = get("--project-recovery")?;
     let decision = match action {
+        "inspect-upgrade" if values.len() == 7 => None,
+        "adopt-upgrade" if values.len() == 8 => Some(get("--decision-id")?),
         "inspect" | "inspect-executable" if values.len() == 5 => None,
         "apply" | "restore-executable" if values.len() == 6 => Some(get("--decision-id")?),
         _ => return Err(invalid()),
@@ -143,6 +196,20 @@ pub(crate) fn cli(values: &BTreeMap<String, String>) -> Result<Value> {
     {
         return Err(invalid());
     }
+    let upgrade = if matches!(action, "inspect-upgrade" | "adopt-upgrade") {
+        let target = Path::new(get("--verified-executable")?);
+        let digest = get("--verified-sha256")?;
+        if !target.is_absolute()
+            || target.starts_with(project)
+            || digest.len() != 64
+            || !digest.bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            return Err(invalid());
+        }
+        Some((target, digest))
+    } else {
+        None
+    };
     Connect::inspect(directory)?;
     let mut original = Connect::open(directory)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -160,6 +227,7 @@ pub(crate) fn cli(values: &BTreeMap<String, String>) -> Result<Value> {
         workspace,
         decision,
         matches!(action, "inspect-executable" | "restore-executable"),
+        upgrade,
     )
 }
 
@@ -171,7 +239,15 @@ fn review(
     workspace: &str,
     decision: Option<&str>,
 ) -> Result<Value> {
-    review_selection(original, project, participant, workspace, decision, false)
+    review_selection(
+        original,
+        project,
+        participant,
+        workspace,
+        decision,
+        false,
+        None,
+    )
 }
 
 fn review_selection(
@@ -181,6 +257,7 @@ fn review_selection(
     workspace: &str,
     decision: Option<&str>,
     repair: bool,
+    upgrade: Option<(&Path, &str)>,
 ) -> Result<Value> {
     original.require_writer()?;
     let root = Directory::open(project)?;
@@ -228,7 +305,12 @@ fn review_selection(
         .verified_bindings
         .get(participant)
         .ok_or_else(|| changed("BINDING"))?;
-    let evidence = checked_files(&root, installed, repair)?;
+    let evidence = checked_files(
+        &root,
+        installed,
+        repair || upgrade.is_some(),
+        upgrade.is_some(),
+    )?;
     let digest = sha256_hex(&evidence.raw);
     let decision_id = sha256_hex(
         json!([
@@ -291,6 +373,94 @@ fn review_selection(
         return Err(changed("TRUSTED_IDENTITY"));
     }
     let mut index = discovery::recovery_index(project, original, participant, old, &current)?;
+    if let Some((target, expected_hash)) = upgrade {
+        // Only an operator-selected artifact can be adopted. Never open a
+        // command path supplied solely by a project or run a candidate.
+        let configured = evidence
+            .configured
+            .as_deref()
+            .unwrap_or_else(|| installed.entry["command"][0].as_str().unwrap_or_default());
+        if target.to_str() != Some(configured) || target.starts_with(project) {
+            return Err(changed("UPGRADE_EXECUTABLE_PATH"));
+        }
+        let artifact = checked_launcher(target)?;
+        if artifact.sha256 != expected_hash {
+            return Err(changed("UPGRADE_EXECUTABLE_DIGEST"));
+        }
+        if ownership.skill_owned
+            && !ownership
+                .skill_hash
+                .as_ref()
+                .is_some_and(|hash| hash == &installed.skill_hash || hash == &evidence.skill_hash)
+        {
+            return Err(changed("OWNER_SKILL_HASH"));
+        }
+        if evidence.configured.is_none() && evidence.skill_hash == installed.skill_hash {
+            return Ok(
+                json!({"state":"INSTALLATION_CURRENT","remote_effect":"NONE","next_action":"INSPECT_PROJECT_IDENTITY"}),
+            );
+        }
+        let mut next = installed.clone();
+        if evidence.configured.is_some() {
+            next.previous_entry = Some(installed.entry.clone());
+            next.spec.executable = target.to_owned();
+            next.entry = entry(&original.directory, participant, workspace, &next.spec);
+        }
+        if evidence.skill_hash != installed.skill_hash {
+            next.previous_skill_hash = Some(installed.skill_hash.clone());
+            next.skill_hash = evidence.skill_hash.clone();
+        }
+        let proposal = sha256_hex(
+            json!([
+                "peerwork.adopt-installed-upgrade.v1",
+                decision_id,
+                installed,
+                &next,
+                artifact,
+                sha256_hex(&bytes)
+            ])
+            .to_string()
+            .as_bytes(),
+        );
+        if decision.is_none() {
+            return Ok(
+                json!({"state":"UPGRADE_CONFIRMATION_REQUIRED","decision_id":proposal,"actor_id":registration.actor_id,
+                "workspace_id":workspace,"previous_executable":installed.spec.executable,"verified_executable":target,
+                "sha256":artifact.sha256,"skill_changed":installed.skill_hash!=evidence.skill_hash,"skill_sha256":evidence.skill_hash,
+                "project_files_changed":false,"remote_effect":"NONE","next_action":"REVIEW_INSTALLED_UPGRADE"}),
+            );
+        }
+        if decision != Some(proposal.as_str()) {
+            return Err(changed("DECISION"));
+        }
+        if checked_files(&root, &next, false, false)?
+            != (Evidence {
+                raw: evidence.raw,
+                configured: None,
+                skill_hash: evidence.skill_hash,
+            })
+        {
+            return Err(changed("CONFIG_RECHECK"));
+        }
+        // A retry after a partial commit accepts only the prior or the
+        // verified new Skill digest, and needs a fresh review of changed state.
+        let key = key.clone();
+        if ownership.skill_owned && ownership.skill_hash.as_ref() != Some(&next.skill_hash) {
+            ownership.skill_hash = Some(next.skill_hash.clone());
+            root.verify()?;
+            ProjectFiles {
+                store: OwnershipStore::Protected(store),
+                ownership,
+            }
+            .save()?;
+        }
+        root.verify()?;
+        original.registry.installations.insert(key, next);
+        original.save()?;
+        return Ok(
+            json!({"state":"INSTALLED_UPGRADE_ADOPTED","project_files_changed":false,"remote_effect":"NONE","next_action":"INSPECT_PROJECT_IDENTITY"}),
+        );
+    }
     if repair {
         let Some(configured) = &evidence.configured else {
             return Ok(
@@ -306,23 +476,7 @@ fn review_selection(
             error.recovery = "VERIFY_AND_RESTORE_ORIGINAL_EXECUTABLE".into();
             error
         };
-        let meta = std::fs::symlink_metadata(target).map_err(|_| unavailable())?;
-        if !meta.is_file()
-            || meta.len() == 0
-            || meta.len() > 256 * 1024 * 1024
-            || persistent_executable(target).map_err(|_| unavailable())? != *target
-        {
-            return Err(unavailable());
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if meta.permissions().mode() & 0o111 == 0 {
-                return Err(unavailable());
-            }
-        }
-        let artifact =
-            crate::runtime_startup::Launcher::capture(target.clone()).map_err(|_| unavailable())?;
+        let artifact = checked_launcher(target).map_err(|_| unavailable())?;
         let replacement = replace_command_path(&evidence.raw, installed)?;
         let restore_id = sha256_hex(
             json!([
@@ -349,11 +503,11 @@ fn review_selection(
         let dir = root
             .child(".opencode", false, false)?
             .ok_or_else(|| changed("PROJECT_FILES"))?;
-        if checked_files(&root, installed, true)? != evidence {
+        if checked_files(&root, installed, true, false)? != evidence {
             return Err(changed("CONFIG_RECHECK"));
         }
         dir.replace("opencode.json", Some(&evidence.raw), &replacement)?;
-        if checked_files(&root, installed, false)?.raw != replacement {
+        if checked_files(&root, installed, false, false)?.raw != replacement {
             return Err(changed("CONFIG_RECHECK"));
         }
         return Ok(
@@ -373,7 +527,7 @@ fn review_selection(
     if decision != Some(decision_id.as_str()) {
         return Err(changed("DECISION"));
     }
-    if checked_files(&root, installed, false)? != evidence {
+    if checked_files(&root, installed, false, false)? != evidence {
         return Err(changed("CONFIG_RECHECK"));
     }
     // Keep the original record until last. A crash between atomic stores can
@@ -416,6 +570,161 @@ fn review_selection(
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    #[test]
+    fn adopt_verified_upgrade_without_reverting_the_project_or_changing_identity() {
+        let tmp = crate::test_support::protected_test_dir();
+        let project = tmp.path().join("project");
+        let original = tmp.path().join("original");
+        files::directory(&project, false).unwrap();
+        let mut c = Connect::open(&tmp.path().join("local")).unwrap();
+        let ws = "W".repeat(43);
+        c.registry.participants.insert(
+            "worker".into(),
+            Registration {
+                origin: "https://example.invalid/".into(),
+                actor_id: "A".repeat(43),
+                endpoint_path: c.directory.join("selected.json"),
+            },
+        );
+        c.registry
+            .verified_bindings
+            .insert("worker".into(), json!({"client_generation":2}));
+        // The test runner can exceed the size limit for an installed CLI.
+        // Use an isolated, never launched fixture alongside the test runner.
+        use std::os::unix::fs::PermissionsExt;
+        let runner = std::env::current_exe().unwrap();
+        let bin = tempfile::tempdir_in(runner.parent().unwrap()).unwrap();
+        let executable = bin.path().join("peerwork");
+        let create_fixture = || {
+            std::fs::write(&executable, b"original fixture").unwrap();
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        create_fixture();
+        let spec = Installation {
+            host: "opencode".into(),
+            project: project.clone(),
+            executable: executable.clone(),
+        };
+        c.install("worker", &ws, spec.clone()).unwrap();
+        assert!(
+            crate::onboarding_state::project(&project, "projects", false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!project.join(".peerwork/connect").exists());
+
+        let old_key = id("worker", &ws, &spec);
+        let old_skill = sha256_hex(b"historical installed skill");
+        c.registry
+            .installations
+            .get_mut(&old_key)
+            .unwrap()
+            .skill_hash = old_skill.clone();
+        c.save().unwrap();
+        let owner_path =
+            crate::onboarding_state::project(&project, "opencode-installations", false)
+                .unwrap()
+                .unwrap()
+                .join("ownership.state");
+        let store = SecureStateStore::open(&owner_path).unwrap();
+        let mut owner: ProjectOwnership =
+            serde_json::from_slice(&store.read_exact_secret().unwrap().unwrap()).unwrap();
+        owner.skill_hash = Some(old_skill);
+        store
+            .write_exact(&serde_json::to_vec(&owner).unwrap())
+            .unwrap();
+        drop(store);
+        let target = bin.path().join("upgraded");
+        std::fs::rename(&executable, &target).unwrap();
+        std::fs::rename(&project, &original).unwrap();
+        files::directory(&project, false).unwrap();
+        std::fs::rename(original.join(".opencode"), project.join(".opencode")).unwrap();
+        let path = project.join(".opencode/opencode.json");
+        let mut json: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        json["mcp"]["servers"][&c.registry.installations[&old_key].name]["command"][0] =
+            json!(target);
+        let config = serde_json::to_vec(&json).unwrap();
+        files::replace(&path, &config).unwrap();
+        let skill = project.join(".opencode/skills/peerwork/SKILL.md");
+        let before = std::fs::read(c.directory.join("connect.state")).unwrap();
+        let digest = sha256_hex(b"original fixture");
+        assert_eq!(
+            review(&mut c, &project, "worker", &ws, None)
+                .unwrap_err()
+                .details
+                .unwrap()["failed_check"],
+            "SERVER_EXECUTABLE"
+        );
+        assert_eq!(
+            review_selection(&mut c, &project, "worker", &ws, None, true, None)
+                .unwrap_err()
+                .details
+                .unwrap()["failed_check"],
+            "SKILL_HASH"
+        );
+        let adopt = |c: &mut Connect, id: Option<&str>| {
+            review_selection(
+                c,
+                &project,
+                "worker",
+                &ws,
+                id,
+                false,
+                Some((&target, &digest)),
+            )
+        };
+        let drift = inventory(&c.registry.installations[&old_key]);
+        assert_eq!(drift["directory"], "CHANGED");
+        assert_eq!(drift["failed_check"], "SERVER_EXECUTABLE");
+        let plan = adopt(&mut c, None).unwrap();
+        assert_eq!(plan["state"], "UPGRADE_CONFIRMATION_REQUIRED");
+        assert_eq!(plan["skill_changed"], true);
+        let decision = plan["decision_id"].as_str().unwrap();
+        files::replace(&skill, b"unknown skill").unwrap();
+        assert_eq!(
+            adopt(&mut c, Some(decision)).unwrap_err().details.unwrap()["failed_check"],
+            "SKILL_HASH"
+        );
+        files::replace(&skill, SKILL.as_bytes()).unwrap();
+        std::fs::write(&target, b"changed").unwrap();
+        assert_eq!(
+            adopt(&mut c, Some(decision)).unwrap_err().details.unwrap()["failed_check"],
+            "UPGRADE_EXECUTABLE_DIGEST"
+        );
+        std::fs::write(&target, b"original fixture").unwrap();
+        assert!(adopt(&mut c, Some("stale")).is_err());
+        assert_eq!(
+            std::fs::read(c.directory.join("connect.state")).unwrap(),
+            before
+        );
+        assert_eq!(
+            adopt(&mut c, Some(decision)).unwrap()["state"],
+            "INSTALLED_UPGRADE_ADOPTED"
+        );
+        assert_eq!(
+            adopt(&mut c, None).unwrap()["state"],
+            "INSTALLATION_CURRENT"
+        );
+        let pin = review(&mut c, &project, "worker", &ws, None).unwrap();
+        assert_eq!(pin["state"], "PROJECT_CONFIRMATION_REQUIRED");
+        assert_eq!(
+            review(&mut c, &project, "worker", &ws, pin["decision_id"].as_str()).unwrap()["state"],
+            "PROJECT_RECONFIRMED"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), config);
+        assert_eq!(std::fs::read(&skill).unwrap(), SKILL.as_bytes());
+        assert_eq!(
+            c.registry.verified_bindings["worker"]["client_generation"],
+            2
+        );
+        assert_eq!(c.registry.installations[&old_key].spec.executable, target);
+        assert!(!executable.exists());
+        assert_eq!(
+            inventory(&c.registry.installations[&old_key]),
+            json!({"directory":"CURRENT","files":"MATCH"})
+        );
+    }
+
     #[test]
     fn remount_requires_exact_review_and_preserves_registration() {
         let tmp = crate::test_support::protected_test_dir();
@@ -480,7 +789,7 @@ mod tests {
         assert_eq!(reason.details.unwrap()["failed_check"], "SERVER_EXECUTABLE");
         let edited = std::fs::read(&config).unwrap();
         let repair = |c: &mut Connect, id: Option<&str>| {
-            review_selection(c, &project, "worker", &ws, id, true)
+            review_selection(c, &project, "worker", &ws, id, true, None)
         };
         let plan = repair(&mut c, None).unwrap();
         assert_eq!(plan["state"], "EXECUTABLE_CONFIRMATION_REQUIRED");

@@ -1714,6 +1714,8 @@ pub fn cli(args: &[String]) -> Value {
                 "--binding-recovery",
                 "--decision-id",
                 "--project-recovery",
+                "--verified-executable",
+                "--verified-sha256",
                 "--codex-endpoint",
                 "--codex-thread",
                 "--codex-session",
@@ -1780,6 +1782,8 @@ pub fn cli(args: &[String]) -> Value {
             "peerwork connect --local ORIGINAL_REGISTRY --participant HANDLE --workspace WORKSPACE --management protocol.register,protocol.adopt,access.approve",
             "peerwork connect --local DIRECTORY --resume ORIGINAL_SETUP_ID --install claude",
             "peerwork connect --local DIRECTORY --context",
+            "peerwork connect --local ORIGINAL_REGISTRY --project PROJECT --participant HANDLE --workspace WORKSPACE --project-recovery inspect-upgrade --verified-executable TRUSTED_CLI --verified-sha256 TRUSTED_DIGEST",
+            "peerwork connect --local ORIGINAL_REGISTRY --project PROJECT --participant HANDLE --workspace WORKSPACE --project-recovery adopt-upgrade --verified-executable TRUSTED_CLI --verified-sha256 TRUSTED_DIGEST --decision-id REVIEWED_DIGEST",
             "peerwork connect --local ORIGINAL_REGISTRY --project PROJECT --participant HANDLE --workspace WORKSPACE --project-recovery inspect-executable",
             "peerwork connect --local ORIGINAL_REGISTRY --project PROJECT --participant HANDLE --workspace WORKSPACE --project-recovery restore-executable --decision-id REVIEWED_DIGEST",
             "peerwork connect --local ORIGINAL_REGISTRY --project PROJECT --participant HANDLE --workspace WORKSPACE --project-recovery inspect",
@@ -1796,7 +1800,7 @@ pub fn cli(args: &[String]) -> Value {
     }
     let result = || -> Result<Value> {
         let mut values = parse(args)?;
-        if values.contains_key("--project-recovery") {
+        if values.contains_key("--project-recovery") || values.contains_key("--verified-executable") || values.contains_key("--verified-sha256") {
             return install::project_recovery::cli(&values);
         }
         if values.contains_key("--new") && ["--context","--uninstall","--update","--approve-request","--approve-code","--binding-recovery","--confirm-original"].iter().any(|key|values.contains_key(*key)) {
