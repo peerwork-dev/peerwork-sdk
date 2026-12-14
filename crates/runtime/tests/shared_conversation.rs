@@ -435,7 +435,11 @@ async fn check_current_keys(socket: bool) {
     eprintln!("continued key freshness for 70s, server observation advanced {observation_advance}ms");
     if socket {
         assert_eq!(counts["compact_wire"]["opened"], 1, "{counts}");
-        assert!(counts["scope_wire"]["connection_probes"].as_u64().unwrap() >= 2, "{counts}");
+        let probes = &counts["scope_wire"];
+        let standalone = probes["connection_probes"].as_u64().unwrap();
+        let combined = probes["combined_probes"].as_u64().unwrap();
+        eprintln!("connection lease probes standalone={standalone} combined={combined}");
+        assert!(standalone >= 1 && combined >= 1, "{counts}");
     } else {
         assert_eq!(counts["compact_wire"]["opened"], 0, "{counts}");
         assert!(counts["native_streams"].as_u64().unwrap() > 0);

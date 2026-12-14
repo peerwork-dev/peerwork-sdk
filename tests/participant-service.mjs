@@ -73,13 +73,23 @@ if(!Number.isSafeInteger(shortGrant)||shortGrant!==0&&(shortGrant<5000||shortGra
 const sockets=compactReceiving?new (require('ws').WebSocketServer)({noServer:true,maxPayload:8196,perMessageDeflate:false}):null;
 const socketCounters={opened:0,request_bytes:0,response_bytes:0};
 const socketOrigins=new Map();
-const scopeTraffic={attach_requests:0,detach_requests:0,connection_probes:0,signed_rotations:0};
+const scopeTraffic={attach_requests:0,detach_requests:0,connection_probes:0,combined_probes:0,signed_rotations:0};
 sockets?.on('connection',ws=>{
  const socket=ws._socket,baseline=[socket.bytesRead,socket.bytesWritten];
  const duration=streamDurationOnce;
  streamDurationOnce=0;
  const closeTimer=duration?setTimeout(()=>ws.close(1000),duration):undefined;
  socketCounters.opened++;
+ // Count lease extensions returned with a slot-zero renewal separately from
+ // explicit probe requests. The receiver accepts only a bounded lease.
+ const send=ws.send.bind(ws);
+ ws.send=(data,...args)=>{
+  if(Buffer.isBuffer(data)&&data.length===10&&data[0]===0x90){
+   const ttl=data.readUInt16BE(8)*2;
+   if(ttl>=60000&&ttl<=90000)scopeTraffic.combined_probes++;
+  }
+  return send(data,...args);
+ };
  ws.on('message',data=>{
   if(!Buffer.isBuffer(data))return;
   if(data[0]===9)scopeTraffic.attach_requests++;
