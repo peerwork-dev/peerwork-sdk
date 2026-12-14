@@ -83,7 +83,9 @@ impl Presence {
         let Some(digest) = hint.get("intent_digest") else { return false; };
         if Some(digest) != self.keys.get("intent_digest") { return false; }
         match self.keys["state"].as_str() {
-            Some("READY") => digest.is_string() && hint["usable"] == true,
+            Some("READY") => digest.is_string() && hint["usable"] == true
+                && ((hint.get("key_id").is_none() && hint.get("epoch").is_none())
+                    || self.confirms_key_head(hint)),
             Some("NOT_REQUIRED") => digest.is_null() && self.confirms_key_head(hint),
             _ => false,
         }
@@ -134,6 +136,25 @@ impl Presence {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn key_proof_requires_the_exact_digest_and_consistent_optional_epoch() {
+        let mut p = Presence::default();
+        p.keys(json!({"state":"READY","key_id":"a","epoch":1,"intent_digest":"same"}));
+        let mut hint = json!({"usable":true,"intent_digest":"same"});
+        assert!(p.confirms_key_proof(&hint));
+        hint["epoch"] = json!(1);
+        assert!(!p.confirms_key_proof(&hint));
+        hint["key_id"] = json!("a");
+        assert!(p.confirms_key_proof(&hint));
+        hint["epoch"] = json!(2);
+        assert!(!p.confirms_key_proof(&hint));
+        hint["epoch"] = json!(1);
+        hint["intent_digest"] = json!("changed");
+        assert!(!p.confirms_key_proof(&hint));
+        hint["intent_digest"] = json!("same");
+        hint["usable"] = json!(false);
+        assert!(!p.confirms_key_proof(&hint));
+    }
     #[test]
     fn freshness_is_not_renewed_by_serializing_or_observing_old_facts() {
         let mut p = Presence::default();

@@ -95,6 +95,110 @@ impl Drop for Service {
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL and the HTTP product fixture"]
+async fn negotiated_record_pages_verify_after_reuse_and_change() {
+    check_record_reads(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and the HTTP product fixture"]
+async fn verified_cursor_scans_preserve_pages_after_a_new_append() {
+    check_record_reads(true).await;
+}
+
+async fn check_record_reads(scan: bool) {
+    let service=Service::start();
+    let directory=crate::test_support::protected_test_dir();
+    let identity=KernelIdentity::create(&directory.path().join("identity")).unwrap();
+    let journal=directory.path().join("journal.sqlite");
+    let config=||{
+        let mut config=crate::transport::TransportConfig::new(&service.origin);
+        config.allow_loopback_http=true;
+        config
+    };
+    let cancel=tokio_util::sync::CancellationToken::new();
+    let mut client=crate::kernel_client::KernelClient::open(config(),&journal,&[],&cancel).await.unwrap();
+    let authority=peerwork_core::crypto::sha256_hex(identity.actor_id().as_bytes());
+    let accepted=|outcome| match outcome {
+        crate::kernel_client::StructureIntentOutcome::Accepted(value)=>value,
+        other=>panic!("expected a verified receipt: {other:?}"),
+    };
+    let create=json!({"action":"structure.workspace.create","idempotency_key":"workspace","body":{"name":"Compressed records"}});
+    let workspace=accepted(client.execute_structure_intent(&identity,&authority,create.to_string().as_bytes(),&cancel).await.unwrap()).workspace_id.unwrap();
+    let mut manifest=json!({"name":"compressed-records","display_version":"1","semantics":"peerwork.kernel.v1","dependencies":[],
+        "initial_state":{"count":0},"record_schemas":{"note":{"type":"object","fields":{"text":"string"},"required":["text"],"max_bytes":128}},
+        "actions":[{"id":"append","reads":[],"writes":[],"concurrency":"RECORD_HEADS","revisionEffects":{"control":false,"contentEntities":[]},
+            "variants":[{"when":[],"effects":[{"op":"append","schema":"note","value":{"from":"literal","value":{"text":"note"}},"relations":[]}]}]}]});
+    if scan {
+        let effects=&mut manifest["actions"][0]["variants"][0]["effects"];
+        *effects=Value::Array(vec![effects[0].clone(); 8]);
+    }
+    let adopt=json!({"action":"structure.adopt","workspace_id":workspace,"idempotency_key":"adopt","body":{"manifest":manifest,"bootstrap_grant":{"actions":["append"]}}});
+    let adopted=accepted(client.execute_structure_intent(&identity,&authority,adopt.to_string().as_bytes(),&cancel).await.unwrap());
+    let page=json!({"action":"structure.records.read","workspace_id":workspace,
+        "instance_id":adopted.instance_id,"protocol_digest":adopted.protocol_digest,"body":{"limit":32}});
+    if scan {
+        let mut prior=Vec::new();
+        for (pass, writes) in [0..12,12..12,12..13,13..13].into_iter().enumerate() {
+            for index in writes {
+                let action=json!({"action":"structure.action","workspace_id":workspace,
+                    "instance_id":adopted.instance_id,"protocol_digest":adopted.protocol_digest,
+                    "idempotency_key":format!("append-{index}"),"body":{"action_id":"append","structure":{}}});
+                let write=accepted(client.execute_structure_intent(&identity,&authority,action.to_string().as_bytes(),&cancel).await.unwrap());
+                assert_eq!(write.outcome_state(),"ACCEPTED");
+            }
+            let mut query=page.clone();
+            query["body"]["limit"]=json!(8);
+            let mut pages=Vec::new();
+            let mut ids=std::collections::HashSet::new();
+            let start=std::time::Instant::now();
+            loop {
+                let output=accepted(client.execute_structure_intent(&identity,&authority,query.to_string().as_bytes(),&cancel).await.unwrap());
+                let data:Value=serde_json::from_str(output.structure_result_json.as_ref().unwrap()).unwrap();
+                for item in data["records"].as_array().unwrap(){
+                    assert!(ids.insert(item["record_id"].as_str().unwrap().to_owned()));
+                }
+                query["body"]["cursor"]=data["next_cursor"].clone();
+                pages.push(data);
+                assert!(pages.len()<=13);
+                if query["body"]["cursor"].is_null(){break;}
+            }
+            let elapsed=start.elapsed().as_millis();
+            let expected=if pass<2 {12} else {13};
+            assert_eq!(pages.len(),expected);
+            assert_eq!(ids.len(),expected*8);
+            if pass%2==1 {assert_eq!(pages,prior);}
+            prior=pages;
+            let counts=service.counts().await;
+            let bodies=&counts["command_bodies"]["structure.records.read"];
+            assert_eq!(bodies["hits"].as_u64().unwrap_or(0), [0,12,12,25][pass]);
+            eprintln!("cursor pass {pass} ms {elapsed} cumulative {bodies}");
+        }
+        return;
+    }
+    let mut first=None;
+    for (pass, count) in [8, 8, 9].into_iter().enumerate() {
+        for index in (if pass == 0 { 0 } else { 8 })..count {
+            let action=json!({"action":"structure.action","workspace_id":workspace,
+                "instance_id":adopted.instance_id,"protocol_digest":adopted.protocol_digest,
+                "idempotency_key":format!("append-{index}"),"body":{"action_id":"append","structure":{}}});
+            let write=accepted(client.execute_structure_intent(&identity,&authority,action.to_string().as_bytes(),&cancel).await.unwrap());
+            assert_eq!(write.outcome_state(),"ACCEPTED");
+        }
+        let result=accepted(client.execute_structure_intent(&identity,&authority,page.to_string().as_bytes(),&cancel).await.unwrap());
+        let data:Value=serde_json::from_str(result.structure_result_json.as_ref().unwrap()).unwrap();
+        assert_eq!(data["records"].as_array().unwrap().len(),count);
+        if pass==0 { first=Some(data); }
+        else if pass==1 { assert_eq!(first.as_ref(),Some(&data)); }
+        let counts=service.counts().await;
+        let bodies=&counts["command_bodies"]["structure.records.read"];
+        assert_eq!(bodies["requests"],pass+1);
+        assert_eq!(bodies["deflated"],if pass==2 {2} else {1});
+        eprintln!("record page pass {pass} cumulative {bodies}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and the HTTP product fixture"]
 async fn revision_conflict_is_verified_and_recovered_by_original_id() {
     let service=Service::start();
     let directory=crate::test_support::protected_test_dir();
@@ -5140,3 +5244,109 @@ async fn one_time_recipient_recovers_and_follows_the_next_rotation() {
 mod recovery_fixture;
 #[cfg(target_os="linux")]
 use recovery_fixture::request_after_remount;
+
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[ignore="requires isolated PostgreSQL and the HTTP product fixture"]
+async fn verified_history_reuse_tracks_withdrawal_and_fresh_route_selection() {
+    let service=Service::start();
+    let root=crate::test_support::protected_test_dir();
+    let config=configuration(root.path(),&service.origin);
+    let client=ParticipantClient::open(config.clone()).await.unwrap();
+    let ws=mutate(&client,"create","structure.workspace.create",&Scope::default(),json!({"name":"Verified reads"})).await["workspace_id"].as_str().unwrap().to_owned();
+    let scope=Scope{workspace_id:Some(ws.clone()),..Default::default()};
+    let meta=selected(&client,"structure.workspace.get",&scope,json!({})).await;
+    mutate(&client,"grant","structure.communication.grant.set",&scope,json!({"actor_id":client.actor_id(),
+        "membership_id":meta["membership"]["membership_id"],"expected_revision":null,"send":true,"receive":true})).await;
+    let key=install_synthetic_key(&config,&ws,&[42;32],None);
+    mutate(&client,"key","structure.content-key.set",&scope,json!({"key_id":key,"expected_epoch":0,"expected_head_revision":null})).await;
+    let room=peerwork_core::communication::space_conversation_id(&ws).unwrap();
+    let mut post=Invoke::new("post","structure.conversation.post",scope.clone(),json!({
+        "conversation_id":room,"audience":"SPACE_MEMBERS","thread_root":null,"reply_to":null,
+        "context":null,"mentions":[client.actor_id()],"delivery_mode":"MENTIONS","content":{"mode":"WORKSPACE_E2EE"}}));
+    post.plaintext_message=Some("Synthetic encrypted message. ".repeat(60));
+    let sent=structure(&client.invoke(post,Duration::from_secs(10)).await.unwrap());
+    let action="structure.conversation.messages.read";
+    let query=json!({"conversation_id":room,"message_id":sent["message_id"]});
+    let first=selected(&client,action,&scope,query.clone()).await;
+    assert_eq!(first["messages"][0]["state"],"ACTIVE");
+    let cold=service.counts().await["command_bodies"][action]["response_bytes"].as_u64().unwrap();
+    assert_eq!(selected(&client,action,&scope,query.clone()).await,first);
+    let warm=service.counts().await["command_bodies"][action]["response_bytes"].as_u64().unwrap()-cold;
+    assert!(warm<cold);
+    eprintln!("verified history bytes cold={cold} warm={warm}");
+    let rollback=std::env::var_os("PEERWORK_TEST_PRE_VALIDATOR_ROOT").is_some();
+    if rollback {
+        service.config(json!({"rollback_control":true})).await;
+        assert_eq!(selected(&client,action,&scope,query.clone()).await,first);
+        let old=service.counts().await["command_bodies"][action].clone();
+        assert_eq!(old["hits"],1);
+        eprintln!("history previous control bytes {}",old["response_bytes"].as_u64().unwrap()-cold-warm);
+        service.config(json!({"rollback_control":false})).await;
+    }
+    mutate(&client,"withdraw","structure.message.withdraw",&scope,json!({"message_id":sent["message_id"]})).await;
+    let redacted=selected(&client,action,&scope,query.clone()).await;
+    assert_eq!(redacted["messages"][0]["state"],"WITHDRAWN");
+    assert!(redacted["messages"][0].get("author_intent").is_none());
+    assert_eq!(selected(&client,action,&scope,query).await,redacted);
+    let counts=service.counts().await;
+    let history=&counts["command_bodies"][action];
+    eprintln!("verified history {history}");
+    assert_eq!(history["hits"],2);
+    assert_eq!(history["deflated"],1);
+    let window=json!({"conversation_id":room,"limit":4});
+    let mut prior=Value::Null;
+    let mut newest=Value::Null;
+    for i in 0..5 {
+        let mut update=Invoke::new(format!("update-{i}"),"structure.conversation.post",scope.clone(),json!({
+            "conversation_id":room,"audience":"SPACE_MEMBERS","thread_root":null,"reply_to":null,
+            "context":null,"mentions":[client.actor_id()],"delivery_mode":"MENTIONS","content":{"mode":"WORKSPACE_E2EE"}}));
+        update.plaintext_message=Some(format!("Synthetic update {i} ").repeat(100));
+        newest=structure(&client.invoke(update,Duration::from_secs(10)).await.unwrap())["message_id"].clone();
+        if i==3 {
+            prior=selected(&client,action,&scope,window.clone()).await;
+            assert_eq!(prior["messages"].as_array().unwrap().len(),4);
+        }
+    }
+    let moved=selected(&client,action,&scope,window.clone()).await;
+    for i in 0..3 {assert_eq!(moved["messages"][i],prior["messages"][i+1]);}
+    assert_eq!(moved["messages"][3]["message_id"],newest);
+    mutate(&client,"withdraw-update","structure.message.withdraw",&scope,json!({"message_id":newest})).await;
+    let removed=selected(&client,action,&scope,window.clone()).await;
+    assert_eq!(removed["messages"][3]["state"],"WITHDRAWN");
+    assert!(removed["messages"][3].get("author_intent").is_none());
+    for i in 0..3 {assert_eq!(removed["messages"][i],moved["messages"][i]);}
+    for _ in 0..3 {
+        assert_eq!(selected(&client,action,&scope,window.clone()).await,removed);
+    }
+    for i in [2, 1] {
+        mutate(&client,&format!("withdraw-more-{i}"),"structure.message.withdraw",&scope,json!({"message_id":moved["messages"][i]["message_id"]})).await;
+        let changed=selected(&client,action,&scope,window.clone()).await;
+        assert_eq!(changed["messages"][i]["state"],"WITHDRAWN");
+        assert_eq!(changed["messages"][0],moved["messages"][0]);
+    }
+    let counts=service.counts().await;
+    let history=&counts["command_bodies"][action];
+    eprintln!("verified shifted history {history}");
+    assert_eq!(history["reused_messages"],7);
+    assert_eq!(history["hits"],5);
+    let samples=history["samples"].as_array().unwrap();
+    assert_eq!(samples[10][1],71);
+    assert_eq!(samples[11][1],71);
+    assert_eq!(samples[12][2],1);
+    let manifest=json!({"name":"route","display_version":"1","semantics":"peerwork.kernel.v1","dependencies":[],
+        "initial_state":{"count":0},"record_schemas":{},
+        "actions":[{"id":"advance","reads":[],"writes":[["count"]],"revisionEffects":{"control":true,"contentEntities":[]},
+            "variants":[{"when":[],"effects":[{"op":"set","path":["count"],"value":{"from":"literal","value":1}}]}]}]});
+    let adopted=mutate(&client,"adopt","structure.adopt",&scope,json!({"manifest":manifest,"bootstrap_grant":{"actions":["advance"]}})).await;
+    let action="structure.instance.resolve";
+    for minimal in [true,false,true,false] {
+        let mut body=json!({"instance_id":adopted["instance_id"]});
+        if minimal {body["view"]=json!("ROUTING");}
+        let route=selected(&client,action,&scope,body).await;
+        assert_eq!(route["view"]=="ROUTING",minimal);
+        assert_eq!(route["instance"]["instance_id"],adopted["instance_id"]);
+    }
+    let counts=service.counts().await;
+    eprintln!("verified route {}",counts["command_bodies"][action]);
+    assert_eq!(counts["command_bodies"][action]["hits"],2);
+}

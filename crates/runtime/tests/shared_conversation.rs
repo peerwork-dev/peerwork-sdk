@@ -343,6 +343,16 @@ async fn native_two_spaces_attach_and_pause_without_reopening_compact_connection
 #[tokio::test(flavor="multi_thread",worker_threads=2)]
 #[ignore="requires explicit local TEST PostgreSQL and compiled product fixture"]
 async fn negotiated_receiving_keeps_cached_body_keys_current() {
+    check_current_keys(true).await;
+}
+
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[ignore="requires explicit TEST HTTP/SSE fixture with signed digest support"]
+async fn signed_sse_renewal_confirms_cached_body_keys() {
+    check_current_keys(false).await;
+}
+
+async fn check_current_keys(socket: bool) {
     let service = Service::start();
     service.config(json!({"clock_offset_ms": 1650})).await;
     let directory = private_dir();
@@ -379,13 +389,14 @@ async fn negotiated_receiving_keeps_cached_body_keys_current() {
             let remaining = mailbox["lease_until"].as_u64().unwrap()
                 .saturating_sub(mailbox["server_time"].as_u64().unwrap());
             let observed = &mailbox["presence"]["body_key"];
-            if remaining > 60_000 && observed["key_id"] == key
+            if remaining > (if socket {60_000} else {3_000}) && observed["key_id"] == key
                 && observed["currentness"] == "CURRENT" && local["presence"]["key_current"] == true {
                 break observed["observed_at"].as_u64().unwrap();
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-    }).await.expect("compact lease and body-key observation did not become current");
+    }).await.expect("receiver lease and body-key observation did not become current");
+    let start_counts = service.counts().await;
     // Confirmed observation traffic can defer an idle probe to the 60s cap.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(70);
     let mut newest_observation = initial;
@@ -403,11 +414,32 @@ async fn negotiated_receiving_keeps_cached_body_keys_current() {
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
     let counts = service.counts().await;
+    let delta = |field: &str| counts[field].as_u64().unwrap() - start_counts[field].as_u64().unwrap();
+    let wire_delta = |kind: &str, field: &str| counts[kind][field].as_u64().unwrap() - start_counts[kind][field].as_u64().unwrap();
+    let compact = wire_delta("compact_wire", "request_bytes") + wire_delta("compact_wire", "response_bytes");
+    let pulse = wire_delta("pulse_wire", "request_bytes") + wire_delta("pulse_wire", "response_bytes");
+    eprintln!("steady key reads={} key bodies={} socket={} signed pulse={}", delta("key_head_reads"), delta("key_head_bytes"), compact, pulse);
+    let metadata = client.inbox_metadata(&options).await.unwrap();
+    eprintln!("renewal diagnostics {} sockets={} streams={}", metadata["transport_diagnostics"],
+        counts["compact_wire"]["opened"], counts["native_streams"]);
+    assert!(start_counts["key_head_reads"].as_u64().unwrap() > 0, "missing initial proof read");
+    assert_eq!(delta("key_head_reads"), 0, "healthy leased scope repeated a full key read");
+    if socket {
+        assert_eq!(pulse, 0, "steady proof checks fell back to signed HTTP");
+    } else {
+        assert!(pulse > 0);
+        assert_eq!(compact, 0);
+    }
     let observation_advance = newest_observation - initial;
     assert!(observation_advance >= 55_000, "service stopped receiving fresh observations");
     eprintln!("continued key freshness for 70s, server observation advanced {observation_advance}ms");
-    assert_eq!(counts["compact_wire"]["opened"], 1, "{counts}");
-    assert!(counts["scope_wire"]["connection_probes"].as_u64().unwrap() >= 2, "{counts}");
+    if socket {
+        assert_eq!(counts["compact_wire"]["opened"], 1, "{counts}");
+        assert!(counts["scope_wire"]["connection_probes"].as_u64().unwrap() >= 2, "{counts}");
+    } else {
+        assert_eq!(counts["compact_wire"]["opened"], 0, "{counts}");
+        assert!(counts["native_streams"].as_u64().unwrap() > 0);
+    }
     client.unwatch(&options).await.unwrap();
     client.close().await.unwrap();
 }

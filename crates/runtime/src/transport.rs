@@ -8,7 +8,9 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use std::sync::{Arc,atomic::{AtomicU64,Ordering}};
 
-const MAX_VERIFIED_RECORD_PAGES: usize = 8;
+// Leave room for multi-page scans of small results. The independent byte
+// limit still bounds total retained result bytes.
+const MAX_VERIFIED_RECORD_PAGES: usize = 32;
 const MAX_VERIFIED_RECORD_AUTHORS: usize = 24;
 const MAX_RECORD_CACHE_BYTES: usize = 2 * 1024 * 1024;
 
@@ -22,6 +24,35 @@ struct RecordReadCache {
 pub(crate) struct VerifiedRecordPage {
     pub(crate) validator: String,
     pub(crate) result: Arc<str>,
+    history: Option<String>,
+    unchanged: std::sync::atomic::AtomicU8,
+}
+
+impl VerifiedRecordPage {
+    // Limit extra request bytes during stable polling. The first change
+    // after backoff travels in full and starts a fresh window.
+    pub(crate) fn note_unchanged(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.history.is_some() {
+            let _ = self.unchanged.fetch_update(Relaxed, Relaxed, |n| (n < 2).then(|| n + 1));
+        }
+    }
+}
+
+fn history_inventory(result: &str) -> Option<String> {
+    use peerwork_core::{canonical::Path, crypto::{base64url, sha256},
+        wire_json::{canonical_wire_value, parse_wire_json_bounded, WireValue}};
+    let value = parse_wire_json_bounded(result.as_bytes(), 32, 1024 * 1024).ok()?;
+    let WireValue::Array(items) = value.get("messages")? else { return None; };
+    if !(2..=32).contains(&items.len()) { return None; }
+    let mut inventory = Vec::with_capacity(items.len());
+    let mut active = false;
+    for item in items {
+        active |= item.get("state").and_then(WireValue::as_string).as_deref() == Some("ACTIVE");
+        let canonical = canonical_wire_value(item, Path::STRUCTURED).ok()?;
+        inventory.push(base64url(&sha256(canonical.as_bytes())));
+    }
+    active.then(|| inventory.join("."))
 }
 
 #[derive(Default)]
@@ -221,7 +252,7 @@ impl AuthorizationWindow{
     pub(crate) fn expires_at_ms(&self)->u64{self.expires}
 }
 impl HttpTransport {
-    pub(crate) async fn mailbox_socket(&self, token: &str, scoped: bool, connection_lease: bool) -> Result<reqwest::Upgraded, TransportError> {
+    pub(crate) async fn mailbox_socket(&self, token: &str, scoped: bool, connection_lease: bool, short: bool) -> Result<reqwest::Upgraded, TransportError> {
         if token.len()>8192||!token.is_ascii(){return Err(TransportError::InvalidTrust);}
         let url=self.endpoint("/api/workspace/v1/structure/communication/socket")?;
         let nonce=tungstenite::handshake::client::generate_key();
@@ -232,6 +263,7 @@ impl HttpTransport {
             .header("Sec-WebSocket-Version","13").header("Sec-WebSocket-Key",nonce);
         if scoped { request=request.header("X-Peerwork-Compact-Subscriptions","1"); }
         if scoped&&connection_lease { request=request.header("X-Peerwork-Connection-Lease","1"); }
+        if scoped && connection_lease && short { request=request.header("X-Peerwork-Short-Renewal","1").header("X-Peerwork-Signed-Rotation","1").header("X-Peerwork-Combined-Probe","1"); }
         let request=request.send();
         let deadline=tokio::time::Instant::now()+self.header_timeout;
         let response=tokio::time::timeout_at(deadline,self.measured_send(request))
@@ -395,7 +427,7 @@ impl HttpTransport {
         self.metrics.discovery.fetch_add(1,Ordering::Relaxed);
         let url = self.endpoint("/api/workspace/v1/discovery")?;
         let cached=self.discovery_cache.lock().ok().and_then(|saved|saved.clone());
-        let mut request=self.client.get(url).header("Cache-Control","no-cache");
+        let mut request=self.client.get(url).header("Cache-Control","no-cache").header("Accept-Encoding","deflate");
         if let Some((tag,_))=&cached { request=request.header("If-None-Match",tag); }
         let send=self.measured_send(request.send());
         let response=tokio::select!{
@@ -414,14 +446,14 @@ impl HttpTransport {
         }
         let (response,etag)=if response.status().as_u16()==304{
             let send=self.measured_send(self.client.get(self.endpoint("/api/workspace/v1/discovery")?)
-                .header("Cache-Control","no-cache").send());
+                .header("Cache-Control","no-cache").header("Accept-Encoding","deflate").send());
             let fallback=tokio::select!{
                 _=cancel.cancelled()=>return Err(TransportError::Cancelled),
                 result=send=>result.map_err(map_network_error)?,
             };
             self.observe_migration_source_time(&fallback);
-            (read_bounded(fallback,MAX_DISCOVERY_BYTES,cancel).await?,None)
-        }else{(read_bounded(response,MAX_DISCOVERY_BYTES,cancel).await?,etag)};
+            (read_negotiated_json(fallback,MAX_DISCOVERY_BYTES,cancel).await?,None)
+        }else{(read_negotiated_json(response,MAX_DISCOVERY_BYTES,cancel).await?,etag)};
         if response.status==200 &&
             peerwork_core::discovery::parse_discovery_wire(&response.wire,MAX_DISCOVERY_BYTES).is_ok(){
             if let Ok(mut saved)=self.discovery_cache.lock() {
@@ -602,7 +634,7 @@ impl HttpTransport {
     /// A typed, non-mutating structure read cannot leave an uncertain business
     /// submission. Preserve timeout/network/cancellation causes instead of
     /// classifying every failed HTTP POST as SubmittedUncertain.
-    pub(crate) async fn post_structure_read(&self,signed:&peerwork_core::prepared_command::SignedPreparedCommand,cancel:&CancellationToken,prefer_minimal:bool, page_validator:Option<&str>,known_authors:&[(String, Arc<str>)])->Result<ExactHttpResponse,TransportError> {
+    pub(crate) async fn post_structure_read(&self,signed:&peerwork_core::prepared_command::SignedPreparedCommand,cancel:&CancellationToken,prefer_minimal:bool, cached:Option<&VerifiedRecordPage>,known_authors:&[(String, Arc<str>)])->Result<ExactHttpResponse,TransportError> {
         if peerwork_core::structure_execution::operation_kind(signed.proof().action_id())!=Some(peerwork_core::structure_execution::StructureOperationKind::Read)
             || !valid_command_path(signed.proof().path()) || signed.http_body().is_empty() || signed.http_body().len()>262_144 {
             return Err(TransportError::InvalidOrigin);
@@ -612,9 +644,14 @@ impl HttpTransport {
         if prefer_minimal&&signed.proof().action_id()=="structure.instance.resolve" {
             request=request.header("prefer","return=minimal");
         }
-        if peerwork_core::structure_execution::is_record_page_read(signed.proof().action_id()) {
+        let page=peerwork_core::structure_execution::is_record_page_read(signed.proof().action_id());
+        let compressible=page || peerwork_core::structure_execution::is_conditional_result_read(signed.proof().action_id());
+        if compressible {
+            request=request.header("Accept-Encoding","deflate");
+        }
+        if page {
             use peerwork_core::structure_execution::{RECORD_CONTENT_MEDIA_TYPE, RECORD_PAGE_VALIDATOR};
-            let mut accept=match page_validator {
+            let mut accept=match cached.map(|p|p.validator.as_str()) {
                 Some(validator)=>format!("{RECORD_CONTENT_MEDIA_TYPE}, {RECORD_PAGE_VALIDATOR}{validator}"),
                 None=>format!("{RECORD_CONTENT_MEDIA_TYPE}, application/json"),
             };
@@ -624,10 +661,22 @@ impl HttpTransport {
                 accept.push_str(&inventory);
             }
             request=request.header("accept", accept);
+        } else if let Some(saved)=cached.filter(|_|compressible) {
+            let prefix=peerwork_core::structure_execution::RESULT_VALIDATOR;
+            let mut accept=format!("{prefix}{}",saved.validator);
+            if let Some(inventory)=saved.history.as_ref().filter(|_| saved.unchanged.load(std::sync::atomic::Ordering::Relaxed) < 2) {
+                accept.push_str(", application/json; pw-history=");
+                accept.push_str(inventory);
+            }
+            request=request.header("accept",accept);
         }
         let send=self.measured_send(request.body(signed.http_body().to_vec()).send());
         let response=tokio::select!{_=cancel.cancelled()=>return Err(TransportError::Cancelled),result=send=>result.map_err(map_network_error)?};
-        let response=read_bounded(response,MAX_COMMAND_RESPONSE_BYTES,cancel).await?;
+        let response=if compressible {
+            read_negotiated_json(response,MAX_COMMAND_RESPONSE_BYTES,cancel).await?
+        } else {
+            read_bounded(response,MAX_COMMAND_RESPONSE_BYTES,cancel).await?
+        };
         #[cfg(test)]
         if TEST_DROP_NEXT_SECURE_POST_RESPONSE.swap(false,std::sync::atomic::Ordering::SeqCst){return Err(TransportError::Network);}
         Ok(response)
@@ -647,22 +696,24 @@ impl HttpTransport {
             .map(|cache| cache.authors.iter().cloned().collect()).unwrap_or_default()
     }
 
-    pub(crate) fn remember_record_page(&self, key: [u8; 32], scope: [u8; 32], result: &str) {
+    pub(crate) fn remember_verified_read(&self, key: [u8; 32], author_scope: Option<[u8; 32]>, result: &str, history_read: bool) {
         if result.len() > 1024 * 1024 { return; }
-        let value = peerwork_core::wire_json::parse_wire_json_bounded(result.as_bytes(), 40, 1024 * 1024);
+        let history = if history_read { history_inventory(result) } else { None };
+        let value = author_scope.and_then(|_|peerwork_core::wire_json::parse_wire_json_bounded(result.as_bytes(), 40, 1024 * 1024).ok());
         if let Ok(mut cache) = self.record_page.lock() {
             let validator = peerwork_core::crypto::base64url(&peerwork_core::crypto::sha256(result.as_bytes()));
             cache.pages.retain(|(saved, _)| saved != &key);
-            cache.pages.push_back((key, Arc::new(VerifiedRecordPage { validator, result: Arc::from(result) })));
+            cache.pages.push_back((key, Arc::new(VerifiedRecordPage { validator, history, unchanged: Default::default(), result: Arc::from(result) })));
             while cache.pages.len() > MAX_VERIFIED_RECORD_PAGES
-                || cache.pages.iter().map(|(_,page)| page.result.len()).sum::<usize>() > MAX_RECORD_CACHE_BYTES {
+                || cache.pages.iter().map(|(_,page)| page.result.len()+page.history.as_ref().map_or(0,String::len)).sum::<usize>() > MAX_RECORD_CACHE_BYTES {
                 cache.pages.pop_front();
             }
+            let Some(scope)=author_scope else { return; };
             if cache.author_scope != Some(scope) {
                 cache.author_scope = Some(scope);
                 cache.authors.clear();
             }
-            let Ok(value) = value else { return; };
+            let Some(value) = value else { return; };
             let Some(peerwork_core::wire_json::WireValue::Object(sources)) = value.get("sources") else { return; };
             for (_, source) in sources {
                 let (Some(digest), Some(wire)) = (source.get("intent_digest").and_then(|v| v.as_string()),
@@ -708,7 +759,8 @@ impl HttpTransport {
         if prefer_minimal {
             // A server ignoring the preference returns the full signed result.
             request = request.header("prefer", "return=minimal")
-                .header("X-Peerwork-Key-Head", "epoch-v1");
+                .header("X-Peerwork-Key-Head", "epoch-v1")
+                .header("X-Peerwork-Key-Proof", "digest-v1");
         }
         let send = self.measured_send(request.body(body).send());
         let response = tokio::select! {
@@ -1059,6 +1111,63 @@ fn map_network_error(error: reqwest::Error) -> TransportError {
     }
 }
 
+// Only discovery and record pages opt in. Keep the same independent limit on
+// transferred and decoded bytes. Signature checks consume the original JSON.
+async fn read_negotiated_json(
+    response: reqwest::Response,
+    limit: usize,
+    cancel: &CancellationToken,
+) -> Result<ExactHttpResponse, TransportError> {
+    let mut codings = response.headers().get_all("content-encoding").iter();
+    let compressed = match codings.next() {
+        None => false,
+        Some(v) if v.as_bytes().eq_ignore_ascii_case(b"identity") => false,
+        Some(v) if v.as_bytes().eq_ignore_ascii_case(b"deflate") => true,
+        _ => return Err(TransportError::Network),
+    };
+    if codings.next().is_some() {
+        return Err(TransportError::Network);
+    }
+    let mut result = read_bounded(response, limit, cancel).await?;
+    if compressed {
+        result.wire = inflate_json(&result.wire, limit, cancel).await?;
+    }
+    Ok(result)
+}
+
+async fn inflate_json(
+    mut input: &[u8],
+    limit: usize,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>, TransportError> {
+    use miniz_oxide::inflate::{core::{decompress, inflate_flags, DecompressorOxide}, TINFLStatus};
+    let flags = inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF
+        | inflate_flags::TINFL_FLAG_PARSE_ZLIB_HEADER;
+    let mut state = Box::<DecompressorOxide>::default();
+    let mut output = Vec::new();
+    loop {
+        if cancel.is_cancelled() {
+            return Err(TransportError::Cancelled);
+        }
+        let offset = output.len();
+        let next = (offset + offset.clamp(4096, 65536)).min(limit);
+        if next > output.capacity() {
+            let capacity = (output.capacity() * 2).max(next).min(limit);
+            output.reserve_exact(capacity - offset);
+        }
+        output.resize(next, 0);
+        let (status, consumed, written) = decompress(&mut state, input, &mut output, offset, flags);
+        input = &input[consumed..];
+        output.truncate(offset + written);
+        match status {
+            TINFLStatus::Done if input.is_empty() => return Ok(output),
+            TINFLStatus::HasMoreOutput if output.len() >= limit => return Err(TransportError::ResponseTooLarge),
+            TINFLStatus::HasMoreOutput if written > 0 => tokio::task::yield_now().await,
+            _ => return Err(TransportError::Network),
+        }
+    }
+}
+
 async fn read_bounded(
     mut response: reqwest::Response,
     limit: usize,
@@ -1248,6 +1357,66 @@ mod tests {
             Err(TransportError::Timeout)
         ));
         server.abort();
+    }
+
+    #[test]
+    fn verified_pages_respect_count_and_total_byte_bounds() {
+        let http = HttpTransport::new(local_config("http://127.0.0.1:9000/".into())).unwrap();
+        for i in 0..=32 {
+            http.remember_verified_read([i; 32], Some([1; 32]), "{}", false);
+        }
+        assert!(http.verified_record_page([0; 32]).is_none());
+        assert!(http.verified_record_page([1; 32]).is_some());
+        http.remember_verified_read([33; 32], Some([1; 32]), "{}", false);
+        assert!(http.verified_record_page([2; 32]).is_none());
+        let large = format!(r#""{}""#, "x".repeat(1024 * 1024 - 2));
+        for i in 34..37 {
+            http.remember_verified_read([i; 32], Some([1; 32]), &large, false);
+        }
+        assert!(http.verified_record_page([34; 32]).is_none());
+        assert_eq!(http.record_page.lock().unwrap().pages.len(), 2);
+        assert_eq!(&*http.verified_record_page([35; 32]).unwrap().result, large);
+    }
+
+    #[tokio::test]
+    async fn negotiated_json_requires_one_complete_bounded_zlib_stream() {
+        let cancel = CancellationToken::new();
+        for length in [4096, 65536, 65537, 262144] {
+            let plain = vec![b'x'; length];
+            let encoded = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 3);
+            assert_eq!(inflate_json(&encoded, length, &cancel).await.unwrap(), plain);
+            assert!(matches!(inflate_json(&encoded, length - 1, &cancel).await, Err(TransportError::ResponseTooLarge)));
+            let mut corrupt = encoded.clone();
+            *corrupt.last_mut().unwrap() ^= 1;
+            let doubled = encoded.repeat(2);
+            for invalid in [&encoded[..encoded.len()-1], &corrupt, &doubled] {
+                assert!(matches!(inflate_json(invalid, length, &cancel).await, Err(TransportError::Network)));
+            }
+        }
+        cancel.cancel();
+        assert!(matches!(inflate_json(&[], 4096, &cancel).await, Err(TransportError::Cancelled)));
+    }
+
+    #[tokio::test]
+    async fn discovery_negotiates_deflate_and_restores_exact_json() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}/", listener.local_addr().unwrap());
+        let plain = br#"{"original": "signed bytes"}"#;
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+                assert!(request.len() < 8192);
+            }
+            assert!(String::from_utf8(request).unwrap().to_lowercase().contains("accept-encoding: deflate\r\n"));
+            let bytes = miniz_oxide::deflate::compress_to_vec_zlib(plain, 3);
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nContent-Length: {}\r\n\r\n", bytes.len()).as_bytes()).await.unwrap();
+            socket.write_all(&bytes).await.unwrap();
+        });
+        let http = HttpTransport::new(local_config(origin)).unwrap();
+        assert_eq!(http.discovery(&CancellationToken::new()).await.unwrap().wire, plain);
+        server.await.unwrap();
     }
 
     #[tokio::test]

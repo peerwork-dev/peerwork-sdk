@@ -346,6 +346,7 @@ struct Slot {
     presence: crate::participant_presence::Presence,
     next_keys: Instant,
     full_keys_at: Option<Instant>,
+    last_key_probe: Option<Instant>,
     report_retry: Instant,
     report_code: Option<String>,
     ack_code: Option<String>,
@@ -383,6 +384,43 @@ impl Slot {
             else { self.presence.next_pulse(self.next_control) };
         self.notify();
         Ok(())
+    }
+    fn confirm_connection_lease(&mut self, until: Instant) {
+        // The server only raises lease_until. A probe near the signed grant
+        // boundary can carry less time than an already confirmed mailbox
+        // pulse after subtracting the probe's propagation reserve.
+        self.connection_lease = true;
+        self.lease_until = Some(self.lease_until.map_or(until, |prior| prior.max(until)));
+    }
+
+    fn end_link(&mut self, normal_rotation: bool, now: Instant) {
+        let verified = self.link_verified;
+        self.link_verified = false;
+        if !self.connection_lease { return; }
+        self.connection_lease = false;
+        // Probe grants stop at stream expiry. A separately confirmed mailbox
+        // pulse can still cover the next signed grant request. Never carry
+        // link verification or a socket extension into the new generation.
+        let remaining = self.lease_until.map(|until| until.saturating_duration_since(now));
+        if normal_rotation && verified && !self.pulse_busy && self.pulse_failures == 0
+            && self.published_presence_version == Some(self.presence.version)
+            && remaining.is_some_and(|d| d > Duration::from_secs(4) && d <= Duration::from_secs(15))
+        {
+            self.next_control = self.presence.next_pulse(now + Duration::from_secs(1));
+        } else {
+            self.lease_until = None;
+            self.next_control = now;
+        }
+    }
+
+    // Send the previous observation while asking for the next exact proof.
+    // Two 6.75s intervals leave 1.5s before the 15s key freshness limit.
+    // The existing ten-second signed read remains armed until a verified reply.
+    fn key_probe_due(&self, now: Instant) -> bool {
+        self.connection_lease && self.link_verified && self.full_keys_at.is_some()
+            && self.last_key_probe != Some(self.next_keys)
+            && self.next_keys > now && self.next_keys <= now + Duration::from_secs(4)
+            && self.presence.keys_at.is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_millis(6750))
     }
     fn missing_keys(&mut self) {
         let mut data = self.presence.local()["body_key"].clone();
@@ -1045,8 +1083,7 @@ pub(crate) async fn run(
                             for (pin,until) in leases.into_iter().filter(|(_,until)|*until>Instant::now()){
                                 if let Some(slot)=slots.get_mut(&format!("{}:{}",pin.workspace_id,pin.mailbox_id))
                                     .filter(|s|s.enabled&&s.binding.pins.as_ref().is_some_and(|value|participant_compact_receiving::same_scope(value,&pin))){
-                                    slot.connection_lease=true;
-                                    slot.lease_until=Some(until);
+                                    slot.confirm_connection_lease(until);
                                 }
                             }
                         }
@@ -1262,7 +1299,11 @@ pub(crate) async fn run(
                                     }
                                 }
                             },
-                            Work::Stream(value)=>{stream_running=false;active_generation=None;stream_cancel=None;scope_updates=None;stream_scopes.clear();
+                            Work::Stream(value)=>{
+                                let rotation=value.is_ok()&&active_generation.is_some()
+                                    &&stream_cancel.as_ref().is_some_and(|c|!c.is_cancelled())
+                                    &&matches!(active_stream,Some(ReceivingStream::Compact(_)));
+                                stream_running=false;active_generation=None;stream_cancel=None;scope_updates=None;stream_scopes.clear();
                                 if matches!(active_stream.take(),Some(ReceivingStream::Compact(_)))&&value.is_err(){
                                     compact_retry.failed("COMPACT_STREAM_FAILED",jitter_seed,Instant::now());
                                 }
@@ -1270,8 +1311,7 @@ pub(crate) async fn run(
                                 let fatal=value.as_ref().err().is_some_and(|e|!e.retryable);
                                 let now = Instant::now();
                                 stream_retry = now + stream_backoff.disconnected(now, value.as_ref().err());
-                                for s in slots.values_mut().filter(|s|!s.blocked&&s.receive_fault.is_none()){s.link_verified=false;s.disconnects=s.disconnects.saturating_add(1);
-                                    if s.connection_lease{s.connection_lease=false;s.lease_until=None;s.next_control=Instant::now();}
+                                for s in slots.values_mut().filter(|s|!s.blocked&&s.receive_fault.is_none()){s.end_link(rotation,now);s.disconnects=s.disconnects.saturating_add(1);
                                     if value.is_err(){s.full_keys_at=None;s.next_keys=Instant::now();}
                                     if fatal{s.fail(Failure{no_effect:false,code:code.clone().unwrap_or_else(||"STREAM_VERIFICATION_FAILED".into()),retryable:false});}
                                     else{s.state("RECONNECTING",code.clone());
@@ -1399,7 +1439,11 @@ pub(crate) async fn run(
             let stop=cancel.child_token();
             let work_key=key.clone();
             if let Some(pins)=&s.binding.pins {
+                let key_probe = current.compact_batch_renewal
+                    && s.key_probe_due(Instant::now())
+                    && matches!(&active_stream, Some(ReceivingStream::Compact(channel)) if channel.slot(pins).is_some());
                 let due=if s.connection_lease{
+                    key_probe ||
                     s.published_presence_version!=Some(s.presence.version)
                         || s.presence.upload_due(Instant::now())
                 }else{
@@ -1407,6 +1451,7 @@ pub(crate) async fn run(
                 };
                 if due&&!s.pulse_busy&&kinds.values().filter(|kind|matches!(kind,JobKind::Pulse(..))).count()<8&&Instant::now()>=s.pulse_retry_at {
                     let stop=cancel.child_token();
+                    if key_probe { s.last_key_probe = Some(s.next_keys); }
                     s.pulse_cancel=Some(stop.clone());
                     let access=access.clone(); let options=options.clone(); let work_key=work_key.clone();
                     let mut fence=json!({"mailbox_id":pins.mailbox_id,"receiver_id":pins.receiver_id,"epoch":pins.epoch});
@@ -1447,8 +1492,8 @@ pub(crate) async fn run(
                         let mut fallback=None;
                         let result=async {
                             if let Some((channel,slot,generation))=compact {
-                                if let Ok(clock)=clock.clock() {
-                                    if let Some(lease)=channel.renew(slot,clock.server_time_ms(),&fence,tag,&stop).await {
+                                if let Some(issued)=clock.clock().ok().map(|clock|clock.server_time_ms()).or_else(||channel.pulse_time()) {
+                                    if let Some(lease)=channel.renew(slot,issued,&fence,tag,&stop).await {
                                         compact_generation=Some(generation);
                                         return Ok(lease);
                                     }
@@ -1750,6 +1795,7 @@ fn slot(binding: Binding) -> Slot {
         presence: Default::default(),
         next_keys: Instant::now(),
         full_keys_at: None,
+        last_key_probe: None,
         report_retry: Instant::now(),
         report_code: None,
         ack_code: None,
@@ -1876,7 +1922,7 @@ async fn stream(
 ) -> std::result::Result<(), Failure> {
     let actor=identity.actor_id();
     let grant=stream_grant(access,session,&mut pins,cancel).await?;
-    let expires = grant["expires_at"]
+    let mut expires = grant["expires_at"]
         .as_u64()
         .ok_or_else(|| Failure::code("STREAM_GRANT_INVALID"))?;
     let stream_id = grant["stream_id"]
@@ -1891,7 +1937,7 @@ async fn stream(
     if remaining == 0 {
         return Err(Failure::code("STREAM_GRANT_EXPIRED"));
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(remaining);
+    let mut deadline = tokio::time::Instant::now() + Duration::from_millis(remaining);
     let (tx, rx) = oneshot::channel();
     tokio::select! {_=cancel.cancelled()=>return Ok(()),sent=frames.send(Frame::Bootstrap(generation,pins.clone(),tx))=>sent.map_err(|_|Failure::code("INBOX_DRIVER_STOPPED"))?};
     tokio::select! {_=cancel.cancelled()=>return Ok(()),stored=rx=>stored.map_err(|_|Failure::code("INBOX_DRIVER_STOPPED"))?.map_err(|e|Failure::code(&e.code))?};
@@ -1938,13 +1984,27 @@ async fn stream(
         }
         })
     }else{None};
+    let mut can_rotate=compact.as_ref().is_some_and(|(channel,_)|channel.supports_rotation());
+    let mut pending_grant=None;
     let mut buffer = SseBuffer::default();
     loop {
         let next=async {
             if let Some((_,rx))=&mut compact {Ok(rx.recv().await)}
             else {response.as_mut().unwrap().chunk().await.map(|value|value.map(participant_compact_receiving::Input::Data)).map_err(|_|Failure::code("STREAM_DISCONNECTED"))}
         };
-        let chunk = tokio::select! {_=cancel.cancelled()=>return Ok(()),_=tokio::time::sleep_until(deadline)=>return Ok(()),chunk=next=>chunk?};
+        let rotate_at=deadline.checked_sub(Duration::from_secs(5)).unwrap_or(deadline);
+        let chunk = tokio::select! {
+            _=cancel.cancelled()=>return Ok(()),
+            _=tokio::time::sleep_until(deadline)=>return Ok(()),
+            _=tokio::time::sleep_until(rotate_at),if can_rotate=>{
+                can_rotate=false;
+                if pins.len()==1 && buffer.bytes.is_empty() && tokio::time::Instant::now()<deadline {
+                    pending_grant=compact.as_ref().and_then(|(channel,_)|channel.rotate(token,identity,&pins[0],expires));
+                }
+                continue;
+            },
+            chunk=next=>chunk?,
+        };
         let Some(chunk) = chunk else {
             // The server and client can reach the signed deadline in adjacent
             // scheduling ticks. A clean close at that boundary rotates normally.
@@ -1954,8 +2014,20 @@ async fn stream(
             return Err(Failure::code(if buffer.bytes.is_empty(){"STREAM_DISCONNECTED"}else{"STREAM_TRUNCATED"}));
         };
         let chunk=match chunk{
+            participant_compact_receiving::Input::Grant(bytes)=>{
+                let Some(verified)=pending_grant.take().and_then(|proof|proof.verify(&bytes,&session.service_key,expires,deadline))
+                    else{return Err(Failure::code("STREAM_GRANT_INVALID"));};
+                if !compact.as_ref().is_some_and(|(channel,_)|channel.confirm_rotation(verified)){
+                    return Err(Failure::code("STREAM_DISCONNECTED"));
+                }
+                deadline=verified.deadline;
+                expires=verified.expires;
+                can_rotate=true;
+                continue;
+            },
             participant_compact_receiving::Input::Data(bytes)=>bytes,
             participant_compact_receiving::Input::Attached(pin)=>{
+                can_rotate=false;
                 let (reply,stored)=oneshot::channel();
                 tokio::select!{
                     _=cancel.cancelled()=>return Ok(()),
@@ -1981,6 +2053,7 @@ async fn stream(
                 continue;
             },
             participant_compact_receiving::Input::Detached(pin)=>{
+                can_rotate=false;
                 pins.retain(|p|!participant_compact_receiving::same_scope(p,&pin));
                 tokio::select!{
                     _=cancel.cancelled()=>return Ok(()),
@@ -2105,6 +2178,42 @@ mod reliability_tests {
         assert_eq!(gap.report()["recovered_items"], 0);
     }
     #[test]
+    fn late_probe_cannot_shorten_an_already_confirmed_mailbox_pulse() {
+        let now=Instant::now();
+        let mut slot=selected();
+        let pulse=now+Duration::from_secs(12);
+        slot.lease_until=Some(pulse);
+        slot.confirm_connection_lease(now+Duration::from_secs(1));
+        assert!(slot.connection_lease);
+        assert_eq!(slot.lease_until,Some(pulse));
+        let next=now+Duration::from_secs(78);
+        slot.confirm_connection_lease(next);
+        assert_eq!(slot.lease_until,Some(next));
+        slot.end_link(false,now);
+        assert!(slot.lease_until.is_none());
+        assert!(!slot.connection_lease);
+    }
+    #[test]
+    fn rotation_only_reuses_a_live_mailbox_lease_for_a_bounded_retry() {
+        let now = Instant::now();
+        for (normal, verified, changed, seconds, keep) in [
+            (true,true,false,9,true), (false,true,false,9,false),
+            (true,false,false,9,false), (true,true,true,9,false),
+            (true,true,false,4,false), (true,true,false,60,false),
+        ] {
+            let mut slot = selected();
+            slot.link_verified = verified;
+            slot.connection_lease = true;
+            slot.published_presence_version = (!changed).then_some(slot.presence.version);
+            let until = now + Duration::from_secs(seconds);
+            slot.lease_until = Some(until);
+            slot.end_link(normal,now);
+            assert!(!slot.link_verified && !slot.connection_lease);
+            assert_eq!(slot.lease_until,keep.then_some(until));
+            assert_eq!(slot.next_control,if keep {now+Duration::from_secs(1)} else {now});
+        }
+    }
+    #[test]
     fn stable_verified_stream_clears_backoff_but_flapping_does_not() {
         let mut retry = StreamRetry::default();
         let start = Instant::now();
@@ -2149,6 +2258,26 @@ mod reliability_tests {
         assert_eq!(serde_json::to_value(&s.binding.options).unwrap(),original);
         assert_eq!(s.binding.receiver,receiver);assert_eq!(s.binding.claim_id,claim);
         assert!(store.cursor(&s.binding.options.workspace_id,&s.binding.options.mailbox_id).unwrap().is_none());
+    }
+    #[test]
+    fn leased_key_probe_is_bounded_by_the_original_read_deadline() {
+        let mut slot = selected();
+        let now = Instant::now();
+        slot.connection_lease = true;
+        slot.link_verified = true;
+        slot.next_keys = now + Duration::from_secs(10);
+        slot.presence.keys_at = Some(now);
+        let due = now + Duration::from_millis(6750);
+        assert!(!slot.key_probe_due(due));
+        slot.full_keys_at = Some(now);
+        assert!(!slot.key_probe_due(now + Duration::from_secs(5)));
+        assert!(slot.key_probe_due(due));
+        assert!(!slot.key_probe_due(slot.next_keys));
+        slot.last_key_probe = Some(slot.next_keys);
+        assert!(!slot.key_probe_due(due));
+        slot.last_key_probe = None;
+        slot.connection_lease = false;
+        assert!(!slot.key_probe_due(due));
     }
     #[test]
     fn unchanged_host_probe_advances_watch_deadline_without_changing_version() {
