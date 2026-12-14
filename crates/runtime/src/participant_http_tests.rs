@@ -192,7 +192,8 @@ async fn check_record_reads(scan: bool) {
         let counts=service.counts().await;
         let bodies=&counts["command_bodies"]["structure.records.read"];
         assert_eq!(bodies["requests"],pass+1);
-        assert_eq!(bodies["deflated"],if pass==2 {2} else {1});
+        assert_eq!(bodies["deflated"],pass+1);
+        assert_eq!(bodies["hits"].as_u64().unwrap_or(0),u64::from(pass>0));
         eprintln!("record page pass {pass} cumulative {bodies}");
     }
 }
@@ -5292,7 +5293,7 @@ async fn verified_history_reuse_tracks_withdrawal_and_fresh_route_selection() {
     let history=&counts["command_bodies"][action];
     eprintln!("verified history {history}");
     assert_eq!(history["hits"],2);
-    assert_eq!(history["deflated"],1);
+    assert_eq!(history["deflated"],3);
     let window=json!({"conversation_id":room,"limit":4});
     let mut prior=Value::Null;
     let mut newest=Value::Null;
@@ -5330,9 +5331,11 @@ async fn verified_history_reuse_tracks_withdrawal_and_fresh_route_selection() {
     assert_eq!(history["reused_messages"],7);
     assert_eq!(history["hits"],5);
     let samples=history["samples"].as_array().unwrap();
-    assert_eq!(samples[10][1],71);
-    assert_eq!(samples[11][1],71);
-    assert_eq!(samples[12][2],1);
+    assert_eq!(samples.len(),12+usize::from(rollback));
+    let tail=&samples[samples.len()-3..];
+    assert_eq!(tail[0][1],71);
+    assert_eq!(tail[1][1],71);
+    assert_eq!(tail[2][2],1);
     let manifest=json!({"name":"route","display_version":"1","semantics":"peerwork.kernel.v1","dependencies":[],
         "initial_state":{"count":0},"record_schemas":{},
         "actions":[{"id":"advance","reads":[],"writes":[["count"]],"revisionEffects":{"control":true,"contentEntities":[]},

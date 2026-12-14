@@ -279,7 +279,8 @@ async fn idle_receiving_uses_the_signed_grant_and_rechecks_keys_on_reconnect() {
     assert!((8..=11).contains(&(pulses(&idle)-pulses(&initial))));
     let first=cohort.members[0].watch.page(0,8).await.unwrap();
     cohort.service.config(json!({"close_connections":true})).await;
-    let sent=cohort.send(0,"reconnect-after-idle-grant").await;
+    cohort.service.config(json!({"resident_worker":true})).await;
+    let sent=cohort.post_to_watch(0,"reconnect-after-idle-grant").await;
     let watch=&mut cohort.members[0].watch;
     let received=watch_until(watch,|snapshot|snapshot.receiver_link_verified&&snapshot.disconnects>first.disconnects
         &&snapshot.items.iter().any(|item|item["envelope"]["message"]["message_id"]==sent["message_id"])).await;
@@ -435,16 +436,21 @@ async fn compact_receiving_falls_back_and_resumes_after_socket_failure() {
 #[ignore="requires real test sockets and a shortened signed grant"]
 async fn compact_receiving_rotates_the_signed_grant_without_losing_mailbox_custody(){
     assert_eq!(std::env::var("PEERWORK_TEST_COMPACT_RECEIVING").as_deref(),Ok("1"));
-    assert!(std::env::var_os("PEERWORK_TEST_STREAM_GRANT_MS").is_some());
+    assert_eq!(std::env::var("PEERWORK_TEST_STREAM_GRANT_MS").as_deref(),Ok("10000"));
     let mut cohort=Cohort::start(1).await;
     let start=cohort.members[0].watch.page(0,8).await.unwrap();
-    let posted=cohort.send(0,"message-before-signed-rotation").await;
+    cohort.service.config(json!({"resident_worker":true})).await;
+    // Only the initial grant is shortened. Observe the same socket after it expires.
+    let after_initial=tokio::time::Instant::now()+Duration::from_secs(11);
+    let posted=cohort.post_to_watch(0,"message-before-signed-rotation").await;
     let stored=watch_until(&mut cohort.members[0].watch,|p|p.items.iter()
         .any(|item|item["envelope"]["message"]["message_id"]==posted["message_id"])).await;
     tokio::time::timeout(Duration::from_secs(18),async{
         loop {
             let page=cohort.members[0].watch.page(0,8).await.unwrap();
-            if page.receiver_link_verified&&page.stream_id!=start.stream_id{
+            let rotations=cohort.service.counts().await["scope_wire"]["signed_rotations"].as_u64().unwrap();
+            if page.receiver_link_verified && rotations>=1 && tokio::time::Instant::now()>=after_initial {
+                assert_eq!(page.stream_id,start.stream_id);
                 assert!(page.checkpoint>=stored.checkpoint);
                 break;
             }
@@ -452,9 +458,9 @@ async fn compact_receiving_rotates_the_signed_grant_without_losing_mailbox_custo
         }
     }).await.unwrap();
     let traffic=cohort.service.counts().await;
-    assert!(traffic["compact_wire"]["opened"].as_u64().unwrap()>=2);
+    assert_eq!(traffic["compact_wire"]["opened"],1);
     assert_eq!(traffic["native_streams"],0);
-    let posted=cohort.send(0,"message-after-signed-rotation").await;
+    let posted=cohort.post_to_watch(0,"message-after-signed-rotation").await;
     let delivered=watch_until(&mut cohort.members[0].watch,|p|p.items.iter()
         .any(|item|item["envelope"]["message"]["message_id"]==posted["message_id"])).await;
     assert!(delivered.receiver_link_verified&&delivered.verification_failure.is_none());

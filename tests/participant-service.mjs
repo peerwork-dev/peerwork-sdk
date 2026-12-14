@@ -339,22 +339,25 @@ const handle=async (request,env)=>{
   return Response.json(f.kernel.response(command,hash(commandJws),result),{headers:response.headers});
  }
  if(pulse&&response.ok)leaseReplies[response.headers.get('Preference-Applied')==='return=minimal'?'compact':'full']++;
- if(captureDisclosure&&command?.action_id==='structure.conversation.messages.read'&&response.ok){const value=await response.clone().json();lastDisclosure=value.result?.messages?.[0]??lastDisclosure;}
+ const readJson=async()=>{
+  const wire=Buffer.from(await response.clone().arrayBuffer());
+  return JSON.parse((response.headers.get('Content-Encoding')==='deflate'?inflateSync(wire):wire).toString());
+ };
+ if(captureDisclosure&&command?.action_id==='structure.conversation.messages.read'&&response.ok){const value=await readJson();lastDisclosure=value.result?.messages?.[0]??lastDisclosure;}
  if(wasDelayed)counts.delayed_completed++;
  if(command){
   const bytes=(await response.clone().arrayBuffer()).byteLength;
   counts.command_response_bytes+=bytes;
   bodyCounter.response_bytes+=bytes;
-  if(command.action_id==='structure.conversation.messages.read'&&response.ok){
-   const wire=Buffer.from(await response.clone().arrayBuffer());
-   const plain=response.headers.get('Content-Encoding')==='deflate'?inflateSync(wire):wire;
-   const refs=JSON.parse(plain.toString()).result?.messages?.filter(Number.isInteger).length??0;
-   bodyCounter.reused_messages=(bodyCounter.reused_messages??0)+refs;
-   (bodyCounter.samples??=[]).push([bytes,Buffer.byteLength(request.headers.get('Accept')??''),refs]);
-   if(bodyCounter.samples.length>16)bodyCounter.samples.shift();
-  }
-  if(['structure.records.read','structure.instance.resolve','structure.instance.get','structure.protocol.resolve','structure.conversation.messages.read'].includes(command.action_id)&&response.ok&&!response.headers.has('Content-Encoding')){
-   if((await response.clone().json()).result===null)bodyCounter.hits=(bodyCounter.hits??0)+1;
+  if(['structure.records.read','structure.instance.records.read','structure.instance.resolve','structure.instance.get','structure.protocol.resolve','structure.conversation.messages.read'].includes(command.action_id)&&response.ok){
+   const {result}=await readJson();
+   if(result===null)bodyCounter.hits=(bodyCounter.hits??0)+1;
+   if(command.action_id==='structure.conversation.messages.read'){
+    const refs=result?.messages?.filter(Number.isInteger).length??0;
+    bodyCounter.reused_messages=(bodyCounter.reused_messages??0)+refs;
+    (bodyCounter.samples??=[]).push([bytes,Buffer.byteLength(request.headers.get('Accept')??''),refs]);
+    if(bodyCounter.samples.length>16)bodyCounter.samples.shift();
+   }
   }
   if(response.headers.get('Content-Encoding')==='deflate'){
    bodyCounter.deflated=(bodyCounter.deflated??0)+1;
