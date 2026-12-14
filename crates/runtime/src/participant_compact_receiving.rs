@@ -17,6 +17,7 @@ pub(crate) const SCOPES_FEATURE:&str="compact-native-subscriptions-v1";
 pub(crate) const BATCH_FEATURE:&str="compact-native-renewal-batch-v1";
 pub(crate) const BATCH_LIMIT:usize=8;
 const DELIVERY:u8=1;
+const DEFLATED_DELIVERY:u8=18;
 const CHALLENGE:u8=2;
 const RENEW:u8=3;
 const RECEIPT:u8=4;
@@ -523,6 +524,12 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
                     Some(Ok(Message::Binary(data))) if rotation.is_some()&&data.first()==Some(&17)=>{
                         if delivery.try_send(Input::Grant(data)).is_err(){break;}
                     },
+                    Some(Ok(Message::Binary(data))) if scoped && data.first()==Some(&DEFLATED_DELIVERY)=>{
+                        // Each packet contains one independent zlib stream. The restored
+                        // signed envelope follows the same verification path as plain data.
+                        let Ok(frame)=crate::transport::inflate_json(&data[1..],MAX_FRAME_BYTES+63,&cancel).await else{break;};
+                        if frame.is_empty()||delivery.try_send(Input::Data(frame.into())).is_err(){break;}
+                    },
                     Some(Ok(Message::Binary(data))) if data.first()==Some(&DELIVERY)=>{
                         if delivery.try_send(Input::Data(data.slice(1..))).is_err(){break;}
                     },
@@ -786,6 +793,9 @@ mod tests {
                 accepted.push(1);
                 server.send(Message::Binary(accepted.into())).await.unwrap();
                 server.send(Message::Binary(Bytes::from_static(&[DELIVERY,3]))).await.unwrap();
+                let mut packet=vec![DEFLATED_DELIVERY];
+                packet.extend(miniz_oxide::deflate::compress_to_vec_zlib(b"event: delivery\ndata: {}\n\n",1));
+                server.send(Message::Binary(packet.into())).await.unwrap();
                 let Message::Binary(renew)=server.next().await.unwrap().unwrap() else{panic!("renewal frame");};
                 assert_eq!(&renew[..3],&[RENEW_BATCH,1,1]);
                 // A scope revocation may arrive while its renewal is pending.
@@ -804,6 +814,7 @@ mod tests {
                 assert!(channel.attach("signed-grant".into(),moved.clone()).await);
                 assert!(matches!(input.recv().await,Some(Input::Attached(pin)) if same_scope(&pin,&moved)));
                 assert!(matches!(input.recv().await,Some(Input::Data(bytes)) if bytes.as_ref()==[3]));
+                assert!(matches!(input.recv().await,Some(Input::Data(bytes)) if bytes.as_ref()==b"event: delivery\ndata: {}\n\n"));
                 assert!(channel.renew(1,10,&json!({}),[0;16],&cancel).await.is_none());
                 assert!(matches!(input.recv().await,Some(Input::Detached(pin)) if same_scope(&pin,&moved)));
                 assert!(!cancel.is_cancelled());

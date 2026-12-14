@@ -261,7 +261,8 @@ impl HttpTransport {
             .version(reqwest::Version::HTTP_11).bearer_auth(token)
             .header("Connection","Upgrade").header("Upgrade","websocket")
             .header("Sec-WebSocket-Version","13").header("Sec-WebSocket-Key",nonce);
-        if scoped { request=request.header("X-Peerwork-Compact-Subscriptions","1"); }
+        if scoped { request=request.header("X-Peerwork-Compact-Subscriptions","1")
+            .header("X-Peerwork-Delivery-Deflate","1"); }
         if scoped&&connection_lease { request=request.header("X-Peerwork-Connection-Lease","1"); }
         if scoped && connection_lease && short { request=request.header("X-Peerwork-Short-Renewal","1").header("X-Peerwork-Signed-Rotation","1").header("X-Peerwork-Combined-Probe","1"); }
         let request=request.send();
@@ -1135,7 +1136,7 @@ async fn read_negotiated_json(
     Ok(result)
 }
 
-async fn inflate_json(
+pub(crate) async fn inflate_json(
     mut input: &[u8],
     limit: usize,
     cancel: &CancellationToken,
