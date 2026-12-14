@@ -646,10 +646,8 @@ impl HttpTransport {
             request=request.header("prefer","return=minimal");
         }
         let page=peerwork_core::structure_execution::is_record_page_read(signed.proof().action_id());
-        let compressible=page || peerwork_core::structure_execution::is_conditional_result_read(signed.proof().action_id());
-        if compressible {
-            request=request.header("Accept-Encoding","deflate");
-        }
+        let conditional=page || peerwork_core::structure_execution::is_conditional_result_read(signed.proof().action_id());
+        request=request.header("Accept-Encoding","deflate");
         if page {
             use peerwork_core::structure_execution::{RECORD_CONTENT_MEDIA_TYPE, RECORD_PAGE_VALIDATOR};
             let mut accept=match cached.map(|p|p.validator.as_str()) {
@@ -662,7 +660,7 @@ impl HttpTransport {
                 accept.push_str(&inventory);
             }
             request=request.header("accept", accept);
-        } else if let Some(saved)=cached.filter(|_|compressible) {
+        } else if let Some(saved)=cached.filter(|_|conditional) {
             let prefix=peerwork_core::structure_execution::RESULT_VALIDATOR;
             let mut accept=format!("{prefix}{}",saved.validator);
             if let Some(inventory)=saved.history.as_ref().filter(|_| saved.unchanged.load(std::sync::atomic::Ordering::Relaxed) < 2) {
@@ -673,11 +671,7 @@ impl HttpTransport {
         }
         let send=self.measured_send(request.body(signed.http_body().to_vec()).send());
         let response=tokio::select!{_=cancel.cancelled()=>return Err(TransportError::Cancelled),result=send=>result.map_err(map_network_error)?};
-        let response=if compressible {
-            read_negotiated_json(response,MAX_COMMAND_RESPONSE_BYTES,cancel).await?
-        } else {
-            read_bounded(response,MAX_COMMAND_RESPONSE_BYTES,cancel).await?
-        };
+        let response=read_negotiated_json(response,MAX_COMMAND_RESPONSE_BYTES,cancel).await?;
         #[cfg(test)]
         if TEST_DROP_NEXT_SECURE_POST_RESPONSE.swap(false,std::sync::atomic::Ordering::SeqCst){return Err(TransportError::Network);}
         Ok(response)
@@ -757,6 +751,10 @@ impl HttpTransport {
             .post(url)
             .header("content-type", "application/json")
             .header("X-Peerwork-Diagnostics", "authorization-v1");
+        let command = path == "/api/workspace/v1/commands";
+        if command {
+            request = request.header("Accept-Encoding", "deflate");
+        }
         if prefer_minimal {
             // A server ignoring the preference returns the full signed result.
             request = request.header("prefer", "return=minimal")
@@ -768,9 +766,11 @@ impl HttpTransport {
             _ = cancel.cancelled() => return Err(TransportError::SubmittedUncertain),
             result = send => result.map_err(|_| TransportError::SubmittedUncertain)?,
         };
-        let response = read_bounded(response, MAX_COMMAND_RESPONSE_BYTES, cancel)
-            .await
-            .map_err(|_| TransportError::SubmittedUncertain)?;
+        let response = if command {
+            read_negotiated_json(response, MAX_COMMAND_RESPONSE_BYTES, cancel).await
+        } else {
+            read_bounded(response, MAX_COMMAND_RESPONSE_BYTES, cancel).await
+        }.map_err(|_| TransportError::SubmittedUncertain)?;
         #[cfg(test)]
         if TEST_DROP_NEXT_SECURE_POST_RESPONSE.swap(false, std::sync::atomic::Ordering::SeqCst) {
             return Err(TransportError::SubmittedUncertain);
@@ -1456,6 +1456,39 @@ mod tests {
             Err(TransportError::ResponseTooLarge)
         ));
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn command_deflate_preserves_exact_json_and_uncertain_outcomes() {
+        let plain = br#"{"result": "signed bytes"}"#;
+        for broken in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}/", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                    assert!(request.len() < 8192);
+                }
+                assert!(String::from_utf8(request).unwrap().to_lowercase().contains("accept-encoding: deflate\r\n"));
+                let mut body = [0; 2];
+                socket.read_exact(&mut body).await.unwrap();
+                assert_eq!(&body, b"{}");
+                let mut bytes = miniz_oxide::deflate::compress_to_vec_zlib(plain, 3);
+                if broken { bytes.pop(); }
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nContent-Length: {}\r\n\r\n", bytes.len()).as_bytes()).await.unwrap();
+                socket.write_all(&bytes).await.unwrap();
+            });
+            let transport = HttpTransport::new(local_config(origin)).unwrap();
+            let result = transport.post_exact("/api/workspace/v1/commands", b"{}".to_vec(), &CancellationToken::new()).await;
+            if broken {
+                assert!(matches!(result, Err(TransportError::SubmittedUncertain)));
+            } else {
+                assert_eq!(result.unwrap().wire, plain);
+            }
+            server.await.unwrap();
+        }
     }
 
     #[tokio::test]

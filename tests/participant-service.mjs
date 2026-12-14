@@ -1,7 +1,7 @@
 // Synthetic real-HTTP participant acceptance fixture. Only test identities and
 // an isolated PostgreSQL schema are used; no user profile is opened.
 import {createRequire} from 'node:module';
-import {inflateSync} from 'node:zlib';
+import {inflateSync,deflateSync} from 'node:zlib';
 import {pathToFileURL} from 'node:url';
 import {join} from 'node:path';
 import {once} from 'node:events';
@@ -327,8 +327,18 @@ const handle=async (request,env)=>{
  const selectedControl=activeControl;
  const measured=queryObserver?await queryObserver.measure(()=>selectedControl.fetch(request,env)):null;
  let response=measured?measured.value:await selectedControl.fetch(request,env);
+ const readJson=async()=>{
+  const wire=Buffer.from(await response.clone().arrayBuffer());
+  return JSON.parse((response.headers.get('Content-Encoding')==='deflate'?inflateSync(wire):wire).toString());
+ };
+ const replaceSignedResult=result=>{
+  const headers=new Headers(response.headers);
+  headers.delete('content-length');
+  const bytes=Buffer.from(JSON.stringify(f.kernel.response(command,hash(commandJws),result)));
+  return new Response(headers.get('Content-Encoding')==='deflate'?deflateSync(bytes,{level:3}):bytes,{headers});
+ };
  if(shortGrant&&command?.action_id==='structure.communication.stream.get'&&response.ok){
-  const {result}=await response.json();
+  const {result}=await readJson();
   if(result.stream){
    const type=COMMUNICATION_STREAM_TYPE+'+jws';
    const claims=JSON.parse(Buffer.from(result.stream.token.split('.')[1],'base64url').toString('utf8'));
@@ -336,7 +346,7 @@ const handle=async (request,env)=>{
    result.stream.expires_at=claims.expires_at;
    result.stream.token=signTypedJws(claims,type,f.kernel.receiptKey);
   }
-  response=Response.json(f.kernel.response(command,hash(commandJws),result),{headers:response.headers});
+  response=replaceSignedResult(result);
  }
  if(path.endsWith('/discovery')&&response.ok&&!advertiseActionFeatures){
   const discovery=await response.json();
@@ -344,15 +354,11 @@ const handle=async (request,env)=>{
   return Response.json(discovery);
  }
  if(invalidActivityBounds&&command?.action_id==='structure.stats.read'&&response.ok){
-  const {result}=await response.json();
+  const {result}=await readJson();
   result.coverage.observed_submissions=4097;
-  return Response.json(f.kernel.response(command,hash(commandJws),result),{headers:response.headers});
+  return replaceSignedResult(result);
  }
  if(pulse&&response.ok)leaseReplies[response.headers.get('Preference-Applied')==='return=minimal'?'compact':'full']++;
- const readJson=async()=>{
-  const wire=Buffer.from(await response.clone().arrayBuffer());
-  return JSON.parse((response.headers.get('Content-Encoding')==='deflate'?inflateSync(wire):wire).toString());
- };
  if(captureDisclosure&&command?.action_id==='structure.conversation.messages.read'&&response.ok){const value=await readJson();lastDisclosure=value.result?.messages?.[0]??lastDisclosure;}
  if(wasDelayed)counts.delayed_completed++;
  if(command){
@@ -383,7 +389,7 @@ const handle=async (request,env)=>{
  if(timingOutput&&command){
   const elapsed=performance.now()-requestStarted;
   let errorCode=null;
-  try{const value=await response.clone().json();const code=value.result?.error?.code??value.error?.code??value.code;if(typeof code==='string'&&/^[A-Z][A-Z0-9_]{0,79}$/.test(code))errorCode=code;}catch{}
+  try{const value=await readJson();const code=value.result?.error?.code??value.error?.code??value.code;if(typeof code==='string'&&/^[A-Z][A-Z0-9_]{0,79}$/.test(code))errorCode=code;}catch{}
   if(timings.length<8192)timings.push({action:command.action_id,http_status:response.status,elapsed_ms:elapsed,error_code:errorCode,...(measured?{database:measured.metrics}:{})});
   else timingsTruncated=true;
  }
@@ -425,7 +431,7 @@ const handle=async (request,env)=>{
   },cancel(){closed=true;clearTimeout(timer);return reader.cancel().catch(()=>{});}}),{status:response.status,headers:response.headers});
  }
  if(command?.action_id===dropAction&&response.status===200){
-  const result=await response.clone().json();
+  const result=await readJson();
   if(result.result?.workspace_id&&!result.result.error){
    if(privateBaseline&&command.action_id==='structure.message.send'){
     cutoverReceipt={command_id:command.command_id,expires_at:command.expires_at,result:result.result};
