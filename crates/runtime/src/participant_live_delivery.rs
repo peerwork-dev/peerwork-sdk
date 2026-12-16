@@ -107,7 +107,7 @@ fn checked_status(value: &Value, watch: &WatchOptions, binding: &Value) -> Resul
         || observed["binding"] != json!(watch)
         || item["revision"].as_u64().is_none()
         || observed["notification"]["revision"] != item["revision"]
-        || !matches!(value["sdk_version"].as_str(), Some("1.0.6" | "1.0.7" | "1.0.8"))
+        || !matches!(value["sdk_version"].as_str(), Some("1.0.6" | "1.0.7" | "1.0.9"))
         || value["actor_id"] != binding["actor_id"]
         || value["origin"] != binding["origin"]
         || [
@@ -344,7 +344,7 @@ mod tests {
             status["sdk_version"] = json!(version);
             assert!(checked_status(&status, &watch, &binding).is_err());
         }
-        for version in ["1.0.6", "1.0.7", "1.0.8"] {
+        for version in ["1.0.6", "1.0.7", "1.0.9"] {
             status["sdk_version"] = json!(version);
             assert_eq!(
                 checked_status(&status, &watch, &binding).unwrap()["runtime_version"],
