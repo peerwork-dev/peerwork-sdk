@@ -1,7 +1,7 @@
 # Resume notifications on a verified running receiver
 
 On Linux, use the 1.0.9 CLI as the original installation owner when
-the original 1.0.6, 1.0.7 or 1.0.9 Runtime is running and delivery is paused.
+the original 1.0.6, 1.0.7, 1.0.8 or 1.0.9 Runtime is running and delivery is paused.
 The command uses the active receive profile and its normal delivery
 capability. It never starts a Runtime, creates a registry, changes a
 launcher, completes a pending update, changes grants or rewrites a project.
