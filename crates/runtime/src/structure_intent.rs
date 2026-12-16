@@ -797,7 +797,7 @@ impl KernelClient {
             .map_or((None,false),|(key,continuation)|(Some(key),continuation));
         let page=page_key.and_then(|key| self.transport.verified_record_page(key));
         let author_scope=page_key.filter(|_|peerwork_core::structure_execution::is_record_page_read(signed.proof().action_id())).and_then(|_|signed.proof().workspace_id())
-            .map(|workspace|sha256(format!("{receipt_key}:{}:{workspace}",signed.proof().actor_id()).as_bytes()));
+            .map(|workspace|crate::transport::record_scope(receipt_key,signed.proof().actor_id(),workspace));
         // Continuation keys include the signed cursor and its frontier. A known
         // page can use its exact validator without resending an author list.
         // A changed page still returns all proofs needed for verification.

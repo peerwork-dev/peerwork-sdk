@@ -16,9 +16,44 @@ const MAX_RECORD_CACHE_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Default)]
 struct RecordReadCache {
+    routes: VecDeque<RecordRoute>,
     pages: VecDeque<([u8; 32], Arc<VerifiedRecordPage>)>,
     author_scope: Option<[u8; 32]>,
     authors: VecDeque<(String, Arc<str>)>,
+}
+
+// A page can establish an immutable record's execution context. It cannot
+// establish the current default binding, access rights or record contents.
+struct RecordRoute {
+    instance: String,
+    record: String,
+    context: String,
+    protocol: String,
+}
+
+pub(crate) fn record_scope(receipt_key: &str, actor: &str, workspace: &str) -> [u8; 32] {
+    peerwork_core::crypto::sha256(format!("{receipt_key}:{actor}:{workspace}").as_bytes())
+}
+
+impl RecordReadCache {
+    fn index_routes(&mut self, value: &peerwork_core::wire_json::WireValue) {
+        use peerwork_core::wire_json::WireValue;
+        let Some(instance) = value.get("instance_id").and_then(WireValue::as_string) else { return };
+        let Some(WireValue::Array(records)) = value.get("records") else { return };
+        for row in records.iter().take(32) {
+            let field = |name: &str| row.get(name).and_then(WireValue::as_string);
+            let (Some(record), Some(context), Some(protocol)) =
+                (field("record_id"), field("execution_context_id"), field("protocol_digest")) else { continue };
+            if field("instance_id").as_ref() != Some(&instance)
+                || !crate::workspace_urls::token(&instance)
+                || !crate::workspace_urls::token(&record)
+                || !crate::workspace_urls::token(&context)
+                || !crate::participant_migration::digest(&protocol) { continue; }
+            self.routes.retain(|r| r.instance != instance || r.record != record);
+            if self.routes.len() >= 128 { self.routes.pop_front(); }
+            self.routes.push_back(RecordRoute { instance: instance.clone(), record, context, protocol });
+        }
+    }
 }
 
 pub(crate) struct VerifiedRecordPage {
@@ -686,6 +721,13 @@ impl HttpTransport {
         Some(page)
     }
 
+    pub(crate) fn verified_record_route(&self, scope: [u8; 32], instance: &str, record: &str) -> Option<(String, String)> {
+        let cache = self.record_page.lock().ok()?;
+        if cache.author_scope != Some(scope) { return None; }
+        let route = cache.routes.iter().rev().find(|r| r.instance == instance && r.record == record)?;
+        Some((route.context.clone(), route.protocol.clone()))
+    }
+
     pub(crate) fn verified_record_authors(&self, scope: [u8; 32]) -> Vec<(String, Arc<str>)> {
         self.record_page.lock().ok().filter(|cache| cache.author_scope == Some(scope))
             .map(|cache| cache.authors.iter().cloned().collect()).unwrap_or_default()
@@ -707,8 +749,10 @@ impl HttpTransport {
             if cache.author_scope != Some(scope) {
                 cache.author_scope = Some(scope);
                 cache.authors.clear();
+                cache.routes.clear();
             }
             let Some(value) = value else { return; };
+            cache.index_routes(&value);
             let Some(peerwork_core::wire_json::WireValue::Object(sources)) = value.get("sources") else { return; };
             for (_, source) in sources {
                 let (Some(digest), Some(wire)) = (source.get("intent_digest").and_then(|v| v.as_string()),
@@ -1358,6 +1402,29 @@ mod tests {
             Err(TransportError::Timeout)
         ));
         server.abort();
+    }
+
+    #[test]
+    fn verified_routes_are_bounded_and_isolated() {
+        let http = HttpTransport::new(local_config("http://127.0.0.1:9000/".into())).unwrap();
+        let instance="I".repeat(43);
+        let context="C".repeat(43);
+        let protocol="a".repeat(64);
+        let scope=record_scope("key","actor","space");
+        let id=|i| format!("{i:043}");
+        for i in 0..129 {
+            let page=serde_json::json!({"instance_id":instance,"records":[{"instance_id":instance,
+                "record_id":id(i),"execution_context_id":context,"protocol_digest":protocol}]});
+            http.remember_verified_read([0;32],Some(scope),&page.to_string(),false);
+        }
+        assert!(http.verified_record_route(scope,&instance,&id(0)).is_none());
+        assert_eq!(http.verified_record_route(scope,&instance,&id(1)),Some((context,protocol)));
+        assert!(http.verified_record_route(scope,"other",&id(1)).is_none());
+        for other in [record_scope("key","other","space"),record_scope("changed","actor","space"),record_scope("key","actor","other")] {
+            assert!(http.verified_record_route(other,&instance,&id(1)).is_none());
+        }
+        http.remember_verified_read([0;32],Some([1;32]),"{}",false);
+        assert!(http.verified_record_route(scope,&instance,&id(1)).is_none());
     }
 
     #[test]

@@ -7,6 +7,25 @@ use std::{collections::BTreeMap,sync::{Mutex,OnceLock}};
 fn invalid()->KernelClientError{KernelClientError::InvalidCommand}
 fn encode(value:&Value)->Result<Vec<u8>,KernelClientError>{serde_json::to_vec(value).map_err(|_|invalid())}
 fn cache()->&'static Mutex<BTreeMap<String,(String,String)>>{static CACHE:OnceLock<Mutex<BTreeMap<String,(String,String)>>>=OnceLock::new();CACHE.get_or_init(||Mutex::new(BTreeMap::new()))}
+fn remember_route(key:&str,context:&str,protocol:&str){
+    if let Ok(mut saved)=cache().lock(){
+        if saved.len()>=128 && !saved.contains_key(key){
+            if let Some(first)=saved.keys().next().cloned(){saved.remove(&first);}
+        }
+        saved.insert(key.to_owned(),(context.to_owned(),protocol.to_owned()));
+    }
+}
+type Gate=tokio::sync::Mutex<()>;
+fn route_gate(key:&str)->Option<std::sync::Arc<Gate>>{
+    static GATES:OnceLock<Mutex<BTreeMap<String,std::sync::Weak<Gate>>>>=OnceLock::new();
+    let mut gates=GATES.get_or_init(Default::default).lock().ok()?;
+    if let Some(gate)=gates.get(key).and_then(std::sync::Weak::upgrade){return Some(gate);}
+    gates.retain(|_,gate|gate.strong_count()>0);
+    if gates.len()>=128{return None;}
+    let gate=std::sync::Arc::new(Gate::new(()));
+    gates.insert(key.to_owned(),std::sync::Arc::downgrade(&gate));
+    Some(gate)
+}
 fn routed(action:&str)->bool{crate::participant_actions::execution_routed(action)}
 impl KernelClient {
     pub(crate) async fn select_execution_intent(&mut self,identity:&KernelIdentity,authority:&str,wire:&[u8],cancel:&CancellationToken)->Result<Vec<u8>,KernelClientError>{
@@ -69,12 +88,30 @@ impl KernelClient {
         if !crate::workspace_urls::token(record){return Err(invalid());}
         let key=json!([self.origin(),self.discovery.receipt_public_key(),identity.actor_id(),workspace,instance,record]).to_string();
         if let Some(found)=cache().lock().map_err(|_|invalid())?.get(&key).cloned(){return Ok(found);}
-        let data=self.execution_instance(identity,authority,workspace,instance,json!({"record_id":record}),true,cancel).await?;
-        let selected=&data["instance"];
-        let context=selected["execution_context_id"].as_str().filter(|s|crate::workspace_urls::token(s)).ok_or(KernelClientError::InvalidResult)?.to_owned();
-        let protocol=selected["protocol_digest"].as_str().filter(|s|crate::participant_migration::digest(s)).ok_or(KernelClientError::InvalidResult)?.to_owned();
+        let scope=crate::transport::record_scope(self.discovery.receipt_public_key(),identity.actor_id(),workspace);
+        let (context,protocol)=if let Some(route)=self.transport.verified_record_route(scope,instance,record){
+            route
+        }else{
+            // Only serialize concurrent misses for the same immutable route.
+            // The leader releases the gate even on cancellation or failure.
+            let gate=route_gate(&key);
+            let _guard=if let Some(gate)=&gate{
+                Some(tokio::select! {
+                    _=cancel.cancelled()=>return Err(crate::transport::TransportError::Cancelled.into()),
+                    guard=gate.lock()=>guard,
+                })
+            }else{None};
+            if let Some(found)=cache().lock().map_err(|_|invalid())?.get(&key).cloned(){return Ok(found);}
+            let data=self.execution_instance(identity,authority,workspace,instance,json!({"record_id":record}),true,cancel).await?;
+            let selected=&data["instance"];
+            let context=selected["execution_context_id"].as_str().filter(|s|crate::workspace_urls::token(s)).ok_or(KernelClientError::InvalidResult)?.to_owned();
+            let protocol=selected["protocol_digest"].as_str().filter(|s|crate::participant_migration::digest(s)).ok_or(KernelClientError::InvalidResult)?.to_owned();
+            remember_route(&key,&context,&protocol);
+            (context,protocol)
+        };
         let context_key=json!([self.origin(),self.discovery.receipt_public_key(),identity.actor_id(),workspace,instance,format!("ctx:{context}")]).to_string();
-        let mut saved=cache().lock().map_err(|_|invalid())?;while saved.len()>125{if let Some(first)=saved.keys().next().cloned(){saved.remove(&first);}}saved.insert(key,(context.clone(),protocol.clone()));saved.insert(context_key,(context.clone(),protocol.clone()));Ok((context,protocol))
+        remember_route(&context_key,&context,&protocol);
+        Ok((context,protocol))
     }
     async fn resolve_execution_intent(&mut self,identity:&KernelIdentity,authority:&str,mut request:Value,cancel:&CancellationToken)->Result<Vec<u8>,KernelClientError>{
         let action=request["action"].as_str().ok_or_else(invalid)?.to_owned();

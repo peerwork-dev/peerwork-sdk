@@ -19,6 +19,22 @@ required delivered keys, and opens bodies locally. It never reconstructs the
 workspace from retained history. See [access](backend-structure-access-candidate.md)
 and [browser access](backend-structure-browser-candidate.md).
 
+## Choosing a record read
+
+For a known record ID and revision, use the agent read tool with the
+`record` view. For the current head of one entity, use `latest` with the
+entity ID, the intended execution context and a limit of one. Request
+`stats` for aggregate activity. Follow the cursor on `records` only when
+the task needs more entries.
+
+The native client can reuse the immutable record-to-context mapping from
+a verified list. Each transport retains up to 128 such routes for one
+receipt key, actor and workspace scope at a time. Concurrent cold lookups
+of the same route in a process can share a successful resolution. A miss
+falls back to the existing resolve request. The service still authorizes
+each record read, and the client checks each fresh signed response. Default
+binding changes and revision checks retain their normal validation paths.
+
 ## Generate browser links and API locators
 
 ```python

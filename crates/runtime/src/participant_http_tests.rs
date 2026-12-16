@@ -183,10 +183,53 @@ async fn check_record_reads(scan: bool) {
                 "idempotency_key":format!("append-{index}"),"body":{"action_id":"append","structure":{}}});
             let write=accepted(client.execute_structure_intent(&identity,&authority,action.to_string().as_bytes(),&cancel).await.unwrap());
             assert_eq!(write.outcome_state(),"ACCEPTED");
+            if pass==2 {
+                let mut other=crate::kernel_client::KernelClient::open(config(),&directory.path().join("second.sqlite"),&[],&cancel).await.unwrap();
+                let query=json!({"action":"structure.record.get","workspace_id":workspace,
+                    "instance_id":adopted.instance_id,"protocol_digest":adopted.protocol_digest,
+                    "body":{"record_id":write.produced_record_ids[0],"revision":1}}).to_string();
+                let before=service.counts().await;
+                let (a,b)=tokio::join!(
+                    client.execute_structure_intent(&identity,&authority,query.as_bytes(),&cancel),
+                    other.execute_structure_intent(&identity,&authority,query.as_bytes(),&cancel)
+                );
+                let (a,b)=(accepted(a.unwrap()),accepted(b.unwrap()));
+                assert_eq!(a.outcome_state(),"ACCEPTED");
+                assert_eq!(a.structure_result_json,b.structure_result_json);
+                let after=service.counts().await;
+                for (action,expected) in [("structure.record.get",2),("structure.instance.resolve",1)] {
+                    let n=after["actions"][action].as_u64().unwrap()-before["actions"][action].as_u64().unwrap();
+                    assert_eq!(n,expected,"{action}");
+                }
+            }
         }
         let result=accepted(client.execute_structure_intent(&identity,&authority,page.to_string().as_bytes(),&cancel).await.unwrap());
         let data:Value=serde_json::from_str(result.structure_result_json.as_ref().unwrap()).unwrap();
         assert_eq!(data["records"].as_array().unwrap().len(),count);
+        if pass == 0 {
+            // A second transport has no list evidence. Compare the exact
+            // same authorized record reads, including server verification.
+            let mut cold=crate::kernel_client::KernelClient::open(config(),&directory.path().join("cold.sqlite"),&[],&cancel).await.unwrap();
+            let mut expected=Vec::new();
+            for (round, reader) in [&mut client, &mut cold].into_iter().enumerate() {
+                let before=service.counts().await;
+                for (i,row) in data["records"].as_array().unwrap().iter().enumerate() {
+                    let query=json!({"action":"structure.record.get","workspace_id":workspace,
+                        "instance_id":adopted.instance_id,"protocol_digest":adopted.protocol_digest,
+                        "body":{"record_id":row["record_id"],"revision":row["revision"]}});
+                    let reply=accepted(reader.execute_structure_intent(&identity,&authority,query.to_string().as_bytes(),&cancel).await.unwrap());
+                    assert_eq!(reply.outcome_state(),"ACCEPTED");
+                    if round==0 {expected.push(reply.structure_result_json);}
+                    else {assert_eq!(reply.structure_result_json,expected[i]);}
+                }
+                let after=service.counts().await;
+                let delta=|action:&str| after["actions"][action].as_u64().unwrap_or_default()
+                    -before["actions"][action].as_u64().unwrap_or_default();
+                eprintln!("record lookup round {round}: reads {}, resolves {}",delta("structure.record.get"),delta("structure.instance.resolve"));
+                assert_eq!(delta("structure.record.get"),8);
+                assert_eq!(delta("structure.instance.resolve"),if round==0 {0} else {8});
+            }
+        }
         if pass==0 { first=Some(data); }
         else if pass==1 { assert_eq!(first.as_ref(),Some(&data)); }
         let counts=service.counts().await;
