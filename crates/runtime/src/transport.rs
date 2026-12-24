@@ -683,6 +683,8 @@ impl HttpTransport {
         let page=peerwork_core::structure_execution::is_record_page_read(signed.proof().action_id());
         let conditional=page || peerwork_core::structure_execution::is_conditional_result_read(signed.proof().action_id());
         request=request.header("Accept-Encoding","deflate");
+        let echo=SignedEcho::of(signed.http_body());
+        if echo.is_some(){request=request.header("X-Peerwork-Elide-Echo","1");}
         if page {
             use peerwork_core::structure_execution::{RECORD_CONTENT_MEDIA_TYPE, RECORD_PAGE_VALIDATOR};
             let mut accept=match cached.map(|p|p.validator.as_str()) {
@@ -706,7 +708,8 @@ impl HttpTransport {
         }
         let send=self.measured_send(request.body(signed.http_body().to_vec()).send());
         let response=tokio::select!{_=cancel.cancelled()=>return Err(TransportError::Cancelled),result=send=>result.map_err(map_network_error)?};
-        let response=read_negotiated_json(response,MAX_COMMAND_RESPONSE_BYTES,cancel).await?;
+        let response=read_negotiated_json(response,MAX_COMMAND_RESPONSE_BYTES,cancel).await
+            .and_then(|value|SignedEcho::restore(echo.as_ref(),value))?;
         #[cfg(test)]
         if TEST_DROP_NEXT_SECURE_POST_RESPONSE.swap(false,std::sync::atomic::Ordering::SeqCst){return Err(TransportError::Network);}
         Ok(response)
@@ -799,6 +802,10 @@ impl HttpTransport {
         if command {
             request = request.header("Accept-Encoding", "deflate");
         }
+        let echo = if command { SignedEcho::of(&body) } else { None };
+        if echo.is_some() {
+            request = request.header("X-Peerwork-Elide-Echo", "1");
+        }
         if prefer_minimal {
             // A server ignoring the preference returns the full signed result.
             request = request.header("prefer", "return=minimal")
@@ -812,6 +819,7 @@ impl HttpTransport {
         };
         let response = if command {
             read_negotiated_json(response, MAX_COMMAND_RESPONSE_BYTES, cancel).await
+                .and_then(|value| SignedEcho::restore(echo.as_ref(), value))
         } else {
             read_bounded(response, MAX_COMMAND_RESPONSE_BYTES, cancel).await
         }.map_err(|_| TransportError::SubmittedUncertain)?;
@@ -1158,6 +1166,42 @@ fn map_network_error(error: reqwest::Error) -> TransportError {
 
 // Only discovery and record pages opt in. Keep the same independent limit on
 // transferred and decoded bytes. Signature checks consume the original JSON.
+/// The result of a write or mailbox control repeats the signed command it
+/// answers. The service may send a tag in its place. The tag is a digest of that command, so nothing written earlier
+/// can contain it. Restoring gives the exact original bytes before any parsing
+/// or verification, and a service that ignores the offer needs no restoring.
+struct SignedEcho {
+    signed: String,
+    tag: String,
+}
+
+impl SignedEcho {
+    fn of(body: &[u8]) -> Option<Self> {
+        #[derive(serde::Deserialize)]
+        struct Envelope { jws: String }
+        let signed = serde_json::from_slice::<Envelope>(body).ok()?.jws;
+        // Only text that JSON never escapes can be restored byte for byte.
+        if signed.is_empty() || !signed.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) {
+            return None;
+        }
+        let digest = peerwork_core::crypto::base64url(&peerwork_core::crypto::sha256(signed.as_bytes()));
+        Some(Self { tag: format!("~{}", &digest[..16]), signed })
+    }
+
+    fn restore(echo: Option<&Self>, mut response: ExactHttpResponse) -> Result<ExactHttpResponse, TransportError> {
+        let Some(echo) = echo else { return Ok(response); };
+        // Not text, or nothing elided: the ordinary reader judges it unchanged.
+        let Ok(text) = std::str::from_utf8(&response.wire) else { return Ok(response); };
+        let copies = text.matches(&echo.tag).count();
+        if copies == 0 { return Ok(response); }
+        if text.len().saturating_add(copies.saturating_mul(echo.signed.len())) > MAX_COMMAND_RESPONSE_BYTES {
+            return Err(TransportError::Network);
+        }
+        response.wire = text.replace(&echo.tag, &echo.signed).into_bytes();
+        Ok(response)
+    }
+}
+
 async fn read_negotiated_json(
     response: reqwest::Response,
     limit: usize,
@@ -1249,6 +1293,24 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn an_elided_command_is_restored_byte_for_byte_and_bounded() {
+        let reply = |wire: &str| ExactHttpResponse { status: reqwest::StatusCode::OK.into(), wire: wire.as_bytes().to_vec() };
+        let echo = SignedEcho::of(br#"{"jws":"aaa.bbb.ccc","detached_body":"x"}"#).unwrap();
+        // The service computes the same tag; see workspace-echo.test.js.
+        assert_eq!(echo.tag, "~zoh6juzga6MpwYi5");
+        let original = r#"{"result":{"author_intent":"aaa.bbb.ccc","copy":"aaa.bbb.ccc"}}"#;
+        let elided = original.replace("aaa.bbb.ccc", &echo.tag);
+        assert_eq!(SignedEcho::restore(Some(&echo), reply(&elided)).unwrap().wire, original.as_bytes());
+        // An older service sends the full text, and errors pass through.
+        assert_eq!(SignedEcho::restore(Some(&echo), reply(original)).unwrap().wire, original.as_bytes());
+        assert_eq!(SignedEcho::restore(None, reply(&elided)).unwrap().wire, elided.as_bytes());
+        let long = SignedEcho { signed: "a".repeat(200_000), tag: echo.tag.clone() };
+        assert!(SignedEcho::restore(Some(&long), reply(&echo.tag.repeat(1000))).is_err());
+        assert!(SignedEcho::of(br#"{"jws":"a\"b"}"#).is_none());
+        assert!(SignedEcho::of(b"not json").is_none());
+    }
 
     #[tokio::test]
     async fn send_phase_scope_excludes_interleaved_and_spawned_work_and_survives_cancellation(){

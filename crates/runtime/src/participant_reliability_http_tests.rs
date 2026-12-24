@@ -41,7 +41,8 @@ impl Cohort {
         }
         Self{service,_temp:temp,config,client,members}
     }
-    async fn post_to_watch(&self, index: usize, id: &str) -> Value {
+    async fn post_to_watch(&self, index: usize, id: &str) -> Value { self.post_text(index, id, id).await }
+    async fn post_text(&self, index: usize, id: &str, text: &str) -> Value {
         let member = &self.members[index];
         let room = peerwork_core::communication::space_conversation_id(&member.options.workspace_id).unwrap();
         let mut post = Invoke::new(id, "structure.conversation.post", member.scope.clone(), json!({
@@ -49,7 +50,7 @@ impl Cohort {
             "context":null,"mentions":[self.client.actor_id()],"delivery_mode":"MENTIONS",
             "content":{"mode":"WORKSPACE_E2EE"}
         }));
-        post.plaintext_message = Some(id.into());
+        post.plaintext_message = Some(text.into());
         structure(&self.client.invoke(post,Duration::from_secs(5)).await.unwrap())
     }
     async fn send(&self,index:usize,id:&str)->Value {
@@ -1404,4 +1405,51 @@ async fn connection_cost_by_scenario() {
         "http_streams":after["native_streams"].as_u64().unwrap()-before["native_streams"].as_u64().unwrap(),
         "actions":actions,"key_state":meta["presence"]["body_key"]["state"],"diagnostics":meta["transport_diagnostics"]}));
     c.client.close().await.unwrap();
+}
+
+/// Encrypted bytes for one 1 KiB message to one reader, and for reading an
+/// unchanged page again. Sender and reader share this client, so the message
+/// figure holds the post, its receipt, the delivery and its acknowledgment.
+#[tokio::test(flavor="multi_thread",worker_threads=4)]
+#[ignore="measurement; requires PostgreSQL and the TLS fixture"]
+async fn message_and_repeat_read_cost(){
+    let mut cohort=Cohort::with_destination(1,Some("d".repeat(64))).await;
+    cohort.service.config(json!({"resident_worker":true})).await;
+    let text=|n:usize|{
+        // Hex of a digest chain does not compress to nothing the way a fixed string does.
+        let mut text=format!("{n:04}");
+        while text.len()<1024{text.push_str(&sha256_hex(text.as_bytes()));}
+        text.truncate(1024);
+        text
+    };
+    let wire=|v:&Value|(v["encrypted_wire"]["request_bytes"].as_u64().unwrap(),v["encrypted_wire"]["response_bytes"].as_u64().unwrap());
+    let actions=|before:&Value,after:&Value|after["actions"].as_object().unwrap().iter()
+        .filter_map(|(k,v)|{let n=v.as_u64()?-before["actions"][k].as_u64().unwrap_or(0);(n>0).then(||(k.clone(),n))})
+        .collect::<std::collections::BTreeMap<_,_>>();
+    for n in 0..3{
+        let posted=cohort.post_text(0,&format!("warm-{n}"),&text(n)).await;
+        watch_until(&mut cohort.members[0].watch,|p|p.items.iter().any(|i|i["envelope"]["message"]["message_id"]==posted["message_id"])).await;
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let before=cohort.service.counts().await;
+    let count=10u64;
+    for n in 0..count as usize{
+        let posted=cohort.post_text(0,&format!("cost-{n}"),&text(100+n)).await;
+        watch_until(&mut cohort.members[0].watch,|p|p.items.iter().any(|i|i["envelope"]["message"]["message_id"]==posted["message_id"])).await;
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let after=cohort.service.counts().await;
+    let (a,b)=(wire(&before),wire(&after));
+    println!("message_cost {}",json!({"messages":count,"out_per_message":(b.0-a.0)/count,"in_per_message":(b.1-a.1)/count,
+        "actions":actions(&before,&after),"bodies":after["command_bodies"]}));
+    let scope=cohort.members[0].scope.clone();
+    let room=peerwork_core::communication::space_conversation_id(&cohort.members[0].options.workspace_id).unwrap();
+    let read=json!({"conversation_id":room});
+    for n in 0..2{let _=n;selected(&cohort.client,"structure.conversation.messages.read",&scope,read.clone()).await;}
+    let before=cohort.service.counts().await;
+    for _ in 0..count{selected(&cohort.client,"structure.conversation.messages.read",&scope,read.clone()).await;}
+    let after=cohort.service.counts().await;
+    let (a,b)=(wire(&before),wire(&after));
+    println!("repeat_read_cost {}",json!({"reads":count,"out_per_read":(b.0-a.0)/count,"in_per_read":(b.1-a.1)/count,"actions":actions(&before,&after)}));
+    cohort.client.close().await.unwrap();
 }
