@@ -68,6 +68,8 @@ let captureDisclosure=false,lastDisclosure=null;
 let reportQuotaBlocked=false;const reportQuotaLimits=new Map();
 let clockOffset=0;const ticker=setInterval(()=>{f.clock.now=Date.now()+clockOffset;},10);
 const compactReceiving=process.env.PEERWORK_TEST_COMPACT_RECEIVING==='1';
+const receiptDelayMs=Number(process.env.PEERWORK_FIXTURE_RECEIPT_DELAY_MS??0);
+if(!Number.isSafeInteger(receiptDelayMs)||receiptDelayMs<0||receiptDelayMs>10000)throw Error('invalid fixture receipt delay');
 const shortGrant=Number(process.env.PEERWORK_TEST_STREAM_GRANT_MS??0);
 if(!Number.isSafeInteger(shortGrant)||shortGrant!==0&&(shortGrant<5000||shortGrant>60000))throw Error('invalid test stream grant lifetime');
 const sockets=compactReceiving?new (require('ws').WebSocketServer)({noServer:true,maxPayload:8196,perMessageDeflate:false}):null;
@@ -83,7 +85,13 @@ sockets?.on('connection',ws=>{
  // Count lease extensions returned with a slot-zero renewal separately from
  // explicit probe requests. The receiver accepts only a bounded lease.
  const send=ws.send.bind(ws);
+ let receipts=0;
  ws.send=(data,...args)=>{
+  // Model a congested service: every fifth renewal receipt is late.
+  if(receiptDelayMs&&Buffer.isBuffer(data)&&(data[0]===8||(data[0]&0xf8)===0x90)&&++receipts%5===0){
+   setTimeout(()=>{if(ws.readyState===1)send(data,...args);},receiptDelayMs);
+   return;
+  }
   if(Buffer.isBuffer(data)&&data.length===10&&data[0]===0x90){
    const ttl=data.readUInt16BE(8)*2;
    if(ttl>=60000&&ttl<=90000)scopeTraffic.combined_probes++;

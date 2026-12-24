@@ -1353,3 +1353,46 @@ async fn measure_idle_tls(rotate: bool) {
     assert_eq!(meta["presence"]["body_key"]["state"], "READY");
     c.client.close().await.unwrap();
 }
+
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[ignore="requires isolated PostgreSQL, local TLS and a compact receiving socket"]
+async fn connection_cost_by_scenario() {
+    // One idle mailbox. The scenario only changes what the service or link does.
+    let scenario=std::env::var("PEERWORK_COST_SCENARIO").unwrap_or_else(|_|"idle".into());
+    let seconds=std::env::var("PEERWORK_COST_SECONDS").ok().map(|n|n.parse::<u64>().unwrap()).unwrap_or(180);
+    let c=Cohort::with_destination(1,Some("d".repeat(64))).await;
+    assert!(c.service.bootstrap["tls_root"].is_string());
+    if scenario=="missing_key" {
+        // The participant loses its only copy of the current key.
+        let identity=&c.config.identity_path;
+        let stem=identity.file_stem().unwrap().to_str().unwrap();
+        for entry in std::fs::read_dir(identity.parent().unwrap()).unwrap() {
+            let path=entry.unwrap().path();
+            let name=path.file_name().unwrap().to_str().unwrap();
+            if name.starts_with(stem)&&name.contains(".content-keys.sqlite") {std::fs::remove_file(path).unwrap();}
+        }
+    }
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let before=c.service.counts().await;
+    let start=std::time::Instant::now();
+    while start.elapsed()<Duration::from_secs(seconds) {
+        tokio::time::sleep(Duration::from_secs(45)).await;
+        if scenario=="drops" { c.service.config(json!({"close_connections":true})).await; }
+    }
+    let after=c.service.counts().await;
+    let elapsed=start.elapsed().as_secs_f64();
+    let delta=|kind:&str,field:&str|after[kind][field].as_u64().unwrap_or(0)-before[kind][field].as_u64().unwrap_or(0);
+    let wire=delta("encrypted_wire","request_bytes")+delta("encrypted_wire","response_bytes");
+    let meta=c.client.inbox_metadata(&c.members[0].options).await.unwrap();
+    let mut actions=serde_json::Map::new();
+    for (name,n) in after["actions"].as_object().unwrap() {
+        let n=n.as_u64().unwrap()-before["actions"][name].as_u64().unwrap_or(0);
+        if n>0 {actions.insert(name.clone(),json!(n));}
+    }
+    eprintln!("connection_cost {}",json!({"scenario":scenario,"seconds":elapsed.round(),
+        "bytes_per_second":(wire as f64/elapsed).round(),"mib_per_day":(wire as f64/elapsed*86400.0/1048576.0*10.0).round()/10.0,
+        "tls_opens":delta("encrypted_wire","connections"),"sockets_opened":delta("compact_wire","opened"),
+        "http_streams":after["native_streams"].as_u64().unwrap()-before["native_streams"].as_u64().unwrap(),
+        "actions":actions,"key_state":meta["presence"]["body_key"]["state"],"diagnostics":meta["transport_diagnostics"]}));
+    c.client.close().await.unwrap();
+}
