@@ -626,6 +626,11 @@ impl CompactRetry {
         self.failures > 0
     }
 
+    /// A fallback stream can outlive the backoff. Leave it once a retry is due.
+    fn leave_http(&self, now: Instant) -> bool {
+        self.retry_at.is_some_and(|retry_at| now >= retry_at)
+    }
+
     fn probe_due(&self, now: Instant) -> bool {
         self.retry_at.is_none_or(|retry_at| now >= retry_at)
     }
@@ -1807,6 +1812,11 @@ pub(crate) async fn run(
                 }
             }
         }
+        if stream_running && current.compact_receiving
+            && matches!(&active_stream, Some(ReceivingStream::HttpSse))
+            && compact_retry.leave_http(Instant::now()) {
+            if let Some(c) = &stream_cancel { c.cancel(); }
+        }
         if !stream_running && !selected.is_empty() && Instant::now() >= stream_retry {
             stream_generation = stream_generation.saturating_add(1);
             let generation = stream_generation;
@@ -1962,11 +1972,16 @@ async fn stream_grant(
     Ok(grant)
 }
 
+fn attach_retry_delay(attempts: u8) -> Duration {
+    Duration::from_secs((2u64 << attempts.saturating_sub(1).min(5)).min(60))
+}
+
 async fn reconcile_stream_scopes(
     access:&KernelAccess,session:&MailSession,channel:CompactChannel,
     mut updates:watch::Receiver<Vec<MailboxPins>>,cancel:KernelCancellationToken,
 ){
     let same=participant_compact_receiving::same_scope;
+    let mut attempts=0u8;
     loop{
         let desired=updates.borrow_and_update().clone();
         let active=channel.active_pins();
@@ -1986,10 +2001,15 @@ async fn reconcile_stream_scopes(
         let target=updates.borrow();
         let retry=active.len()!=target.len()||active.iter().any(|p|!target.iter().any(|q|same(p,q)));
         drop(target);
+        // Each retry costs a signed grant request. A new wanted set restarts it.
+        attempts=if retry{attempts.saturating_add(1)}else{0};
         tokio::select!{
             _=cancel.cancelled()=>return,
-            _=tokio::time::sleep(Duration::from_secs(2)),if retry=>{},
-            changed=updates.changed()=>if changed.is_err(){return;},
+            _=tokio::time::sleep(attach_retry_delay(attempts)),if retry=>{},
+            changed=updates.changed()=>{
+                if changed.is_err(){return;}
+                attempts=0;
+            },
         };
     }
 }
@@ -2301,6 +2321,12 @@ mod reliability_tests {
         }
     }
     #[test]
+    fn unattached_mailboxes_back_off_to_one_grant_request_a_minute() {
+        let delays = (1..=8).map(|n| attach_retry_delay(n).as_secs()).collect::<Vec<_>>();
+        assert_eq!(delays, [2,4,8,16,32,60,60,60]);
+        assert_eq!(attach_retry_delay(u8::MAX), Duration::from_secs(60));
+    }
+    #[test]
     fn missing_keys_back_off_until_the_head_changes() {
         let now = Instant::now();
         let mut slot = selected();
@@ -2451,12 +2477,14 @@ mod reliability_tests {
         assert!(!retry.http_allowed() && retry.code.is_none());
         assert_eq!(retry.exits["PEER_CLOSED"], 1);
         retry.failed("COMPACT_STREAM_FAILED", u16::MAX, now);
+        assert!(!retry.leave_http(now), "a first failure schedules no fallback retry");
         for expected_ms in [18_750, 37_500, 75_000, 150_000, 300_000, 300_000] {
             retry.failed("COMPACT_AUTH_TIMEOUT", u16::MAX, now);
             assert_eq!(retry.since, Some(now));
             let next = now + Duration::from_millis(expected_ms);
             assert!(!retry.probe_due(next - Duration::from_millis(1)));
             assert!(retry.probe_due(next));
+            assert!(!retry.leave_http(next - Duration::from_millis(1)) && retry.leave_http(next));
         }
         let mut other = CompactRetry::default();
         other.failed("COMPACT_AUTH_TIMEOUT", 0, now);

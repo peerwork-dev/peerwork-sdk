@@ -47,7 +47,7 @@ without replacing that socket.
 After one compact failure, the runtime reconnects on the socket path with a
 short, jittered delay. It uses signed HTTP and SSE after a second consecutive
 failure. Further compact retries use exponential backoff and per-identity
-jitter, checked at normal stream-grant rotation. Successfully renewing on
+jitter. The runtime leaves the fallback stream when a retry is due. Successfully renewing on
 compact clears the failure run.
 
 A plain transport drop keeps the mailbox lease for at most 15 seconds and
