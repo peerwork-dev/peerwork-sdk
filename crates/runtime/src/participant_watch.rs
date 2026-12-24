@@ -346,6 +346,8 @@ struct Slot {
     presence: crate::participant_presence::Presence,
     next_keys: Instant,
     full_keys_at: Option<Instant>,
+    key_misses: u8,
+    key_hint: Value,
     last_key_probe: Option<Instant>,
     report_retry: Instant,
     report_code: Option<String>,
@@ -393,20 +395,26 @@ impl Slot {
         self.lease_until = Some(self.lease_until.map_or(until, |prior| prior.max(until)));
     }
 
-    fn end_link(&mut self, normal_rotation: bool, now: Instant) {
+    fn end_link(&mut self, end: LinkEnd, now: Instant) {
         let verified = self.link_verified;
         self.link_verified = false;
         if !self.connection_lease { return; }
         self.connection_lease = false;
+        if end == LinkEnd::Dropped {
+            // The service keeps the mailbox lease when a socket drops. Reuse it
+            // for no longer than one ordinary pulse lease while reconnecting.
+            self.lease_until = self.lease_until.map(|until| until.min(now + Duration::from_secs(15)));
+        }
         // Probe grants stop at stream expiry. A separately confirmed mailbox
         // pulse can still cover the next signed grant request. Never carry
         // link verification or a socket extension into the new generation.
         let remaining = self.lease_until.map(|until| until.saturating_duration_since(now));
-        if normal_rotation && verified && !self.pulse_busy && self.pulse_failures == 0
+        if end != LinkEnd::Failed && verified && !self.pulse_busy && self.pulse_failures == 0
             && self.published_presence_version == Some(self.presence.version)
             && remaining.is_some_and(|d| d > Duration::from_secs(4) && d <= Duration::from_secs(15))
         {
-            self.next_control = self.presence.next_pulse(now + Duration::from_secs(1));
+            let delay = if end == LinkEnd::Dropped { RECONNECT_WINDOW } else { Duration::from_secs(1) };
+            self.next_control = self.presence.next_pulse(now + delay);
         } else {
             self.lease_until = None;
             self.next_control = now;
@@ -421,6 +429,24 @@ impl Slot {
             && self.last_key_probe != Some(self.next_keys)
             && self.next_keys > now && self.next_keys <= now + Duration::from_secs(4)
             && self.presence.keys_at.is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_millis(6750))
+    }
+    /// Schedule the next signed key read after one result. An absent key stays
+    /// absent until its owner delivers it, so repeated misses back off.
+    fn keys_result(&mut self, ready: bool, now: Instant) {
+        self.full_keys_at = ready.then_some(now);
+        self.key_misses = if ready { 0 } else { self.key_misses.saturating_add(1) };
+        self.next_keys = now + if ready { Duration::from_secs(10) } else { key_retry_delay(self.key_misses) };
+    }
+    /// Apply a key-head hint that does not confirm a current proof. A changed
+    /// head is read at once. An unchanged head re-attests the last negative
+    /// result without repeating its signed read.
+    fn unconfirmed_key_hint(&mut self, hint: &Value, started: Instant, now: Instant) {
+        if self.full_keys_at.is_some() || self.key_hint != *hint {
+            self.key_misses = 0;
+            self.next_keys = now;
+        } else if self.presence.keys_at.is_some() {
+            self.presence.keys_at = self.presence.keys_at.map(|at| at.max(started));
+        }
     }
     fn missing_keys(&mut self) {
         let mut data = self.presence.local()["body_key"].clone();
@@ -518,6 +544,10 @@ fn receiver_retry_delay(failures: u8, capacity: bool) -> Duration {
     })
 }
 
+fn key_retry_delay(misses: u8) -> Duration {
+    Duration::from_secs((2u64 << misses.saturating_sub(1).min(4)).min(30))
+}
+
 #[derive(Default)]
 struct StreamRetry {
     failures: u8,
@@ -539,21 +569,50 @@ impl StreamRetry {
     }
 }
 
+/// Why a receiving link ended. Only a rotation or a plain transport drop may
+/// reuse the bounded mailbox lease; every other ending revalidates it at once.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LinkEnd { Rotated, Dropped, Failed }
+
+// Time for one reconnect on the socket path before a signed pulse is due.
+const RECONNECT_WINDOW: Duration = Duration::from_secs(4);
+
+/// Transport endings carry no evidence about scopes, grants or keys.
+fn transport_drop(code: &str) -> bool {
+    code == "STREAM_DISCONNECTED" || code.starts_with("COMPACT_")
+}
+
+/// Spread reconnects of many clients after one service restart.
+fn reconnect_jitter(seed: u16) -> Duration {
+    Duration::from_millis(1500 * u64::from(seed) / u64::from(u16::MAX))
+}
+
 #[derive(Default)]
 struct CompactRetry {
     since: Option<Instant>,
     retry_at: Option<Instant>,
     failures: u8,
-    code: Option<&'static str>,
+    code: Option<String>,
 }
 impl CompactRetry {
-    fn failed(&mut self, code: &'static str, jitter_seed: u16, now: Instant) {
+    fn failed(&mut self, code: &str, jitter_seed: u16, now: Instant) {
         self.since.get_or_insert(now);
-        self.code = Some(code);
-        let base_ms = 15_000u64 << self.failures.min(4);
+        self.code = Some(code.into());
         self.failures = self.failures.saturating_add(1);
+        // The stream backoff already spaces the first reconnect.
+        if self.failures == 1 {
+            self.retry_at = None;
+            return;
+        }
+        let base_ms = 15_000u64 << (self.failures - 2).min(4);
         let jitter_ms = base_ms * u64::from(jitter_seed) / (4 * u64::from(u16::MAX));
         self.retry_at = Some(now + Duration::from_millis(base_ms + jitter_ms));
+    }
+
+    /// One failure is retried on the socket path. The HTTP stream is a
+    /// fallback only after a second consecutive failure.
+    fn http_allowed(&self) -> bool {
+        self.failures > 0
     }
 
     fn probe_due(&self, now: Instant) -> bool {
@@ -1234,10 +1293,11 @@ pub(crate) async fn run(
                                         // The key ID alone does not refresh its signed proof.
                                         s.next_keys=s.next_keys.min(verify_by);
                                     }else if !hint.is_null(){
-                                        s.next_keys=now;
-                                    }else{
+                                        s.unconfirmed_key_hint(hint,started,now);
+                                    }else if s.full_keys_at.is_some(){
                                         s.next_keys=s.next_keys.min(now+Duration::from_secs(10));
                                     }
+                                    if !hint.is_null(){s.key_hint=hint.clone();}
                                 }
                                 if remaining.is_zero(){s.fail(Failure::code("MAILBOX_LEASE_EXPIRED"));}else{
                                     let now=Instant::now();
@@ -1275,8 +1335,8 @@ pub(crate) async fn run(
                                 for s in slots.values_mut().filter(|s|s.binding.options.workspace_id==workspace){
                                     let ready=matches!(data["state"].as_str(),Some("READY"|"NOT_REQUIRED"));
                                     let now=Instant::now();
-                                    s.full_keys_at=ready.then_some(now);
-                                    let before=s.presence.version;s.presence.keys(data.clone());s.next_keys=now+Duration::from_secs(if ready{10}else{2});if before!=s.presence.version{s.next_control=now;}else{s.next_control=s.presence.next_pulse(s.next_control);}s.notify();
+                                    s.keys_result(ready,now);
+                                    let before=s.presence.version;s.presence.keys(data.clone());if before!=s.presence.version{s.next_control=now;}else{s.next_control=s.presence.next_pulse(s.next_control);}s.notify();
                                 }
                             },
                             Work::Report(key,id,version,value)=>if let Some(s)=slots.get_mut(&key){
@@ -1304,15 +1364,21 @@ pub(crate) async fn run(
                                     &&stream_cancel.as_ref().is_some_and(|c|!c.is_cancelled())
                                     &&matches!(active_stream,Some(ReceivingStream::Compact(_)));
                                 stream_running=false;active_generation=None;stream_cancel=None;scope_updates=None;stream_scopes.clear();
-                                if matches!(active_stream.take(),Some(ReceivingStream::Compact(_)))&&value.is_err(){
-                                    compact_retry.failed("COMPACT_STREAM_FAILED",jitter_seed,Instant::now());
+                                let was_compact=matches!(active_stream.take(),Some(ReceivingStream::Compact(_)));
+                                if let Err(e)=&value{
+                                    if was_compact{compact_retry.failed("COMPACT_STREAM_FAILED",jitter_seed,Instant::now());}
+                                    else if e.code.starts_with("COMPACT_"){compact_retry.failed(&e.code,jitter_seed,Instant::now());}
                                 }
+                                let dropped=value.as_ref().err().is_some_and(|e|e.retryable&&transport_drop(&e.code));
+                                let end=if rotation{LinkEnd::Rotated}else if was_compact&&dropped{LinkEnd::Dropped}else{LinkEnd::Failed};
                                 let code=value.as_ref().err().map(|e|e.code.clone());
                                 let fatal=value.as_ref().err().is_some_and(|e|!e.retryable);
                                 let now = Instant::now();
-                                stream_retry = now + stream_backoff.disconnected(now, value.as_ref().err());
-                                for s in slots.values_mut().filter(|s|!s.blocked&&s.receive_fault.is_none()){s.end_link(rotation,now);s.disconnects=s.disconnects.saturating_add(1);
-                                    if value.is_err(){s.full_keys_at=None;s.next_keys=Instant::now();}
+                                stream_retry = now + stream_backoff.disconnected(now, value.as_ref().err())
+                                    + if dropped {reconnect_jitter(jitter_seed)} else {Duration::ZERO};
+                                for s in slots.values_mut().filter(|s|!s.blocked&&s.receive_fault.is_none()){s.end_link(end,now);s.disconnects=s.disconnects.saturating_add(1);
+                                    // A transport drop leaves the original ten-second key deadline armed.
+                                    if value.is_err()&&!dropped{s.full_keys_at=None;s.next_keys=Instant::now();}
                                     if fatal{s.fail(Failure{no_effect:false,code:code.clone().unwrap_or_else(||"STREAM_VERIFICATION_FAILED".into()),retryable:false});}
                                     else{s.state("RECONNECTING",code.clone());
                                         // Revalidate each fenced mailbox independently after a
@@ -1739,12 +1805,13 @@ pub(crate) async fn run(
             let access = access.clone();
             let mut session = current.clone();
             session.compact_receiving &= compact_retry.probe_due(Instant::now());
+            let http_allowed = compact_retry.http_allowed();
             let identity = identity.clone();
             let frames = frames_tx.clone();
             let h = jobs.spawn_local(async move {
                 Work::Stream(
                     stream(
-                        &access, &session, &identity, selected, frames, generation, &stop, updates,
+                        &access, &session, &identity, selected, frames, generation, &stop, updates, http_allowed,
                     )
                     .await,
                 )
@@ -1795,6 +1862,8 @@ fn slot(binding: Binding) -> Slot {
         presence: Default::default(),
         next_keys: Instant::now(),
         full_keys_at: None,
+        key_misses: 0,
+        key_hint: Value::Null,
         last_key_probe: None,
         report_retry: Instant::now(),
         report_code: None,
@@ -1919,6 +1988,7 @@ async fn stream(
     generation: u64,
     cancel: &KernelCancellationToken,
     updates:watch::Receiver<Vec<MailboxPins>>,
+    http_allowed: bool,
 ) -> std::result::Result<(), Failure> {
     let actor=identity.actor_id();
     let grant=stream_grant(access,session,&mut pins,cancel).await?;
@@ -1947,6 +2017,8 @@ async fn stream(
         match participant_compact_receiving::connect(&session.transport,token,stream_id,identity,pins.clone(),connection.clone(),deadline,session.compact_batch_renewal,session.compact_scoped_subscriptions,session.compact_connection_lease).await {
             Ok(channel)=>(Some(channel),None),
             Err("CANCELLED")=>return Ok(()),
+            // The driver counts this failure and reconnects on the socket path.
+            Err(code) if !http_allowed=>return Err(Failure::code(code)),
             Err(code)=>(None,Some(code)),
         }
     } else {(None,None)};
@@ -2189,7 +2261,7 @@ mod reliability_tests {
         let next=now+Duration::from_secs(78);
         slot.confirm_connection_lease(next);
         assert_eq!(slot.lease_until,Some(next));
-        slot.end_link(false,now);
+        slot.end_link(LinkEnd::Failed,now);
         assert!(slot.lease_until.is_none());
         assert!(!slot.connection_lease);
     }
@@ -2207,11 +2279,60 @@ mod reliability_tests {
             slot.published_presence_version = (!changed).then_some(slot.presence.version);
             let until = now + Duration::from_secs(seconds);
             slot.lease_until = Some(until);
-            slot.end_link(normal,now);
+            slot.end_link(if normal {LinkEnd::Rotated} else {LinkEnd::Failed},now);
             assert!(!slot.link_verified && !slot.connection_lease);
             assert_eq!(slot.lease_until,keep.then_some(until));
             assert_eq!(slot.next_control,if keep {now+Duration::from_secs(1)} else {now});
         }
+    }
+    #[test]
+    fn missing_keys_back_off_until_the_head_changes() {
+        let now = Instant::now();
+        let mut slot = selected();
+        let head = json!({"key_id":"k","epoch":1,"usable":true});
+        slot.presence.keys_at = Some(now);
+        for seconds in [2,4,8,16,30,30] {
+            slot.keys_result(false,now);
+            assert_eq!(slot.next_keys,now+Duration::from_secs(seconds));
+        }
+        slot.key_hint = head.clone();
+        let later = now+Duration::from_secs(6);
+        slot.unconfirmed_key_hint(&head,later,later);
+        assert_eq!(slot.next_keys,now+Duration::from_secs(30),"an unchanged head adds no read");
+        assert_eq!(slot.presence.keys_at,Some(later),"the negative observation stays current");
+        slot.unconfirmed_key_hint(&json!({"key_id":"next","epoch":2,"usable":true}),later,later);
+        assert_eq!(slot.next_keys,later);
+        slot.keys_result(false,later);
+        assert_eq!(slot.next_keys,later+Duration::from_secs(2),"a new head restarts the backoff");
+        slot.keys_result(true,later);
+        assert_eq!(slot.next_keys,later+Duration::from_secs(10));
+        slot.key_hint = head.clone();
+        slot.unconfirmed_key_hint(&head,later,later);
+        assert_eq!(slot.next_keys,later,"a hint that contradicts a current proof is read at once");
+    }
+    #[test]
+    fn dropped_socket_reuses_at_most_one_pulse_lease_and_failures_reuse_none() {
+        let now = Instant::now();
+        for (verified, changed, seconds, kept) in [
+            (true,false,80,Some(15)), (true,false,9,Some(9)), (true,false,4,None),
+            (false,false,80,None), (true,true,80,None),
+        ] {
+            let mut slot = selected();
+            slot.link_verified = verified;
+            slot.connection_lease = true;
+            slot.published_presence_version = (!changed).then_some(slot.presence.version);
+            slot.lease_until = Some(now + Duration::from_secs(seconds));
+            slot.end_link(LinkEnd::Dropped,now);
+            assert!(!slot.link_verified && !slot.connection_lease);
+            assert_eq!(slot.lease_until,kept.map(|n|now+Duration::from_secs(n)));
+            assert_eq!(slot.next_control,if kept.is_some() {now+RECONNECT_WINDOW} else {now});
+        }
+        for code in ["STREAM_DISCONNECTED","COMPACT_UPGRADE_FAILED"] { assert!(transport_drop(code)); }
+        for code in ["STREAM_TRUNCATED","STREAM_GRANT_INVALID","STREAM_SCOPE_VERIFICATION_FAILED","MAILBOX_EPOCH_MISMATCH"] {
+            assert!(!transport_drop(code));
+        }
+        assert_eq!(reconnect_jitter(0),Duration::ZERO);
+        assert_eq!(reconnect_jitter(u16::MAX),Duration::from_millis(1500));
     }
     #[test]
     fn stable_verified_stream_clears_backoff_but_flapping_does_not() {
@@ -2307,7 +2428,9 @@ mod reliability_tests {
     fn compact_failures_back_off_across_grant_rotations() {
         let now = Instant::now();
         let mut retry = CompactRetry::default();
-        assert!(retry.probe_due(now));
+        assert!(retry.probe_due(now) && !retry.http_allowed());
+        retry.failed("COMPACT_STREAM_FAILED", u16::MAX, now);
+        assert!(retry.probe_due(now) && retry.http_allowed(), "the first failure retries the socket");
         for expected_ms in [18_750, 37_500, 75_000, 150_000, 300_000, 300_000] {
             retry.failed("COMPACT_AUTH_TIMEOUT", u16::MAX, now);
             assert_eq!(retry.since, Some(now));
@@ -2316,6 +2439,7 @@ mod reliability_tests {
             assert!(retry.probe_due(next));
         }
         let mut other = CompactRetry::default();
+        other.failed("COMPACT_AUTH_TIMEOUT", 0, now);
         other.failed("COMPACT_AUTH_TIMEOUT", 0, now);
         assert!(other.probe_due(now + Duration::from_secs(15)));
     }

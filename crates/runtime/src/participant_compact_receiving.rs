@@ -5,7 +5,7 @@ use ed25519_dalek::Signer;
 use futures_util::{SinkExt, StreamExt};
 use peerwork_core::{communication::{MailboxPins,MAX_FRAME_BYTES},crypto::{base64url,sha256}};
 use serde_json::{json, Value};
-use std::{collections::HashMap, sync::{Arc,Mutex}, time::Duration};
+use std::{collections::HashMap, sync::{Arc,Mutex,atomic::{AtomicU8,Ordering}}, time::Duration};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::WebSocketStream;
 use tungstenite::{protocol::{Role,WebSocketConfig}, Message};
@@ -36,7 +36,14 @@ const SHORT_RENEWAL: u8 = 0x80;
 const SHORT_RECEIPT: u8 = 0x90;
 // Leave scheduling margin before a 30-second idle cutoff.
 const IDLE_PROBE:Duration=Duration::from_secs(25);
-const PROBE_TIMEOUT:Duration=Duration::from_secs(10);
+// The longest probe interval plus one timeout still precedes local lease expiry,
+// so a single lost acknowledgment is retried before the mailbox looks offline.
+const PROBE_TIMEOUT:Duration=Duration::from_secs(15);
+// Propagation reserve subtracted from every lease the service reports.
+const LEASE_RESERVE:Duration=Duration::from_secs(10);
+// Leaves room for the signed fallback inside one pulse request budget.
+const RECEIPT_TIMEOUT:Duration=Duration::from_secs(3);
+const MAX_MISSED_RECEIPTS:u8=2;
 const MAX_PROBE_INTERVAL:Duration=Duration::from_secs(60);
 
 struct Keepalive{
@@ -110,6 +117,7 @@ pub(crate) struct CompactChannel {
     requests:mpsc::Sender<Request>,
     rotation:Option<([u8;32],mpsc::Sender<Rotation>)>,
     pulse_clock:Arc<Mutex<Option<VerifiedGrant>>>,
+    missed_receipts:Arc<AtomicU8>,
     connection:KernelCancellationToken,
 }
 
@@ -244,12 +252,19 @@ impl CompactChannel {
         self.requests.try_send(Request{wire,reply}).ok()?;
         match tokio::select! {
             _=cancel.cancelled()=>None,
-            result=tokio::time::timeout(Duration::from_millis(1250),rx)=>Some(result),
+            result=tokio::time::timeout(RECEIPT_TIMEOUT,rx)=>Some(result),
         } {
-            Some(Ok(Ok(lease)))=>lease,
+            Some(Ok(Ok(lease)))=>{
+                self.missed_receipts.store(0,Ordering::Relaxed);
+                lease
+            }
+            // A late receipt alone does not prove the socket is dead. Send one
+            // signed observation and let the next renewal or probe decide.
+            Some(Err(_)) if self.missed_receipts.fetch_add(1,Ordering::Relaxed)+1<MAX_MISSED_RECEIPTS=>None,
             Some(_)=>{
-                // A missing receipt is a transport failure. A received refusal
-                // instead requests a signed observation on the healthy socket.
+                // A closed driver or repeated missing receipts are a transport
+                // failure. A received refusal instead requests a signed
+                // observation on the healthy socket.
                 self.connection.cancel();
                 None
             }
@@ -543,7 +558,7 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
                         for (slot,ttl) in leases{
                             let Some(pin)=scopes.get(slot).and_then(Option::as_ref) else{continue;};
                             // Reserve propagation time; the service's fence is authoritative.
-                            let elapsed_budget=PROBE_TIMEOUT.as_millis() as u64;
+                            let elapsed_budget=LEASE_RESERVE.as_millis() as u64;
                             let budget=Duration::from_millis(ttl.saturating_sub(elapsed_budget));
                             if !budget.is_zero(){
                                 let until=(tokio::time::Instant::now()+budget).min(deadline);
@@ -565,10 +580,10 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
                             let Ok(scopes)=channel_scopes.lock() else{break;};
                             if let [Some(pin)]=scopes.as_slice(){
                                 // Match the normal probe's propagation reserve and expiry cap.
-                                let until=(now+(ttl-PROBE_TIMEOUT)).min(deadline);
+                                let until=(now+(ttl-LEASE_RESERVE)).min(deadline);
                                 if delivery.try_send(Input::Leases(vec![(pin.clone(),until.into_std())])).is_err(){break;}
                                 if probe.pending.is_none(){
-                                    probe.last_sent=probe.last_sent.max(now-PROBE_TIMEOUT);
+                                    probe.last_sent=probe.last_sent.max(now-LEASE_RESERVE);
                                 }
                             }
                         }
@@ -617,7 +632,7 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
             }
         }
     });
-    (CompactChannel{scopes,pulse_clock:Default::default(),rotation:rotation.map(|(challenge,_)|(challenge,rotate)),changes:scoped.then_some(changes),requests,connection},frames)
+    (CompactChannel{scopes,pulse_clock:Default::default(),missed_receipts:Default::default(),rotation:rotation.map(|(challenge,_)|(challenge,rotate)),changes:scoped.then_some(changes),requests,connection},frames)
 }
 
 
@@ -705,20 +720,20 @@ mod tests {
     }
 
     #[test]
-    fn idle_probe_retries_once_and_expires_twenty_seconds_after_sending(){
+    fn idle_probe_retries_once_and_expires_thirty_seconds_after_sending(){
         let now=tokio::time::Instant::now();
         let seconds=Duration::from_secs;
         let mut probe=Keepalive::new(now);
         assert_eq!(probe.probe(now).unwrap(),[PROBE,0,0,0,1]);
         probe.acknowledge(2,now+seconds(1));
-        assert_eq!(probe.due,now+seconds(10));
+        assert_eq!(probe.due,now+seconds(15));
         probe.acknowledge(1,now);
         assert_eq!(probe.due,now+seconds(25));
         assert!(probe.probe(now+seconds(25)).is_some());
-        assert_eq!(probe.due,now+seconds(35));
-        assert!(probe.probe(now+seconds(35)).is_some());
-        assert_eq!(probe.due,now+seconds(45));
-        assert!(probe.probe(now+seconds(45)).is_none());
+        assert_eq!(probe.due,now+seconds(40));
+        assert!(probe.probe(now+seconds(40)).is_some());
+        assert_eq!(probe.due,now+seconds(55));
+        assert!(probe.probe(now+seconds(55)).is_none());
     }
 
     #[test]
@@ -734,7 +749,9 @@ mod tests {
         assert_eq!(probe.due,now+seconds(60));
         probe.probe(now+seconds(60)).unwrap();
         probe.confirmed_traffic(now+seconds(61));
-        assert_eq!(probe.due,now+seconds(70));
+        assert_eq!(probe.due,now+seconds(75));
+        let local_expiry=Duration::from_millis(CONNECTION_LEASE_MS)-LEASE_RESERVE;
+        assert!(MAX_PROBE_INTERVAL+PROBE_TIMEOUT<local_expiry);
     }
 
     #[test]
@@ -850,7 +867,7 @@ mod tests {
         let (requests, mut rx) = mpsc::channel::<Request>(1);
         let connection = KernelCancellationToken::new();
         let cancel = KernelCancellationToken::new();
-        let channel = CompactChannel { pulse_clock:Default::default(),rotation:None, scopes: Arc::new(Mutex::new(Vec::new())), changes:None, requests, connection: connection.clone() };
+        let channel = CompactChannel { pulse_clock:Default::default(),missed_receipts:Default::default(),rotation:None, scopes: Arc::new(Mutex::new(Vec::new())), changes:None, requests, connection: connection.clone() };
         let body = json!({});
         let (answer, ()) = tokio::join!(
             channel.renew(0, 1, &body, [0; 16], &cancel),
@@ -864,6 +881,27 @@ mod tests {
             async { drop(rx.recv().await.unwrap()); }
         );
         assert!(answer.is_none());
+        assert!(connection.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn one_late_receipt_keeps_the_socket_and_a_second_consecutive_one_closes_it() {
+        let (requests, mut rx) = mpsc::channel::<Request>(4);
+        let connection = KernelCancellationToken::new();
+        let cancel = KernelCancellationToken::new();
+        let channel = CompactChannel { pulse_clock:Default::default(),missed_receipts:Default::default(),rotation:None, scopes: Arc::new(Mutex::new(Vec::new())), changes:None, requests, connection: connection.clone() };
+        let body = json!({});
+        let mut held = Vec::new();
+        assert!(channel.renew(0, 1, &body, [0; 16], &cancel).await.is_none());
+        held.push(rx.recv().await.unwrap());
+        assert!(!connection.is_cancelled());
+        // An answered renewal clears the earlier miss.
+        let _ = tokio::join!(channel.renew(0, 2, &body, [0; 16], &cancel),
+            async { rx.recv().await.unwrap().reply.send(None).unwrap(); });
+        assert!(channel.renew(0, 3, &body, [0; 16], &cancel).await.is_none());
+        held.push(rx.recv().await.unwrap());
+        assert!(!connection.is_cancelled());
+        assert!(channel.renew(0, 4, &body, [0; 16], &cancel).await.is_none());
         assert!(connection.is_cancelled());
     }
 }

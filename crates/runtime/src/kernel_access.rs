@@ -18,6 +18,10 @@ use tokio_util::sync::CancellationToken;
 use std::sync::{Arc,Mutex};
 use std::time::{Duration,Instant};
 
+/// Discovery changes only with a service release. An operation that finds an
+/// older copy revalidates it before use.
+const DISCOVERY_REFRESH:Duration=Duration::from_secs(300);
+
 #[derive(Default)]
 struct PersistentSession {
     refresh:tokio::sync::Mutex<()>,
@@ -364,7 +368,7 @@ impl KernelAccess {
         // Only expired/cold discovery participates in this single-flight.
         // Warm operations never wait for the background refresh owner.
         let _refresh=if let Some(session)=&self.session{
-            let stale=session.seed.lock().map_err(|_|KernelAccessError::Runtime)?.as_ref().is_none_or(|(_,at)|at.elapsed()>=Duration::from_secs(60));
+            let stale=session.seed.lock().map_err(|_|KernelAccessError::Runtime)?.as_ref().is_none_or(|(_,at)|at.elapsed()>=DISCOVERY_REFRESH);
             if stale{Some(session.refresh.lock().await)}else{None}
         }else{None};
         let cached=if let Some(session)=&self.session{
@@ -374,14 +378,14 @@ impl KernelAccess {
                 .map(|(seed,at)|(seed.clone(),at.elapsed()))
         }else{None};
         let mut client=match cached{
-            Some((seed,age)) if age<Duration::from_secs(60)=>KernelClient::from_session_seed(&seed,&self.journal_path)?,
+            Some((seed,age)) if age<DISCOVERY_REFRESH=>KernelClient::from_session_seed(&seed,&self.journal_path)?,
             Some((seed,_))=>KernelClient::refresh_session_seed(&seed,&self.journal_path,&self.required_features,cancel).await?,
             None=>KernelClient::open(self.transport_config(),&self.journal_path,&self.required_features,cancel).await?,
         };
         if let Some(session)=&self.session{
             let mut slot=session.seed.lock().map_err(|_|KernelAccessError::Runtime)?;
             // Warm reuse must not extend the discovery refresh interval.
-            if slot.as_ref().is_none_or(|(_,at)|at.elapsed()>=Duration::from_secs(60)){
+            if slot.as_ref().is_none_or(|(_,at)|at.elapsed()>=DISCOVERY_REFRESH){
                 *slot=Some((client.session_seed(),Instant::now()));
             }
         }
