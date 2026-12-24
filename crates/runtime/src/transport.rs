@@ -299,7 +299,7 @@ impl HttpTransport {
         if scoped { request=request.header("X-Peerwork-Compact-Subscriptions","1")
             .header("X-Peerwork-Delivery-Deflate","1"); }
         if scoped&&connection_lease { request=request.header("X-Peerwork-Connection-Lease","1"); }
-        if scoped && connection_lease && short { request=request.header("X-Peerwork-Short-Renewal","1").header("X-Peerwork-Signed-Rotation","1").header("X-Peerwork-Combined-Probe","1").header("X-Peerwork-Scope-Rotation","1"); }
+        if scoped && connection_lease && short { request=request.header("X-Peerwork-Short-Renewal","1").header("X-Peerwork-Signed-Rotation","1").header("X-Peerwork-Combined-Probe","1").header("X-Peerwork-Scope-Rotation","1").header("X-Peerwork-Held-Presence","1"); }
         let request=request.send();
         let deadline=tokio::time::Instant::now()+self.header_timeout;
         let response=tokio::time::timeout_at(deadline,self.measured_send(request))

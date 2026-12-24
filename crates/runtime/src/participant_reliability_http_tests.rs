@@ -1453,3 +1453,58 @@ async fn message_and_repeat_read_cost(){
     println!("repeat_read_cost {}",json!({"reads":count,"out_per_read":(b.0-a.0)/count,"in_per_read":(b.1-a.1)/count,"actions":actions(&before,&after)}));
     cohort.client.close().await.unwrap();
 }
+
+#[tokio::test(flavor="multi_thread",worker_threads=4)]
+#[ignore="requires PostgreSQL, the compact socket and WORKSPACE_HELD_PRESENCE_MS=30000"]
+async fn held_presence_stays_current_with_few_heartbeats_and_reports_a_lost_host_quickly(){
+    use crate::participant_inbox::{HostBinding,HostOperation};
+    assert_eq!(std::env::var("WORKSPACE_HELD_PRESENCE_MS").as_deref(),Ok("30000"));
+    let binding=HostBinding::new(json!({"host":"CODEX_APP_SERVER","conversation_id":"held","session_id":"held",
+        "endpoint":"unix:///synthetic/unused.sock"})).unwrap();
+    let c=Cohort::with_destination(1,Some(binding.digest.clone())).await;
+    let member=&c.members[0];
+    c.client.host_operation(&member.options,HostOperation::Attach(binding)).await.unwrap();
+    let observe=||async{
+        let delivery=json!({"state":"RUNNING","automatic_receiving":"VERIFIED"});
+        let active=json!({"mode":"LIVE","ready":true,"execution_state":"IDLE"});
+        c.client.host_operation(&member.options,HostOperation::Presence{
+            value:crate::delivery_health::host_presence(&active,&delivery),observed_at:Instant::now()}).await.unwrap();
+    };
+    let state=||async{selected(&c.client,"structure.members.read",&member.scope,
+        json!({"view":"COLLABORATION","actor_id":c.client.actor_id(),"limit":1})).await["members"][0]["receiving"]["state"].clone()};
+    let settle=Instant::now();
+    loop{
+        observe().await;
+        if state().await=="REALTIME"&&settle.elapsed()>Duration::from_secs(8){break;}
+        assert!(settle.elapsed()<Duration::from_secs(25),"never became reachable");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let renewals=||async{c.client.inbox_metadata(&member.options).await.unwrap()["transport_diagnostics"]["compact_renewals"].as_u64().unwrap()};
+    let (before,first)=(c.service.counts().await,renewals().await);
+    let idle=Instant::now();
+    while idle.elapsed()<Duration::from_secs(60){
+        observe().await;
+        assert_eq!(state().await,"REALTIME","after {:?}",idle.elapsed());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let (after,last)=(c.service.counts().await,renewals().await);
+    println!("held_minute renewals {} actions {}",last-first,after["actions"]);
+    assert!((3..=6).contains(&(last-first)),"{} renewals in a minute",last-first);
+    for action in ["structure.mailbox.pulse","structure.mailbox.get","structure.communication.stream.get"]{
+        assert_eq!(after["actions"][action],before["actions"][action],"{action}");
+    }
+    let lost=Instant::now();
+    while state().await!="UNCONFIRMED"{
+        assert!(lost.elapsed()<Duration::from_secs(16),"a lost host stayed reachable");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    println!("held_lost_host {:?}",lost.elapsed());
+    let back=Instant::now();
+    loop{
+        observe().await;
+        if state().await=="REALTIME"{break;}
+        assert!(back.elapsed()<Duration::from_secs(12),"a returning host was not reported");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    c.client.close().await.unwrap();
+}

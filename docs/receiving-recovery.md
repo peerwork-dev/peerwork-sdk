@@ -247,3 +247,18 @@ grant, or refuses and keeps the current one. After a refusal the runtime asks
 again at half the time left. If no grant arrives by the deadline, the socket
 reconnects as before. An older service still renews only an unchanged
 single-mailbox socket.
+
+## Held presence
+
+By default the service treats a host observation as current for 10 seconds and a
+key observation for 15, so an idle mailbox renews every six seconds. A service
+may instead offer held presence. An unchanged observation then stays current for
+a stated time while the socket lives, and the runtime repeats it at about two
+thirds of that time.
+
+- A changed observation, or a host that stops reporting for 10 seconds, is sent
+  at once.
+- The service sends a frame when the workspace key changes, at most about ten
+  seconds later. The next renewal then checks the new key as usual.
+- When the socket closes, both sides return to the 10 and 15 second clocks. Only
+  a silent network loss waits for the held time to end.

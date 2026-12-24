@@ -11,6 +11,8 @@ pub(crate) struct Presence {
     keys: Value,
     pub keys_at: Option<Instant>,
     pub keys_uploaded_at: Option<Instant>,
+    /// The service confirmed this exact key head and will report a change.
+    pub keys_held_until: Option<Instant>,
 }
 impl Default for Presence {
     fn default() -> Self {
@@ -22,6 +24,7 @@ impl Default for Presence {
             keys: json!({"state":"UNKNOWN","key_id":null,"epoch":null}),
             keys_at: None,
             keys_uploaded_at: None,
+            keys_held_until: None,
         }
     }
 }
@@ -62,10 +65,11 @@ impl Presence {
         Ok(())
     }
     pub fn keys(&mut self, value: Value) {
-        if self.keys != value || self.keys_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(15)) {
+        if self.keys != value || !self.keys_current() {
             self.version = self.version.saturating_add(1);
         }
         self.keys = value;
+        self.keys_held_until = None;
         self.keys_at = Some(Instant::now());
     }
     pub fn confirms_key_head(&self, hint: &Value) -> bool {
@@ -127,7 +131,14 @@ impl Presence {
         json!({"mode":self.host["mode"],"host_ready":self.host["ready"],"host_execution":self.host["execution_state"],"host_age_ms":Self::age(self.host_at),"key_state":self.keys["state"],"key_code":self.keys["code"],"key_id":self.keys["key_id"],"key_epoch":self.keys["epoch"],"key_age_ms":Self::age(self.keys_at),"ordered_ready":ordered_ready,"destination_digest":destination})
     }
     pub fn local(&self) -> Value {
-        json!({"host":self.host,"host_current":self.host_at.is_some_and(|t|t.elapsed()<Duration::from_secs(10)),"body_key":self.keys,"key_current":self.keys_at.is_some_and(|t|t.elapsed()<Duration::from_secs(15)),"model_response":"NOT_ATTESTED"})
+        json!({"host":self.host,"host_current":self.host_at.is_some_and(|t|t.elapsed()<Duration::from_secs(10)),"body_key":self.keys,"key_current":self.keys_current(),"model_response":"NOT_ATTESTED"})
+    }
+    pub fn keys_current(&self) -> bool {
+        self.keys_at.is_some_and(|at| at.elapsed() < Duration::from_secs(15))
+            || self.keys_held_until.is_some_and(|until| until > Instant::now())
+    }
+    pub fn host_current(&self) -> bool {
+        self.host_at.is_some_and(|at| at.elapsed() < Duration::from_secs(10))
     }
     pub fn current_host_ready(&self) -> bool {
         self.host["ready"] == true && self.host_at.is_some_and(|at| at.elapsed() < Duration::from_secs(10))

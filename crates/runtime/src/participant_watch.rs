@@ -324,6 +324,7 @@ struct Slot {
     catch_up: CatchUp,
     lease_until: Option<Instant>,
     connection_lease: bool,
+    hold: Hold,
     published_presence_version: Option<u64>,
     next_control: Instant,
     retry_at: Instant,
@@ -395,7 +396,34 @@ impl Slot {
         self.lease_until = Some(self.lease_until.map_or(until, |prior| prior.max(until)));
     }
 
+    /// A held renewal was accepted. The proof read moves behind the hold, unless
+    /// the service has just named a different key head.
+    fn confirm_hold(&mut self, until: Instant, now: Instant) {
+        self.hold.until = Some(until);
+        self.hold.renew_at = Some(now + until.saturating_duration_since(now) * 3 / 4);
+        self.hold.host = self.presence.host_current();
+        self.hold_keys(now);
+    }
+    fn hold_keys(&mut self, now: Instant) {
+        if self.hold.active(now) && self.full_keys_at.is_some() && self.next_keys > now {
+            self.presence.keys_held_until = self.hold.until;
+            self.next_keys = self.next_keys.max(self.hold.until.unwrap_or(now));
+        }
+    }
+
     fn end_link(&mut self, end: LinkEnd, now: Instant) {
+        if self.hold.until.is_some() { self.next_keys = self.next_keys.min(now + Duration::from_secs(10)); }
+        if end == LinkEnd::Dropped && self.hold.active(now) {
+            // The service also restarts both observation clocks at the drop.
+            self.presence.host_uploaded_at = self.presence.host_uploaded_at.map(|_| now);
+            self.presence.keys_uploaded_at = self.presence.keys_uploaded_at.map(|_| now);
+        }
+        self.hold = Hold::default();
+        // The service returns a dropped socket's key proof to its ordinary 15 s
+        // clock. Keep it here for as long, so a quick reconnect changes nothing.
+        self.presence.keys_held_until = self.presence.keys_held_until
+            .filter(|_| end == LinkEnd::Dropped)
+            .map(|until| until.min(now + Duration::from_secs(15)));
         let verified = self.link_verified;
         self.link_verified = false;
         if !self.connection_lease { return; }
@@ -443,6 +471,7 @@ impl Slot {
     fn unconfirmed_key_hint(&mut self, hint: &Value, started: Instant, now: Instant) {
         if self.full_keys_at.is_some() || self.key_hint != *hint {
             self.key_misses = 0;
+            self.presence.keys_held_until = None;
             self.next_keys = now;
         } else if self.presence.keys_at.is_some() {
             self.presence.keys_at = self.presence.keys_at.map(|at| at.max(started));
@@ -566,6 +595,23 @@ impl StreamRetry {
         let Some(error) = error else { return Duration::from_millis(50) };
         self.failures = self.failures.saturating_add(1);
         receiver_retry_delay(self.failures, error.capacity())
+    }
+}
+
+/// An unchanged observation the service keeps current while the socket lives.
+#[derive(Default)]
+struct Hold {
+    until: Option<Instant>,
+    /// When to repeat it. None while the socket does not offer it.
+    renew_at: Option<Instant>,
+    /// The held facts included a current host. Its loss must be reported.
+    host: bool,
+}
+
+impl Hold {
+    fn active(&self, now: Instant) -> bool { self.until.is_some_and(|until| until > now) }
+    fn due(&self, now: Instant, host_current: bool) -> bool {
+        self.renew_at.is_some_and(|at| at <= now) || self.active(now) && self.host && !host_current
     }
 }
 
@@ -853,6 +899,7 @@ enum Frame {
     Bootstrap(u64, Vec<MailboxPins>, oneshot::Sender<Result<()>>),
     Detached(u64, MailboxPins),
     ConnectionLeases(u64, Vec<(MailboxPins,Instant)>),
+    KeyHeadChanged(u64, MailboxPins),
     Transport(u64, ReceivingStream, Option<&'static str>, oneshot::Sender<()>),
     Data {
         generation: u64,
@@ -1149,6 +1196,13 @@ pub(crate) async fn run(
                     Frame::Transport(generation,transport,failure,selected)=>{
                         if active_generation==Some(generation){
                             if let Some(code)=failure{compact_retry.failed(code,jitter_seed,Instant::now());}
+                            // A new held socket takes over what the last one held.
+                            if let ReceivingStream::Compact(channel)=&transport {
+                                if channel.held(){for slot in slots.values_mut()
+                                    .filter(|s|s.enabled&&s.last_pulse_tag.is_some()&&s.binding.pins.as_ref().is_some_and(|pins|channel.slot(pins).is_some())){
+                                    slot.hold.renew_at=Some(Instant::now());
+                                }}
+                            }
                             active_stream=Some(transport);
                         }
                         let _=selected.send(());
@@ -1160,7 +1214,18 @@ pub(crate) async fn run(
                                 if let Some(slot)=slots.get_mut(&format!("{}:{}",pin.workspace_id,pin.mailbox_id))
                                     .filter(|s|s.enabled&&s.binding.pins.as_ref().is_some_and(|value|participant_compact_receiving::same_scope(value,&pin))){
                                     slot.confirm_connection_lease(until);
+                                    if matches!(&active_stream,Some(ReceivingStream::Compact(channel)) if channel.held()){slot.confirm_hold(until,Instant::now());}
                                 }
+                            }
+                        }
+                        continue;
+                    },
+                    Frame::KeyHeadChanged(generation,pin)=>{
+                        if active_generation==Some(generation){
+                            if let Some(slot)=slots.get_mut(&format!("{}:{}",pin.workspace_id,pin.mailbox_id)){
+                                // The renewal receipt names the new head, which then
+                                // decides whether a signed read is needed.
+                                if slot.hold.renew_at.is_some(){slot.hold.renew_at=Some(Instant::now());}
                             }
                         }
                         continue;
@@ -1172,6 +1237,8 @@ pub(crate) async fn run(
                                 slot.link_verified=false;
                                 slot.lease_until=None;
                                 slot.connection_lease=false;
+                                slot.hold=Hold::default();
+                                slot.presence.keys_held_until=None;
                                 slot.next_control=Instant::now();
                                 slot.state("RECONNECTING",Some("MAILBOX_SUBSCRIPTION_DETACHED".into()));
                             }
@@ -1315,6 +1382,19 @@ pub(crate) async fn run(
                                         s.next_keys=s.next_keys.min(now+Duration::from_secs(10));
                                     }
                                     if !hint.is_null(){s.key_hint=hint.clone();}
+                                    if matches!(&active_stream,Some(ReceivingStream::Compact(channel)) if channel.held()){
+                                        if compact_generation.is_some(){
+                                            // Its lease frame follows this receipt.
+                                            if s.hold.renew_at.is_some_and(|at|at<=now){s.hold.renew_at=Some(now+Duration::from_secs(5));}
+                                            s.hold_keys(now);
+                                        }else{
+                                            // A signed report replaces the held facts. Hold the new
+                                            // ones next, but slowly if the socket just declined them.
+                                            s.hold.until=None;
+                                            s.presence.keys_held_until=None;
+                                            s.hold.renew_at=Some(now+if fallback==Some("compact_renewal_failed"){Duration::from_secs(6)}else{Duration::from_millis(1100)});
+                                        }
+                                    }
                                 }
                                 if remaining.is_zero(){s.fail(Failure::code("MAILBOX_LEASE_EXPIRED"));}else{
                                     let now=Instant::now();
@@ -1530,7 +1610,15 @@ pub(crate) async fn run(
                 let key_probe = current.compact_batch_renewal
                     && s.key_probe_due(Instant::now())
                     && matches!(&active_stream, Some(ReceivingStream::Compact(channel)) if channel.slot(pins).is_some());
-                let due=if s.connection_lease{
+                let held=s.connection_lease&&s.hold.active(Instant::now());
+                // Before the first page the report would say not ready.
+                let hold_due=s.link_verified&&s.hold.due(Instant::now(),s.presence.host_current());
+                let key_probe=key_probe&&!held;
+                let due=if held{
+                    hold_due||s.published_presence_version!=Some(s.presence.version)
+                }else if hold_due{
+                    true
+                }else if s.connection_lease{
                     key_probe ||
                     s.published_presence_version!=Some(s.presence.version)
                         || s.presence.upload_due(Instant::now())
@@ -1867,6 +1955,7 @@ fn slot(binding: Binding) -> Slot {
         replies: ReplyWindow::default(),
         lease_until: None,
         connection_lease:false,
+        hold:Hold::default(),
         published_presence_version:None,
         next_control: Instant::now(),
         retry_at: Instant::now(),
@@ -2157,6 +2246,13 @@ async fn stream(
                 can_rotate=true;
                 rotate_retry=None;
                 attached.clear();
+                continue;
+            },
+            participant_compact_receiving::Input::KeyHeadChanged(pin)=>{
+                tokio::select!{
+                    _=cancel.cancelled()=>return Ok(()),
+                    sent=frames.send(Frame::KeyHeadChanged(generation,pin))=>sent.map_err(|_|Failure::code("INBOX_DRIVER_STOPPED"))?,
+                };
                 continue;
             },
             participant_compact_receiving::Input::GrantRefused(_)=>{
@@ -2499,6 +2595,36 @@ mod reliability_tests {
         assert_eq!(stream_remaining_ms(u64::MAX,1_000),300_000);
     }
 
+    #[test]
+    fn a_hold_is_renewed_early_and_ends_with_its_host_key_or_socket() {
+        let mut s=selected();
+        let now=Instant::now();
+        s.presence.host_observed(json!({"mode":"LIVE","ready":true,"execution_state":"IDLE"}),now).unwrap();
+        s.presence.keys(json!({"state":"READY","key_id":"K","epoch":1}));
+        s.keys_result(true,now);
+        s.connection_lease=true;
+        assert!(!s.hold.due(now,true));
+        s.confirm_hold(now+Duration::from_secs(80),now);
+        assert_eq!(s.next_keys,now+Duration::from_secs(80));
+        assert!(!s.hold.due(now+Duration::from_secs(59),true));
+        assert!(s.hold.due(now+Duration::from_secs(60),true));
+        assert!(s.hold.due(now+Duration::from_secs(1),false),"a lost host is reported at once");
+        s.presence.keys_at=Some(now-Duration::from_secs(16));
+        assert!(s.presence.keys_current());
+        // Another key head ends the key hold and is read immediately.
+        s.unconfirmed_key_hint(&json!({"key_id":"L"}),now,now);
+        assert!(!s.presence.keys_current());
+        s.hold_keys(now);
+        assert_eq!(s.next_keys,now);
+        s.keys_result(true,now);
+        s.confirm_hold(now+Duration::from_secs(80),now);
+        s.end_link(LinkEnd::Dropped,now);
+        assert!(!s.hold.active(now)&&s.hold.renew_at.is_none());
+        assert_eq!(s.presence.keys_held_until,Some(now+Duration::from_secs(15)));
+        s.end_link(LinkEnd::Failed,now);
+        assert_eq!(s.presence.keys_held_until,None);
+        assert!(s.next_keys<=now+Duration::from_secs(10));
+    }
     #[test]
     fn compact_failures_back_off_across_grant_rotations() {
         let now = Instant::now();
