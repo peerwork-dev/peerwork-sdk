@@ -262,3 +262,20 @@ thirds of that time.
   seconds later. The next renewal then checks the new key as usual.
 - When the socket closes, both sides return to the 10 and 15 second clocks. Only
   a silent network loss waits for the held time to end.
+
+## Commands on the receiving socket
+
+A service may offer to carry signed commands on the receiving socket. The
+runtime then sends a command and gets its reply there in a compact encoding. The
+service restores the exact request, runs it through its ordinary HTTP handler
+and returns the exact reply, so signatures, authorization, limits and stored
+bytes are the same.
+
+- A command that does not fit one 8 KB frame, or that repairs the socket itself
+  (a signed pulse or a new grant), uses HTTPS.
+- Each reply may reuse text from an earlier exchange with the same action and
+  workspace on the same socket. Deliveries never share text with each other.
+- A refused frame ran nothing, or repeats safely, and HTTPS carries the same
+  signed command. If the socket ends or stays silent after sending, a write is
+  uncertain exactly as with a lost HTTPS reply, a read is asked again, and later
+  commands use HTTPS until the next socket.

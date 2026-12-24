@@ -87,6 +87,7 @@ mod secure_recipient_state;
 mod secure_verified_read;
 pub use secure_verified_read::SecureJournalReadBudget;
 pub mod secure_state;
+mod socket_commands;
 pub mod transport;
 mod ts_migration;
 #[cfg(test)]

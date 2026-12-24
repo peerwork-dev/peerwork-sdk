@@ -254,6 +254,7 @@ pub struct HttpTransport {
     metrics:Arc<TransportMetrics>,
     context_cache:Arc<std::sync::Mutex<Option<(String,peerwork_core::structure_context::VerifiedStructureContext,Instant,Instant)>>>,
     record_page: Arc<std::sync::Mutex<RecordReadCache>>,
+    socket_commands: Arc<std::sync::Mutex<Option<crate::socket_commands::SocketCommands>>>,
     discovery_cache: Arc<std::sync::Mutex<Option<(String, Arc<[u8]>)>>>,
     mailbox_key_proof: Arc<std::sync::Mutex<Option<([u8; 32], serde_json::Value)>>>,
 
@@ -287,6 +288,27 @@ impl AuthorizationWindow{
     pub(crate) fn expires_at_ms(&self)->u64{self.expires}
 }
 impl HttpTransport {
+    /// Carry later signed commands on this receiving socket while it lives.
+    pub(crate) fn use_socket_commands(&self, commands: crate::socket_commands::SocketCommands) {
+        if let Ok(mut current) = self.socket_commands.lock() { *current = Some(commands); }
+    }
+    /// None means the command did not run and HTTPS should carry it.
+    async fn socket_exchange(&self, headers: &[(&'static str, String)], body: &[u8], lost: TransportError, cancelled: TransportError,
+        cancel: &CancellationToken) -> Option<Result<ExactHttpResponse, TransportError>> {
+        use crate::socket_commands::Exchange;
+        let commands = self.socket_commands.lock().ok()?.clone()?;
+        match commands.exchange(headers, body, self.header_timeout, cancel).await {
+            Exchange::NotRun => None,
+            Exchange::Cancelled => Some(Err(cancelled)),
+            Exchange::Reply(response) => Some(Ok(response)),
+            Exchange::Lost => {
+                // Do not send another command into a silent socket.
+                if let Ok(mut current) = self.socket_commands.lock() { *current = None; }
+                Some(Err(lost))
+            }
+        }
+    }
+
     pub(crate) async fn mailbox_socket(&self, token: &str, scoped: bool, connection_lease: bool, short: bool) -> Result<reqwest::Upgraded, TransportError> {
         if token.len()>8192||!token.is_ascii(){return Err(TransportError::InvalidTrust);}
         let url=self.endpoint("/api/workspace/v1/structure/communication/socket")?;
@@ -299,7 +321,7 @@ impl HttpTransport {
         if scoped { request=request.header("X-Peerwork-Compact-Subscriptions","1")
             .header("X-Peerwork-Delivery-Deflate","1"); }
         if scoped&&connection_lease { request=request.header("X-Peerwork-Connection-Lease","1"); }
-        if scoped && connection_lease && short { request=request.header("X-Peerwork-Short-Renewal","1").header("X-Peerwork-Signed-Rotation","1").header("X-Peerwork-Combined-Probe","1").header("X-Peerwork-Scope-Rotation","1").header("X-Peerwork-Held-Presence","1"); }
+        if scoped && connection_lease && short { request=request.header("X-Peerwork-Short-Renewal","1").header("X-Peerwork-Signed-Rotation","1").header("X-Peerwork-Combined-Probe","1").header("X-Peerwork-Scope-Rotation","1").header("X-Peerwork-Held-Presence","1").header("X-Peerwork-Socket-Commands","1"); }
         let request=request.send();
         let deadline=tokio::time::Instant::now()+self.header_timeout;
         let response=tokio::time::timeout_at(deadline,self.measured_send(request))
@@ -422,6 +444,7 @@ impl HttpTransport {
             metrics:Default::default(),
             context_cache:Default::default(),
             record_page:Default::default(),
+            socket_commands:Default::default(),
             discovery_cache:Default::default(),
             mailbox_key_proof:Default::default(),
             context_refresh: Default::default(),
@@ -676,9 +699,10 @@ impl HttpTransport {
             return Err(TransportError::InvalidOrigin);
         }
         let mut request=self.client.post(self.endpoint(signed.proof().path())?)
-            .header("content-type","application/json").header("X-Peerwork-Diagnostics","authorization-v1");
+            .header("content-type","application/json");
+        let mut headers=vec![("X-Peerwork-Diagnostics","authorization-v1".to_owned())];
         if prefer_minimal&&signed.proof().action_id()=="structure.instance.resolve" {
-            request=request.header("prefer","return=minimal");
+            headers.push(("prefer","return=minimal".to_owned()));
         }
         let page=peerwork_core::structure_execution::is_record_page_read(signed.proof().action_id());
         let conditional=page || peerwork_core::structure_execution::is_conditional_result_read(signed.proof().action_id());
@@ -696,7 +720,7 @@ impl HttpTransport {
                 accept.push_str(", application/json; pw-record-authors=");
                 accept.push_str(&inventory);
             }
-            request=request.header("accept", accept);
+            headers.push(("accept",accept));
         } else if let Some(saved)=cached.filter(|_|conditional) {
             let prefix=peerwork_core::structure_execution::RESULT_VALIDATOR;
             let mut accept=format!("{prefix}{}",saved.validator);
@@ -704,8 +728,16 @@ impl HttpTransport {
                 accept.push_str(", application/json; pw-history=");
                 accept.push_str(inventory);
             }
-            request=request.header("accept",accept);
+            headers.push(("accept",accept));
         }
+        if signed.proof().path()=="/api/workspace/v1/commands" {
+            // A read changes nothing, so a lost one is simply asked again.
+            if let Some(Ok(response))=self.socket_exchange(&headers,signed.http_body(),TransportError::Network,TransportError::Cancelled,cancel).await {
+                return Ok(response);
+            }
+            if cancel.is_cancelled(){return Err(TransportError::Cancelled);}
+        }
+        for (name,value) in headers{request=request.header(name,value);}
         let send=self.measured_send(request.body(signed.http_body().to_vec()).send());
         let response=tokio::select!{_=cancel.cancelled()=>return Err(TransportError::Cancelled),result=send=>result.map_err(map_network_error)?};
         let response=read_negotiated_json(response,MAX_COMMAND_RESPONSE_BYTES,cancel).await
@@ -796,8 +828,8 @@ impl HttpTransport {
         let mut request = self
             .client
             .post(url)
-            .header("content-type", "application/json")
-            .header("X-Peerwork-Diagnostics", "authorization-v1");
+            .header("content-type", "application/json");
+        let mut headers = vec![("X-Peerwork-Diagnostics", "authorization-v1".to_owned())];
         let command = path == "/api/workspace/v1/commands";
         if command {
             request = request.header("Accept-Encoding", "deflate");
@@ -808,10 +840,19 @@ impl HttpTransport {
         }
         if prefer_minimal {
             // A server ignoring the preference returns the full signed result.
-            request = request.header("prefer", "return=minimal")
-                .header("X-Peerwork-Key-Head", "epoch-v1")
-                .header("X-Peerwork-Key-Proof", "digest-v1");
+            headers.extend([("prefer", "return=minimal".to_owned()), ("X-Peerwork-Key-Head", "epoch-v1".to_owned()),
+                ("X-Peerwork-Key-Proof", "digest-v1".to_owned())]);
         }
+        if command {
+            if let Some(result) = self.socket_exchange(&headers, &body, TransportError::SubmittedUncertain, TransportError::SubmittedUncertain, cancel).await {
+                #[cfg(test)]
+                if TEST_DROP_NEXT_SECURE_POST_RESPONSE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    return Err(TransportError::SubmittedUncertain);
+                }
+                return result;
+            }
+        }
+        for (name, value) in headers { request = request.header(name, value); }
         let send = self.measured_send(request.body(body).send());
         let response = tokio::select! {
             _ = cancel.cancelled() => return Err(TransportError::SubmittedUncertain),

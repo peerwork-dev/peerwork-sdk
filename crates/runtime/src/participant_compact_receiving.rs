@@ -130,6 +130,7 @@ const ROTATED_ALL:u8=20;
 const ROTATION_REFUSED:u8=21;
 const KEY_HEAD_CHANGED:u8=22;
 const HELD_PRESENCE:u8=64;
+const SOCKET_COMMANDS:u8=128;
 
 fn scope_digest(pin:&MailboxPins)->Vec<u8>{
     sha256([pin.workspace_id.as_str(),&pin.mailbox_id,&pin.receiver_id,&pin.epoch.to_string(),
@@ -143,6 +144,7 @@ pub(crate) struct CompactChannel {
     requests:mpsc::Sender<Request>,
     rotation:Option<(RotationTerms,mpsc::Sender<Rotation>)>,
     held:bool,
+    commands:Option<mpsc::Sender<crate::socket_commands::Outgoing>>,
     pulse_clock:Arc<Mutex<Option<VerifiedGrant>>>,
     missed_receipts:Arc<AtomicU8>,
     ended:Arc<OnceLock<&'static str>>,
@@ -489,8 +491,11 @@ pub(crate) async fn connect(transport:&HttpTransport,token:&str,stream_id:&str,i
             reply.extend_from_slice(&identity.signing_key().sign(&proof).to_bytes());
             socket.send(Message::Binary(reply.into())).await.ok()?;
             let accepted=next_handshake_frame(&mut socket).await?;
+            let mut accepted=accepted.to_vec();
+            let commands=scoped&&connection_lease&&batched&&accepted.len()>1&&accepted[1]&SOCKET_COMMANDS!=0;
+            if commands{accepted[1]^=SOCKET_COMMANDS;}
             // Held presence adds its flag and how long an observation lasts.
-            let (accepted,held)=match accepted.as_ref(){
+            let (accepted,held)=match accepted.as_slice(){
                 [ACCEPTED,mode,lasts @ ..] if mode&HELD_PRESENCE!=0&&lasts.len()==4&&scoped&&connection_lease&&batched=>{
                     let lasts=u32::from_be_bytes(lasts.try_into().ok()?) as u64;
                     if !(20_000..=CONNECTION_LEASE_MS).contains(&lasts){return None;}
@@ -509,19 +514,22 @@ pub(crate) async fn connect(transport:&HttpTransport,token:&str,stream_id:&str,i
                     Some((true,true,true,Some(RotationTerms{challenge:challenge[1..].try_into().ok()?,combined:*mode==63,all_scopes:true}))),
                 _=>None,
             };
-            terms.map(|(scoped,lease,short,rotation)|(scoped,lease,short,rotation,held))
+            terms.map(|(scoped,lease,short,rotation)|(scoped,lease,short,rotation,held,commands))
         };
-        let (scoped,connection_lease,short,rotation,held)=tokio::time::timeout(Duration::from_secs(2),authenticate).await
+        let (scoped,connection_lease,short,rotation,held,commands)=tokio::time::timeout(Duration::from_secs(2),authenticate).await
             .map_err(|_|"COMPACT_AUTH_TIMEOUT")?.ok_or("COMPACT_AUTH_FAILED")?;
-        Ok::<_, &'static str>((socket,scoped,connection_lease,short,rotation,held))
+        Ok::<_, &'static str>((socket,scoped,connection_lease,short,rotation,held,commands))
     };
-    let (socket,scoped,connection_lease,short,rotation,held)=tokio::select! {
+    let (socket,scoped,connection_lease,short,rotation,held,commands)=tokio::select! {
         _=cancel.cancelled()=>return Err("CANCELLED"),
         _=tokio::time::sleep_until(deadline)=>return Err("COMPACT_GRANT_EXPIRED"),
         result=establish=>result?,
     };
     let (mut channel,input)=drive(socket,pins,cancel,deadline,batched,scoped,connection_lease,short,rotation);
     channel.held=held;
+    if let Some(out)=channel.commands.take().filter(|_|commands){
+        transport.use_socket_commands(crate::socket_commands::SocketCommands::new(out));
+    }
     Ok((channel,input))
 }
 
@@ -536,6 +544,7 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
     let combined=rotation.is_some_and(|terms|terms.combined);
     let (rotate,mut rotations)=mpsc::channel(1);
     let (changes,mut change_rx)=mpsc::channel(1);
+    let (commands,mut command_rx)=mpsc::channel::<crate::socket_commands::Outgoing>(4);
     let scopes=Arc::new(Mutex::new(pins.into_iter().map(Some).collect::<Vec<_>>()));
     let channel_scopes=scopes.clone();
     let connection=cancel.clone();
@@ -547,6 +556,8 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
         let mut heads=HashMap::new();
         let mut anchors=HashMap::new();
         let mut scope_pending=None;
+        let mut commands_open=true;
+        let mut command_replies=HashMap::<u32,oneshot::Sender<Bytes>>::new();
         let mut scope_id=0u32;
         let mut keepalive=connection_lease.then(||Keepalive::new(tokio::time::Instant::now()));
         let reason=loop{
@@ -596,6 +607,17 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
                     };
                     if sent.is_err(){break "SEND_FAILED";}
                 },
+                command=command_rx.recv(),if commands_open=>{
+                    let Some(command)=command else{commands_open=false;continue;};
+                    command_replies.retain(|_,reply|!reply.is_closed());
+                    command_replies.insert(command.id,command.reply);
+                    let sent=tokio::select!{
+                        _=cancel.cancelled()=>break "CANCELLED",
+                        _=tokio::time::sleep_until(deadline)=>break "GRANT_EXPIRED",
+                        result=socket.send(Message::Binary(command.wire.into()))=>result,
+                    };
+                    if sent.is_err(){break "SEND_FAILED";}
+                },
                 request=change_rx.recv(),if scoped&&scope_pending.is_none()=>{
                     let Some(request)=request else{break "DRIVER_CLOSED";};
                     let (wire,operation)=match request{
@@ -622,6 +644,14 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
                     },
                     Some(Ok(Message::Binary(data))) if rotation.is_some_and(|terms|terms.all_scopes)&&data.len()==2&&data[0]==ROTATION_REFUSED=>{
                         if delivery.try_send(Input::GrantRefused(data[1])).is_err(){break "INPUT_QUEUE_FULL";}
+                    },
+                    Some(Ok(Message::Binary(data))) if data.len()>5&&matches!(data[0],crate::socket_commands::REPLY|crate::socket_commands::REFUSED)=>{
+                        // An abandoned request has no reader left.
+                        if let Some(reply)=command_replies.remove(&u32::from_be_bytes(data[1..5].try_into().unwrap())){let _=reply.send(data);}
+                    },
+                    Some(Ok(Message::Binary(data))) if scoped&&data.first()==Some(&crate::socket_commands::PACKED_DELIVERY)=>{
+                        let Some(frame)=crate::socket_commands::delivery(&data) else{break "DELIVERY_ENCODING";};
+                        if delivery.try_send(Input::Data(frame.into())).is_err(){break "INPUT_QUEUE_FULL";}
                     },
                     Some(Ok(Message::Binary(data))) if scoped&&data.len()==2&&data[0]==KEY_HEAD_CHANGED=>{
                         let pin=channel_scopes.lock().ok().and_then(|scopes|scopes.get(data[1] as usize).cloned().flatten());
@@ -724,7 +754,7 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
         // Record the ending before the input channel closes. An earlier cause wins.
         let _=ended.set(reason);
     });
-    (CompactChannel{scopes,held:false,pulse_clock:Default::default(),missed_receipts:Default::default(),ended:exit,rotation:rotation.map(|terms|(terms,rotate)),changes:scoped.then_some(changes),requests,connection},frames)
+    (CompactChannel{scopes,held:false,commands:Some(commands),pulse_clock:Default::default(),missed_receipts:Default::default(),ended:exit,rotation:rotation.map(|terms|(terms,rotate)),changes:scoped.then_some(changes),requests,connection},frames)
 }
 
 
@@ -1011,7 +1041,7 @@ mod tests {
         let (requests, mut rx) = mpsc::channel::<Request>(1);
         let connection = KernelCancellationToken::new();
         let cancel = KernelCancellationToken::new();
-        let channel = CompactChannel { pulse_clock:Default::default(),missed_receipts:Default::default(),ended:Default::default(),rotation:None,held:false, scopes: Arc::new(Mutex::new(Vec::new())), changes:None, requests, connection: connection.clone() };
+        let channel = CompactChannel { pulse_clock:Default::default(),missed_receipts:Default::default(),ended:Default::default(),rotation:None,held:false,commands:None, scopes: Arc::new(Mutex::new(Vec::new())), changes:None, requests, connection: connection.clone() };
         let body = json!({});
         let (answer, ()) = tokio::join!(
             channel.renew(0, 1, &body, [0; 16], &cancel),
@@ -1033,7 +1063,7 @@ mod tests {
         let (requests, mut rx) = mpsc::channel::<Request>(4);
         let connection = KernelCancellationToken::new();
         let cancel = KernelCancellationToken::new();
-        let channel = CompactChannel { pulse_clock:Default::default(),missed_receipts:Default::default(),ended:Default::default(),rotation:None,held:false, scopes: Arc::new(Mutex::new(Vec::new())), changes:None, requests, connection: connection.clone() };
+        let channel = CompactChannel { pulse_clock:Default::default(),missed_receipts:Default::default(),ended:Default::default(),rotation:None,held:false,commands:None, scopes: Arc::new(Mutex::new(Vec::new())), changes:None, requests, connection: connection.clone() };
         let body = json!({});
         let mut held = Vec::new();
         assert!(channel.renew(0, 1, &body, [0; 16], &cancel).await.is_none());
