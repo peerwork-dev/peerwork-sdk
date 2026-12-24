@@ -593,8 +593,19 @@ struct CompactRetry {
     retry_at: Option<Instant>,
     failures: u8,
     code: Option<String>,
+    exits: std::collections::BTreeMap<&'static str, u64>,
 }
 impl CompactRetry {
+    /// A confirmed renewal clears the failure run, not its history.
+    fn recovered(&mut self) {
+        *self = Self { exits: std::mem::take(&mut self.exits), ..Self::default() };
+    }
+
+    fn exited(&mut self, reason: &'static str) {
+        let count = self.exits.entry(reason).or_default();
+        *count = count.saturating_add(1);
+    }
+
     fn failed(&mut self, code: &str, jitter_seed: u16, now: Instant) {
         self.since.get_or_insert(now);
         self.code = Some(code.into());
@@ -628,6 +639,7 @@ impl CompactRetry {
                 None=>"NONE",
             },
             "compact_failure":self.code,
+            "socket_exits_by_reason":self.exits,
             "disconnects":slot.disconnects,
             "last_reconnect":slot.catch_up.report(),
             "fallback_elapsed_ms":self.since.map(|at|now.duration_since(at).as_millis()),
@@ -1273,7 +1285,7 @@ pub(crate) async fn run(
                                 if !remaining.is_zero() {
                                     if let Some(generation)=compact_generation {
                                         s.compact_renewals=s.compact_renewals.saturating_add(1);
-                                        if active_generation==Some(generation){compact_retry=CompactRetry::default();}
+                                        if active_generation==Some(generation){compact_retry.recovered();}
                                     } else {s.signed_renewals=s.signed_renewals.saturating_add(1);}
                                     s.last_pulse_tag=Some(tag);
                                     let now=Instant::now();
@@ -1364,7 +1376,10 @@ pub(crate) async fn run(
                                     &&stream_cancel.as_ref().is_some_and(|c|!c.is_cancelled())
                                     &&matches!(active_stream,Some(ReceivingStream::Compact(_)));
                                 stream_running=false;active_generation=None;stream_cancel=None;scope_updates=None;stream_scopes.clear();
-                                let was_compact=matches!(active_stream.take(),Some(ReceivingStream::Compact(_)));
+                                let was_compact=match active_stream.take(){
+                                    Some(ReceivingStream::Compact(channel))=>{compact_retry.exited(channel.exit_reason().unwrap_or("STREAM_ENDED"));true},
+                                    _=>false,
+                                };
                                 if let Err(e)=&value{
                                     if was_compact{compact_retry.failed("COMPACT_STREAM_FAILED",jitter_seed,Instant::now());}
                                     else if e.code.starts_with("COMPACT_"){compact_retry.failed(&e.code,jitter_seed,Instant::now());}
@@ -2431,6 +2446,11 @@ mod reliability_tests {
         assert!(retry.probe_due(now) && !retry.http_allowed());
         retry.failed("COMPACT_STREAM_FAILED", u16::MAX, now);
         assert!(retry.probe_due(now) && retry.http_allowed(), "the first failure retries the socket");
+        retry.exited("PEER_CLOSED");
+        retry.recovered();
+        assert!(!retry.http_allowed() && retry.code.is_none());
+        assert_eq!(retry.exits["PEER_CLOSED"], 1);
+        retry.failed("COMPACT_STREAM_FAILED", u16::MAX, now);
         for expected_ms in [18_750, 37_500, 75_000, 150_000, 300_000, 300_000] {
             retry.failed("COMPACT_AUTH_TIMEOUT", u16::MAX, now);
             assert_eq!(retry.since, Some(now));

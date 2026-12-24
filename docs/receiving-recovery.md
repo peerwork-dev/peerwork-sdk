@@ -44,15 +44,26 @@ and expiring host or key observations can require an earlier signed renewal.
 On a working compact socket, a signed observation can refresh mailbox state
 without replacing that socket.
 
-After a compact failure, retries use exponential backoff and per-identity
-jitter. The runtime checks at normal stream-grant rotation so it can keep
-reading the fallback stream while the compact retry is deferred. Successfully
-renewing on compact resets the backoff.
+After one compact failure, the runtime reconnects on the socket path with a
+short, jittered delay. It uses signed HTTP and SSE after a second consecutive
+failure. Further compact retries use exponential backoff and per-identity
+jitter, checked at normal stream-grant rotation. Successfully renewing on
+compact clears the failure run.
+
+A plain transport drop keeps the mailbox lease for at most 15 seconds and
+leaves the original signed key read deadline in place. A verification or scope
+failure revalidates both at once. One late renewal receipt sends a signed
+observation and keeps the socket. A second consecutive one closes it.
+
+Signed reads for a key that has not been delivered back off from 2 to 30
+seconds. A changed key head or a new message is checked immediately.
 
 `peerwork_delivery` status reports
 `observations[].receiver.transport_diagnostics`. It shows the selected
 mailbox path, last compact failure, elapsed fallback time, remaining probe
 backoff and successful renewal counts since the receiver was loaded.
+The socket_exits_by_reason field counts every socket ending by cause, such as
+PEER_CLOSED, RECEIPT_MISSED, PROBE_UNANSWERED or INPUT_QUEUE_FULL.
 The last_reconnect field records the last interruption in this runtime.
 CAUGHT_UP covers only signed pages committed through the mailbox frontier.
 A null value means no interruption has been tracked. Check mailbox capacity

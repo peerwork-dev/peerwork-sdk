@@ -5,7 +5,7 @@ use ed25519_dalek::Signer;
 use futures_util::{SinkExt, StreamExt};
 use peerwork_core::{communication::{MailboxPins,MAX_FRAME_BYTES},crypto::{base64url,sha256}};
 use serde_json::{json, Value};
-use std::{collections::HashMap, sync::{Arc,Mutex,atomic::{AtomicU8,Ordering}}, time::Duration};
+use std::{collections::HashMap, sync::{Arc,Mutex,OnceLock,atomic::{AtomicU8,Ordering}}, time::Duration};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::WebSocketStream;
 use tungstenite::{protocol::{Role,WebSocketConfig}, Message};
@@ -118,6 +118,7 @@ pub(crate) struct CompactChannel {
     rotation:Option<([u8;32],mpsc::Sender<Rotation>)>,
     pulse_clock:Arc<Mutex<Option<VerifiedGrant>>>,
     missed_receipts:Arc<AtomicU8>,
+    ended:Arc<OnceLock<&'static str>>,
     connection:KernelCancellationToken,
 }
 
@@ -176,6 +177,8 @@ impl PendingGrant {
 }
 
 impl CompactChannel {
+    /// Why the socket loop ended, once it has.
+    pub(crate) fn exit_reason(&self)->Option<&'static str>{self.ended.get().copied()}
     pub(crate) fn supports_rotation(&self)->bool {self.rotation.is_some()}
     pub(crate) fn rotate(&self,token:&str,identity:&KernelIdentity,pin:&MailboxPins,expires:u64)->Option<PendingGrant>{
         let (challenge,tx)=self.rotation.as_ref()?;
@@ -234,7 +237,11 @@ impl CompactChannel {
             _=self.connection.cancelled()=>false,
             result=tokio::time::timeout(Duration::from_secs(4),response)=>match result{
                 Ok(Ok(accepted))=>accepted,
-                _=>{self.connection.cancel();false}
+                _=>{
+                    let _=self.ended.set("SCOPE_CHANGE_TIMEOUT");
+                    self.connection.cancel();
+                    false
+                }
             },
         }
     }
@@ -265,6 +272,7 @@ impl CompactChannel {
                 // A closed driver or repeated missing receipts are a transport
                 // failure. A received refusal instead requests a signed
                 // observation on the healthy socket.
+                let _=self.ended.set("RECEIPT_MISSED");
                 self.connection.cancel();
                 None
             }
@@ -460,6 +468,8 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
     let scopes=Arc::new(Mutex::new(pins.into_iter().map(Some).collect::<Vec<_>>()));
     let channel_scopes=scopes.clone();
     let connection=cancel.clone();
+    let ended=Arc::new(OnceLock::new());
+    let exit=ended.clone();
     let pins_count=scopes.lock().unwrap().len();
     tokio::task::spawn_local(async move{
         let mut pending=HashMap::<u8,PendingReceipt>::new();
@@ -468,30 +478,30 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
         let mut scope_pending=None;
         let mut scope_id=0u32;
         let mut keepalive=connection_lease.then(||Keepalive::new(tokio::time::Instant::now()));
-        loop{
+        let reason=loop{
             let probe_due=keepalive.as_ref().map_or(deadline,|probe|probe.due);
             tokio::select!{
-                _=cancel.cancelled()=>break,
-                _=tokio::time::sleep_until(deadline)=>break,
+                _=cancel.cancelled()=>break "CANCELLED",
+                _=tokio::time::sleep_until(deadline)=>break "GRANT_EXPIRED",
                 _=tokio::time::sleep_until(probe_due),if connection_lease=>{
-                    let Some(wire)=keepalive.as_mut().and_then(|probe|probe.probe(tokio::time::Instant::now())) else{break;};
+                    let Some(wire)=keepalive.as_mut().and_then(|probe|probe.probe(tokio::time::Instant::now())) else{break "PROBE_UNANSWERED";};
                     let sent=tokio::select!{
-                        _=cancel.cancelled()=>break,
+                        _=cancel.cancelled()=>break "CANCELLED",
                         result=tokio::time::timeout(PROBE_TIMEOUT,socket.send(Message::Binary(wire.to_vec().into())))=>result,
                     };
-                    if !matches!(sent,Ok(Ok(()))){break;}
+                    if !matches!(sent,Ok(Ok(()))){break "SEND_FAILED";}
                 },
                 request=rotations.recv(),if rotation.is_some()=>{
                     match request {
                         Some(Rotation::Request(wire))=>{
-                            if !matches!(tokio::time::timeout_at(deadline,socket.send(Message::Binary(wire.into()))).await,Ok(Ok(()))){break;}
+                            if !matches!(tokio::time::timeout_at(deadline,socket.send(Message::Binary(wire.into()))).await,Ok(Ok(()))){break "SEND_FAILED";}
                         }
                         Some(Rotation::Verified(until)) if tokio::time::Instant::now()<deadline=>deadline=until,
-                        _=>break,
+                        _=>break "ROTATION_CLOSED",
                     }
                 },
                 request=rx.recv()=>{
-                    let Some(request)=request else{break;};
+                    let Some(request)=request else{break "DRIVER_CLOSED";};
                     let Some(first)=take_request(request,&mut pending) else{continue;};
                     let wire=if batched{
                         let mut frame=vec![RENEW_BATCH,1];
@@ -509,14 +519,14 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
                         if short {encode_short_batch(frame,&mut anchors,&heads)} else {frame}
                     }else{first};
                     let sent=tokio::select!{
-                        _=cancel.cancelled()=>break,
-                        _=tokio::time::sleep_until(deadline)=>break,
+                        _=cancel.cancelled()=>break "CANCELLED",
+                        _=tokio::time::sleep_until(deadline)=>break "GRANT_EXPIRED",
                         result=socket.send(Message::Binary(wire.into()))=>result,
                     };
-                    if sent.is_err(){break;}
+                    if sent.is_err(){break "SEND_FAILED";}
                 },
                 request=change_rx.recv(),if scoped&&scope_pending.is_none()=>{
-                    let Some(request)=request else{break;};
+                    let Some(request)=request else{break "DRIVER_CLOSED";};
                     let (wire,operation)=match request{
                         ScopeRequest::Attach{token,pin,reply}=>{
                             scope_id=scope_id.wrapping_add(1);
@@ -529,31 +539,31 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
                     };
                     scope_pending=Some(operation);
                     let sent=tokio::select!{
-                        _=cancel.cancelled()=>break,
-                        _=tokio::time::sleep_until(deadline)=>break,
+                        _=cancel.cancelled()=>break "CANCELLED",
+                        _=tokio::time::sleep_until(deadline)=>break "GRANT_EXPIRED",
                         result=socket.send(Message::Binary(wire.into()))=>result,
                     };
-                    if sent.is_err(){break;}
+                    if sent.is_err(){break "SEND_FAILED";}
                 },
                 message=socket.next()=>match message{
                     Some(Ok(Message::Binary(data))) if rotation.is_some()&&data.first()==Some(&17)=>{
-                        if delivery.try_send(Input::Grant(data)).is_err(){break;}
+                        if delivery.try_send(Input::Grant(data)).is_err(){break "INPUT_QUEUE_FULL";}
                     },
                     Some(Ok(Message::Binary(data))) if scoped && data.first()==Some(&DEFLATED_DELIVERY)=>{
                         // Each packet contains one independent zlib stream. The restored
                         // signed envelope follows the same verification path as plain data.
-                        let Ok(frame)=crate::transport::inflate_json(&data[1..],MAX_FRAME_BYTES+63,&cancel).await else{break;};
-                        if frame.is_empty()||delivery.try_send(Input::Data(frame.into())).is_err(){break;}
+                        let Ok(frame)=crate::transport::inflate_json(&data[1..],MAX_FRAME_BYTES+63,&cancel).await else{break "DELIVERY_ENCODING";};
+                        if frame.is_empty()||delivery.try_send(Input::Data(frame.into())).is_err(){break "INPUT_QUEUE_FULL";}
                     },
                     Some(Ok(Message::Binary(data))) if data.first()==Some(&DELIVERY)=>{
-                        if delivery.try_send(Input::Data(data.slice(1..))).is_err(){break;}
+                        if delivery.try_send(Input::Data(data.slice(1..))).is_err(){break "INPUT_QUEUE_FULL";}
                     },
                     Some(Ok(Message::Binary(data))) if connection_lease&&data.len()==5&&data[0]==PROBE_ACK=>{
                         keepalive.as_mut().unwrap().acknowledge(u32::from_be_bytes(data[1..].try_into().unwrap()),tokio::time::Instant::now());
                     },
                     Some(Ok(Message::Binary(data))) if connection_lease&&data.first()==Some(&SCOPE_LEASES)=>{
-                        let Some(leases)=read_scope_leases(&data) else{break;};
-                        let Ok(scopes)=channel_scopes.lock() else{break;};
+                        let Some(leases)=read_scope_leases(&data) else{break "LEASE_FRAME_INVALID";};
+                        let Ok(scopes)=channel_scopes.lock() else{break "DRIVER_CLOSED";};
                         let mut renewed=Vec::with_capacity(leases.len());
                         for (slot,ttl) in leases{
                             let Some(pin)=scopes.get(slot).and_then(Option::as_ref) else{continue;};
@@ -565,23 +575,23 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
                                 renewed.push((pin.clone(),until.into_std()));
                             }
                         }
-                        if !renewed.is_empty()&&delivery.try_send(Input::Leases(renewed)).is_err(){break;}
+                        if !renewed.is_empty()&&delivery.try_send(Input::Leases(renewed)).is_err(){break "INPUT_QUEUE_FULL";}
                     },
                     Some(Ok(Message::Binary(data))) if !batched&&data.first()==Some(&RECEIPT)&&data.len()>=10=>{
-                        if !deliver_receipt(&data,&mut pending,&mut heads){break;}
+                        if !deliver_receipt(&data,&mut pending,&mut heads){break "RECEIPT_INVALID";}
                     },
                     Some(Ok(Message::Binary(data))) if short && data.first().is_some_and(|v|v & 0xf8 == SHORT_RECEIPT)=>{
                         let ttl=short_probe_ttl(&data,combined);
                         let body=if ttl.is_some(){&data[..8]}else{&data[..]};
-                        let Some(receipt)=expand_short_receipt(body,&pending) else{break;};
-                        if !deliver_receipt(&receipt,&mut pending,&mut heads){break;}
+                        let Some(receipt)=expand_short_receipt(body,&pending) else{break "RECEIPT_INVALID";};
+                        if !deliver_receipt(&receipt,&mut pending,&mut heads){break "RECEIPT_INVALID";}
                         let now=tokio::time::Instant::now();
                         if let (Some(ttl),Some(probe))=(ttl,keepalive.as_mut()){
-                            let Ok(scopes)=channel_scopes.lock() else{break;};
+                            let Ok(scopes)=channel_scopes.lock() else{break "DRIVER_CLOSED";};
                             if let [Some(pin)]=scopes.as_slice(){
                                 // Match the normal probe's propagation reserve and expiry cap.
                                 let until=(now+(ttl-LEASE_RESERVE)).min(deadline);
-                                if delivery.try_send(Input::Leases(vec![(pin.clone(),until.into_std())])).is_err(){break;}
+                                if delivery.try_send(Input::Leases(vec![(pin.clone(),until.into_std())])).is_err(){break "INPUT_QUEUE_FULL";}
                                 if probe.pending.is_none(){
                                     probe.last_sent=probe.last_sent.max(now-LEASE_RESERVE);
                                 }
@@ -590,34 +600,34 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
                         if let Some(probe)=&mut keepalive{probe.confirmed_traffic(now);}
                     },
                     Some(Ok(Message::Binary(data))) if batched&&data.first()==Some(&RECEIPT_BATCH)=>{
-                        if !deliver_receipt_batch(&data,&mut pending,&mut heads){break;}
+                        if !deliver_receipt_batch(&data,&mut pending,&mut heads){break "RECEIPT_INVALID";}
                     },
                     Some(Ok(Message::Binary(data))) if scoped&&data.len()==6&&data[0]==ATTACHED=>{
-                        let Some(ScopePending::Attach{id,pin,reply})=scope_pending.take() else{break;};
-                        if data[1..5]!=id.to_be_bytes(){break;}
+                        let Some(ScopePending::Attach{id,pin,reply})=scope_pending.take() else{break "SCOPE_FRAME_INVALID";};
+                        if data[1..5]!=id.to_be_bytes(){break "SCOPE_FRAME_INVALID";}
                         if let Some(probe)=&mut keepalive{probe.confirmed_traffic(tokio::time::Instant::now());}
                         if data[5]==255{let _=reply.send(false);continue;}
                         let slot=data[5] as usize;
-                        if slot>=BATCH_LIMIT{break;}
+                        if slot>=BATCH_LIMIT{break "SCOPE_FRAME_INVALID";}
                         {
-                            let Ok(mut scopes)=channel_scopes.lock() else{break;};
+                            let Ok(mut scopes)=channel_scopes.lock() else{break "DRIVER_CLOSED";};
                             if scopes.len()<=slot{scopes.resize_with(slot+1,||None);}
-                            if scopes[slot].is_some(){break;}
+                            if scopes[slot].is_some(){break "SCOPE_FRAME_INVALID";}
                             scopes[slot]=Some(pin.clone());
                         }
-                        if delivery.try_send(Input::Attached(pin)).is_err(){break;}
+                        if delivery.try_send(Input::Attached(pin)).is_err(){break "INPUT_QUEUE_FULL";}
                         let _=reply.send(true);
                     },
                     Some(Ok(Message::Binary(data))) if scoped&&data.len()==2&&data[0]==DETACHED=>{
                         let slot=data[1];
-                        if slot as usize>=BATCH_LIMIT{break;}
+                        if slot as usize>=BATCH_LIMIT{break "SCOPE_FRAME_INVALID";}
                         if let Some((_,reply))=pending.remove(&slot){let _=reply.send(None);}
                         heads.remove(&slot);
                         anchors.remove(&slot);
                         let pin=channel_scopes.lock().ok().and_then(|mut scopes|
                             scopes.get_mut(slot as usize).and_then(Option::take));
                         if let Some(pin)=pin{
-                            if delivery.try_send(Input::Detached(pin)).is_err(){break;}
+                            if delivery.try_send(Input::Detached(pin)).is_err(){break "INPUT_QUEUE_FULL";}
                         }
                         if matches!(&scope_pending,Some(ScopePending::Detach{slot:expected,..}) if *expected==slot){
                             if let Some(ScopePending::Detach{reply,..})=scope_pending.take(){
@@ -627,12 +637,14 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
                         }
                     },
                     Some(Ok(Message::Pong(_)|Message::Ping(_)))=>{},
-                    _=>break,
+                    _=>break "PEER_CLOSED",
                 },
             }
-        }
+        };
+        // Record the ending before the input channel closes. An earlier cause wins.
+        let _=ended.set(reason);
     });
-    (CompactChannel{scopes,pulse_clock:Default::default(),missed_receipts:Default::default(),rotation:rotation.map(|(challenge,_)|(challenge,rotate)),changes:scoped.then_some(changes),requests,connection},frames)
+    (CompactChannel{scopes,pulse_clock:Default::default(),missed_receipts:Default::default(),ended:exit,rotation:rotation.map(|(challenge,_)|(challenge,rotate)),changes:scoped.then_some(changes),requests,connection},frames)
 }
 
 
@@ -843,6 +855,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn socket_exits_record_distinct_reasons() {
+        tokio::task::LocalSet::new().run_until(async {
+            for (frame, expected) in [
+                (Some(Message::Binary(Bytes::from_static(&[RECEIPT_BATCH,0]))), "RECEIPT_INVALID"),
+                (Some(Message::Binary(Bytes::from_static(&[ATTACHED,0,0,0,1,1]))), "SCOPE_FRAME_INVALID"),
+                (Some(Message::Text("x".into())), "PEER_CLOSED"),
+                (None, "PEER_CLOSED"),
+            ] {
+                let (client, server) = tokio::io::duplex(1024);
+                let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+                let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+                let (channel, mut input) = drive(client, vec![test_pin("one")], KernelCancellationToken::new(),
+                    deadline, true, true, false, false, None);
+                if let Some(frame) = frame { server.send(frame).await.unwrap(); } else { drop(server); }
+                assert!(input.recv().await.is_none());
+                assert_eq!(channel.exit_reason(), Some(expected));
+            }
+            let (client, _server) = tokio::io::duplex(1024);
+            let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(20);
+            let (channel, mut input) = drive(client, vec![test_pin("one")], KernelCancellationToken::new(),
+                deadline, true, true, false, false, None);
+            assert!(input.recv().await.is_none());
+            assert_eq!(channel.exit_reason(), Some("GRANT_EXPIRED"));
+        }).await;
+    }
+
+    #[tokio::test]
     async fn compact_handshake_accepts_interleaved_control_frames() {
         let (client, server) = tokio::io::duplex(1024);
         let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
@@ -867,7 +908,7 @@ mod tests {
         let (requests, mut rx) = mpsc::channel::<Request>(1);
         let connection = KernelCancellationToken::new();
         let cancel = KernelCancellationToken::new();
-        let channel = CompactChannel { pulse_clock:Default::default(),missed_receipts:Default::default(),rotation:None, scopes: Arc::new(Mutex::new(Vec::new())), changes:None, requests, connection: connection.clone() };
+        let channel = CompactChannel { pulse_clock:Default::default(),missed_receipts:Default::default(),ended:Default::default(),rotation:None, scopes: Arc::new(Mutex::new(Vec::new())), changes:None, requests, connection: connection.clone() };
         let body = json!({});
         let (answer, ()) = tokio::join!(
             channel.renew(0, 1, &body, [0; 16], &cancel),
@@ -889,7 +930,7 @@ mod tests {
         let (requests, mut rx) = mpsc::channel::<Request>(4);
         let connection = KernelCancellationToken::new();
         let cancel = KernelCancellationToken::new();
-        let channel = CompactChannel { pulse_clock:Default::default(),missed_receipts:Default::default(),rotation:None, scopes: Arc::new(Mutex::new(Vec::new())), changes:None, requests, connection: connection.clone() };
+        let channel = CompactChannel { pulse_clock:Default::default(),missed_receipts:Default::default(),ended:Default::default(),rotation:None, scopes: Arc::new(Mutex::new(Vec::new())), changes:None, requests, connection: connection.clone() };
         let body = json!({});
         let mut held = Vec::new();
         assert!(channel.renew(0, 1, &body, [0; 16], &cancel).await.is_none());
@@ -901,7 +942,9 @@ mod tests {
         assert!(channel.renew(0, 3, &body, [0; 16], &cancel).await.is_none());
         held.push(rx.recv().await.unwrap());
         assert!(!connection.is_cancelled());
+        assert_eq!(channel.exit_reason(), None);
         assert!(channel.renew(0, 4, &body, [0; 16], &cancel).await.is_none());
         assert!(connection.is_cancelled());
+        assert_eq!(channel.exit_reason(), Some("RECEIPT_MISSED"));
     }
 }
