@@ -103,7 +103,7 @@ sockets?.on('connection',ws=>{
   if(data[0]===9)scopeTraffic.attach_requests++;
   if(data[0]===11)scopeTraffic.detach_requests++;
   if(data[0]===13)scopeTraffic.connection_probes++;
-  if(data[0]===16)scopeTraffic.signed_rotations++;
+  if(data[0]===16||data[0]===19)scopeTraffic.signed_rotations++;
  });
  socketOrigins.set(socket,baseline);
  ws.once('close',()=>{

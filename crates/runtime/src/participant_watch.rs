@@ -1974,6 +1974,14 @@ async fn stream_grant(
     Ok(grant)
 }
 
+/// When to repeat a refused grant renewal: half the time left, so a few tries
+/// fit before the deadline. After that the socket reconnects normally.
+fn rotation_retry_at(deadline:tokio::time::Instant)->Option<tokio::time::Instant>{
+    let now=tokio::time::Instant::now();
+    let left=deadline.saturating_duration_since(now);
+    (left>=Duration::from_secs(3)).then(||now+(left/2).min(Duration::from_secs(15)))
+}
+
 fn attach_retry_delay(attempts: u8) -> Duration {
     Duration::from_secs((2u64 << attempts.saturating_sub(1).min(5)).min(60))
 }
@@ -1997,7 +2005,10 @@ async fn reconcile_stream_scopes(
             let Ok(grant)=stream_grant(access,session,std::slice::from_mut(&mut pin),&cancel).await
                 else{continue;};
             if !updates.borrow().iter().any(|value|same(value,&pin)){continue;}
-            if let Some(token)=grant["token"].as_str(){channel.attach(token.to_owned(),pin).await;}
+            let Some((token,expires))=grant["token"].as_str().zip(grant["expires_at"].as_u64()) else{continue;};
+            let Ok(clock)=session.clock() else{continue;};
+            let deadline=tokio::time::Instant::now()+Duration::from_millis(stream_remaining_ms(expires,clock.server_time_ms()));
+            channel.attach(token.to_owned(),pin,deadline).await;
         }
         let active=channel.active_pins();
         let target=updates.borrow();
@@ -2093,7 +2104,13 @@ async fn stream(
         }
         })
     }else{None};
-    let mut can_rotate=compact.as_ref().is_some_and(|(channel,_)|channel.supports_rotation());
+    let lead=compact.as_ref().and_then(|(channel,_)|channel.rotation_lead());
+    let all_scopes=compact.as_ref().is_some_and(|(channel,_)|channel.rotates_all_scopes());
+    let mut can_rotate=lead.is_some();
+    // A mailbox attached later keeps its own signed expiry until the next
+    // renewal, which has to happen before the earliest one.
+    let mut attached=Vec::<(MailboxPins,tokio::time::Instant)>::new();
+    let mut rotate_retry=None;
     let mut pending_grant=None;
     let mut buffer = SseBuffer::default();
     loop {
@@ -2101,14 +2118,20 @@ async fn stream(
             if let Some((_,rx))=&mut compact {Ok(rx.recv().await)}
             else {response.as_mut().unwrap().chunk().await.map(|value|value.map(participant_compact_receiving::Input::Data)).map_err(|_|Failure::code("STREAM_DISCONNECTED"))}
         };
-        let rotate_at=deadline.checked_sub(Duration::from_secs(5)).unwrap_or(deadline);
+        let earliest=attached.iter().map(|(_,until)|*until).fold(deadline,|first,until|first.min(until));
+        let rotate_at=rotate_retry.unwrap_or_else(||earliest.checked_sub(lead.unwrap_or_default()).unwrap_or(earliest));
         let chunk = tokio::select! {
             _=cancel.cancelled()=>return Ok(()),
             _=tokio::time::sleep_until(deadline)=>return Ok(()),
             _=tokio::time::sleep_until(rotate_at),if can_rotate=>{
                 can_rotate=false;
-                if pins.len()==1 && buffer.bytes.is_empty() && tokio::time::Instant::now()<deadline {
-                    pending_grant=compact.as_ref().and_then(|(channel,_)|channel.rotate(token,identity,&pins[0],expires));
+                if buffer.bytes.is_empty() && tokio::time::Instant::now()<deadline {
+                    pending_grant=compact.as_ref().and_then(|(channel,_)|channel.rotate(token,identity,&pins,expires));
+                }
+                if all_scopes&&pending_grant.is_none(){
+                    // A mailbox is being attached or detached on this socket.
+                    rotate_retry=rotation_retry_at(deadline);
+                    can_rotate=rotate_retry.is_some();
                 }
                 continue;
             },
@@ -2132,11 +2155,19 @@ async fn stream(
                 deadline=verified.deadline;
                 expires=verified.expires;
                 can_rotate=true;
+                rotate_retry=None;
+                attached.clear();
+                continue;
+            },
+            participant_compact_receiving::Input::GrantRefused(_)=>{
+                if pending_grant.take().is_none(){return Err(Failure::code("STREAM_GRANT_INVALID"));}
+                rotate_retry=rotation_retry_at(deadline);
+                can_rotate=rotate_retry.is_some();
                 continue;
             },
             participant_compact_receiving::Input::Data(bytes)=>bytes,
-            participant_compact_receiving::Input::Attached(pin)=>{
-                can_rotate=false;
+            participant_compact_receiving::Input::Attached(pin,until)=>{
+                if all_scopes{attached.push((pin.clone(),until));}else{can_rotate=false;}
                 let (reply,stored)=oneshot::channel();
                 tokio::select!{
                     _=cancel.cancelled()=>return Ok(()),
@@ -2162,7 +2193,8 @@ async fn stream(
                 continue;
             },
             participant_compact_receiving::Input::Detached(pin)=>{
-                can_rotate=false;
+                if !all_scopes{can_rotate=false;}
+                attached.retain(|(other,_)|!participant_compact_receiving::same_scope(other,&pin));
                 pins.retain(|p|!participant_compact_receiving::same_scope(p,&pin));
                 tokio::select!{
                     _=cancel.cancelled()=>return Ok(()),

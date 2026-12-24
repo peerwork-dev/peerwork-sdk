@@ -437,17 +437,19 @@ async fn compact_receiving_falls_back_and_resumes_after_socket_failure() {
 async fn compact_receiving_rotates_the_signed_grant_without_losing_mailbox_custody(){
     assert_eq!(std::env::var("PEERWORK_TEST_COMPACT_RECEIVING").as_deref(),Ok("1"));
     assert_eq!(std::env::var("PEERWORK_TEST_STREAM_GRANT_MS").as_deref(),Ok("10000"));
-    let mut cohort=Cohort::start(1).await;
-    let start=cohort.members[0].watch.page(0,8).await.unwrap();
+    let scopes=std::env::var("PEERWORK_TEST_SCOPE_COUNT").ok().map(|n|n.parse::<usize>().unwrap()).unwrap_or(1);
+    let mut cohort=Cohort::start(scopes).await;
+    let last=scopes-1;
+    let start=cohort.members[last].watch.page(0,8).await.unwrap();
     cohort.service.config(json!({"resident_worker":true})).await;
     // Only the initial grant is shortened. Observe the same socket after it expires.
     let after_initial=tokio::time::Instant::now()+Duration::from_secs(11);
-    let posted=cohort.post_to_watch(0,"message-before-signed-rotation").await;
-    let stored=watch_until(&mut cohort.members[0].watch,|p|p.items.iter()
+    let posted=cohort.post_to_watch(last,"message-before-signed-rotation").await;
+    let stored=watch_until(&mut cohort.members[last].watch,|p|p.items.iter()
         .any(|item|item["envelope"]["message"]["message_id"]==posted["message_id"])).await;
     tokio::time::timeout(Duration::from_secs(18),async{
         loop {
-            let page=cohort.members[0].watch.page(0,8).await.unwrap();
+            let page=cohort.members[last].watch.page(0,8).await.unwrap();
             let rotations=cohort.service.counts().await["scope_wire"]["signed_rotations"].as_u64().unwrap();
             if page.receiver_link_verified && rotations>=1 && tokio::time::Instant::now()>=after_initial {
                 assert_eq!(page.stream_id,start.stream_id);
@@ -460,8 +462,14 @@ async fn compact_receiving_rotates_the_signed_grant_without_losing_mailbox_custo
     let traffic=cohort.service.counts().await;
     assert_eq!(traffic["compact_wire"]["opened"],1);
     assert_eq!(traffic["native_streams"],0);
-    let posted=cohort.post_to_watch(0,"message-after-signed-rotation").await;
-    let delivered=watch_until(&mut cohort.members[0].watch,|p|p.items.iter()
+    // Every mailbox stays attached to the one renewed socket.
+    for member in &cohort.members{
+        let page=member.watch.page(0,8).await.unwrap();
+        assert!(page.receiver_link_verified);
+        assert_eq!(page.stream_id,start.stream_id);
+    }
+    let posted=cohort.post_to_watch(last,"message-after-signed-rotation").await;
+    let delivered=watch_until(&mut cohort.members[last].watch,|p|p.items.iter()
         .any(|item|item["envelope"]["message"]["message_id"]==posted["message_id"])).await;
     assert!(delivered.receiver_link_verified&&delivered.verification_failure.is_none());
     cohort.client.close().await.unwrap();

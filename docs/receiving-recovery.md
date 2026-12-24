@@ -236,3 +236,14 @@ returns `ORIGINAL_ISSUER_SELECTION_REQUIRED` with one explicit local-source
 continuation. Deliberate delegations remain unchanged. See
 [existing-client recovery](existing-client-tools.md); do not manually edit action
 lists or create another MCP/receiver to bypass the failure.
+
+## Renewing the signed grant in place
+
+A socket's grant lasts four to five minutes. When the service offers renewal for
+every mailbox, the runtime asks 30 seconds before the earliest expiry on the
+socket. One signed request names each slot, its mailbox and the last verified
+position. The service authorizes every mailbox again and returns one signed
+grant, or refuses and keeps the current one. After a refusal the runtime asks
+again at half the time left. If no grant arrives by the deadline, the socket
+reconnects as before. An older service still renews only an unchanged
+single-mailbox socket.

@@ -88,19 +88,22 @@ struct Request {
 
 pub(crate) enum Input {
     Grant(Bytes),
+    /// The service kept the current grant. The request may be repeated.
+    GrantRefused(u8),
     Data(Bytes),
-    Attached(MailboxPins),
+    /// The mailbox and when its own signed grant ends.
+    Attached(MailboxPins,tokio::time::Instant),
     Detached(MailboxPins),
     Leases(Vec<(MailboxPins,std::time::Instant)>),
 }
 
 enum ScopeRequest {
-    Attach { token:String, pin:MailboxPins, reply:oneshot::Sender<bool> },
+    Attach { token:String, pin:MailboxPins, deadline:tokio::time::Instant, reply:oneshot::Sender<bool> },
     Detach { slot:u8, reply:oneshot::Sender<bool> },
 }
 
 enum ScopePending {
-    Attach { id:u32, pin:MailboxPins, reply:oneshot::Sender<bool> },
+    Attach { id:u32, pin:MailboxPins, deadline:tokio::time::Instant, reply:oneshot::Sender<bool> },
     Detach { slot:u8, reply:oneshot::Sender<bool> },
 }
 
@@ -110,12 +113,31 @@ pub(crate) fn same_scope(left:&MailboxPins,right:&MailboxPins)->bool{
         left.membership_id==right.membership_id&&left.destination_digest==right.destination_digest&&left.binding_version==right.binding_version
 }
 
+/// How this socket may renew its signed grant in place.
+#[derive(Clone,Copy)]
+struct RotationTerms {
+    challenge:[u8;32],
+    /// A renewal receipt may also answer the connection probe.
+    combined:bool,
+    /// One request covers every mailbox. Otherwise only an unchanged single one.
+    all_scopes:bool,
+}
+
+const ROTATE_ALL:u8=19;
+const ROTATED_ALL:u8=20;
+const ROTATION_REFUSED:u8=21;
+
+fn scope_digest(pin:&MailboxPins)->Vec<u8>{
+    sha256([pin.workspace_id.as_str(),&pin.mailbox_id,&pin.receiver_id,&pin.epoch.to_string(),
+        &pin.membership_id,&pin.destination_digest,&pin.binding_version.to_string()].join("\n").as_bytes()).to_vec()
+}
+
 #[derive(Clone)]
 pub(crate) struct CompactChannel {
     scopes:Arc<Mutex<Vec<Option<MailboxPins>>>>,
     changes:Option<mpsc::Sender<ScopeRequest>>,
     requests:mpsc::Sender<Request>,
-    rotation:Option<([u8;32],mpsc::Sender<Rotation>)>,
+    rotation:Option<(RotationTerms,mpsc::Sender<Rotation>)>,
     pulse_clock:Arc<Mutex<Option<VerifiedGrant>>>,
     missed_receipts:Arc<AtomicU8>,
     ended:Arc<OnceLock<&'static str>>,
@@ -156,17 +178,22 @@ impl VerifiedGrant {
 pub(crate) struct PendingGrant {
     binding: Vec<u8>,
     sent: tokio::time::Instant,
+    all_scopes: bool,
 }
 
 impl PendingGrant {
     pub(crate) fn verify(self, reply:&[u8], service_key:&str, expires:u64,
         deadline:tokio::time::Instant) -> Option<VerifiedGrant> {
-        if reply.len()!=81 || reply[0]!=17 || tokio::time::Instant::now()>=deadline {return None;}
+        let (kind,domain):(u8,&[u8])=if self.all_scopes {(ROTATED_ALL,b"peerwork.rotate.grant.v2\0")}
+            else {(17,b"peerwork.rotate.grant.v1\0")};
+        if reply.len()!=81 || reply[0]!=kind || tokio::time::Instant::now()>=deadline {return None;}
         let server=u64::from_be_bytes(reply[1..9].try_into().ok()?);
         let next=u64::from_be_bytes(reply[9..17].try_into().ok()?);
         let lifetime=next.checked_sub(server)?;
-        if server>=expires || expires-server>8000 || !(240_000..=300_000).contains(&lifetime) {return None;}
-        let signed=[b"peerwork.rotate.grant.v1\0".as_slice(), &self.binding, &reply[1..17]].concat();
+        // Only the single-mailbox request is limited to the last seconds. The
+        // signature covers the previous expiry, so an old reply cannot match.
+        if server>=expires || !self.all_scopes&&expires-server>8000 || !(240_000..=300_000).contains(&lifetime) {return None;}
+        let signed=[domain, &self.binding, &reply[1..17]].concat();
         let key=peerwork_core::crypto::verifying_key(service_key).ok()?;
         key.verify_strict(&signed,&ed25519_dalek::Signature::from_slice(&reply[17..]).ok()?).ok()?;
         // Network delay must never extend the signed grant.
@@ -179,18 +206,40 @@ impl PendingGrant {
 impl CompactChannel {
     /// Why the socket loop ended, once it has.
     pub(crate) fn exit_reason(&self)->Option<&'static str>{self.ended.get().copied()}
-    pub(crate) fn supports_rotation(&self)->bool {self.rotation.is_some()}
-    pub(crate) fn rotate(&self,token:&str,identity:&KernelIdentity,pin:&MailboxPins,expires:u64)->Option<PendingGrant>{
-        let (challenge,tx)=self.rotation.as_ref()?;
-        if self.slot(pin)!=Some(0) || self.active_pins().len()!=1 {return None;}
-        let cursors=[pin.after_sequence.to_be_bytes(),pin.after_control_sequence?.to_be_bytes()].concat();
-        let binding=[sha256(token.as_bytes()).as_slice(),challenge,&expires.to_be_bytes(),&cursors].concat();
-        let signed=[b"peerwork.rotate.request.v1\0".as_slice(),&binding].concat();
-        let signature=identity.signing_key().sign(&signed);
-        let wire=[&[16u8][..],&cursors,&signature.to_bytes()].concat();
+    /// How long before the grant ends to ask for the next one.
+    pub(crate) fn rotation_lead(&self)->Option<Duration> {
+        self.rotation.as_ref().map(|(terms,_)|Duration::from_secs(if terms.all_scopes{30}else{5}))
+    }
+    pub(crate) fn rotates_all_scopes(&self)->bool {
+        self.rotation.as_ref().is_some_and(|(terms,_)|terms.all_scopes)
+    }
+    pub(crate) fn rotate(&self,token:&str,identity:&KernelIdentity,pins:&[MailboxPins],expires:u64)->Option<PendingGrant>{
+        let (terms,tx)=self.rotation.as_ref()?;
+        if pins.is_empty() || self.active_pins().len()!=pins.len() {return None;}
+        let mut body=Vec::new();
+        let mut scopes=Vec::new();
+        if terms.all_scopes{
+            body.push(u8::try_from(pins.len()).ok()?);
+            for pin in pins{
+                body.push(self.slot(pin)?);
+                body.extend_from_slice(&pin.after_sequence.to_be_bytes());
+                body.extend_from_slice(&pin.after_control_sequence?.to_be_bytes());
+                scopes.extend(scope_digest(pin));
+            }
+        }else{
+            let [pin]=pins else{return None;};
+            if self.slot(pin)!=Some(0){return None;}
+            body.extend_from_slice(&pin.after_sequence.to_be_bytes());
+            body.extend_from_slice(&pin.after_control_sequence?.to_be_bytes());
+        }
+        let binding=[sha256(token.as_bytes()).as_slice(),&terms.challenge,&expires.to_be_bytes(),&body,&scopes].concat();
+        let (kind,domain):(u8,&[u8])=if terms.all_scopes{(ROTATE_ALL,b"peerwork.rotate.request.v2\0")}
+            else{(16,b"peerwork.rotate.request.v1\0")};
+        let signature=identity.signing_key().sign(&[domain,&binding].concat());
+        let wire=[&[kind][..],&body,&signature.to_bytes()].concat();
         let sent=tokio::time::Instant::now();
         tx.try_send(Rotation::Request(wire)).ok()?;
-        Some(PendingGrant{binding,sent})
+        Some(PendingGrant{binding,sent,all_scopes:terms.all_scopes})
     }
     pub(crate) fn confirm_rotation(&self,grant:VerifiedGrant)->bool{
         if !self.rotation.as_ref().is_some_and(|(_,tx)|tx.try_send(Rotation::Verified(grant.deadline)).is_ok()){
@@ -220,9 +269,9 @@ impl CompactChannel {
         self.scopes.lock().map(|scopes|scopes.iter().flatten().cloned().collect()).unwrap_or_default()
     }
 
-    pub(crate) async fn attach(&self,token:String,pin:MailboxPins)->bool{
+    pub(crate) async fn attach(&self,token:String,pin:MailboxPins,deadline:tokio::time::Instant)->bool{
         let (reply,response)=oneshot::channel();
-        self.change(ScopeRequest::Attach{token,pin,reply},response).await
+        self.change(ScopeRequest::Attach{token,pin,deadline,reply},response).await
     }
 
     pub(crate) async fn detach(&self,slot:u8)->bool{
@@ -438,7 +487,9 @@ pub(crate) async fn connect(transport:&HttpTransport,token:&str,stream_id:&str,i
                 [ACCEPTED,3] if scoped&&connection_lease=>Some((true,true,false,None)),
                 [ACCEPTED,7] if scoped&&connection_lease&&batched=>Some((true,true,true,None)),
                 [ACCEPTED,mode @ (15|31)] if scoped&&connection_lease&&batched&&pins.len()==1=>
-                    Some((true,true,true,Some((challenge[1..].try_into().ok()?,*mode==31)))),
+                    Some((true,true,true,Some(RotationTerms{challenge:challenge[1..].try_into().ok()?,combined:*mode==31,all_scopes:false}))),
+                [ACCEPTED,mode @ (39|47|63)] if scoped&&connection_lease&&batched&&(*mode==39||pins.len()==1)=>
+                    Some((true,true,true,Some(RotationTerms{challenge:challenge[1..].try_into().ok()?,combined:*mode==63,all_scopes:true}))),
                 _=>None,
             }
         };
@@ -456,13 +507,13 @@ pub(crate) async fn connect(transport:&HttpTransport,token:&str,stream_id:&str,i
 
 fn drive<S>(
     mut socket:WebSocketStream<S>,pins:Vec<MailboxPins>,cancel:KernelCancellationToken,
-    mut deadline:tokio::time::Instant,batched:bool,scoped:bool,connection_lease:bool,short:bool,rotation:Option<([u8;32],bool)>,
+    mut deadline:tokio::time::Instant,batched:bool,scoped:bool,connection_lease:bool,short:bool,rotation:Option<RotationTerms>,
 )->(CompactChannel,mpsc::Receiver<Input>)
 where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
 {
     let (requests,mut rx)=mpsc::channel::<Request>(8);
     let (delivery,frames)=mpsc::channel(8);
-    let combined=rotation.is_some_and(|(_,enabled)|enabled);
+    let combined=rotation.is_some_and(|terms|terms.combined);
     let (rotate,mut rotations)=mpsc::channel(1);
     let (changes,mut change_rx)=mpsc::channel(1);
     let scopes=Arc::new(Mutex::new(pins.into_iter().map(Some).collect::<Vec<_>>()));
@@ -528,12 +579,12 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
                 request=change_rx.recv(),if scoped&&scope_pending.is_none()=>{
                     let Some(request)=request else{break "DRIVER_CLOSED";};
                     let (wire,operation)=match request{
-                        ScopeRequest::Attach{token,pin,reply}=>{
+                        ScopeRequest::Attach{token,pin,deadline,reply}=>{
                             scope_id=scope_id.wrapping_add(1);
                             let mut wire=vec![ATTACH];
                             wire.extend_from_slice(&scope_id.to_be_bytes());
                             wire.extend_from_slice(token.as_bytes());
-                            (wire,ScopePending::Attach{id:scope_id,pin,reply})
+                            (wire,ScopePending::Attach{id:scope_id,pin,deadline,reply})
                         },
                         ScopeRequest::Detach{slot,reply}=>(vec![DETACH,slot],ScopePending::Detach{slot,reply}),
                     };
@@ -546,8 +597,11 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
                     if sent.is_err(){break "SEND_FAILED";}
                 },
                 message=socket.next()=>match message{
-                    Some(Ok(Message::Binary(data))) if rotation.is_some()&&data.first()==Some(&17)=>{
+                    Some(Ok(Message::Binary(data))) if rotation.is_some_and(|terms|data.first()==Some(if terms.all_scopes{&ROTATED_ALL}else{&17}))=>{
                         if delivery.try_send(Input::Grant(data)).is_err(){break "INPUT_QUEUE_FULL";}
+                    },
+                    Some(Ok(Message::Binary(data))) if rotation.is_some_and(|terms|terms.all_scopes)&&data.len()==2&&data[0]==ROTATION_REFUSED=>{
+                        if delivery.try_send(Input::GrantRefused(data[1])).is_err(){break "INPUT_QUEUE_FULL";}
                     },
                     Some(Ok(Message::Binary(data))) if scoped && data.first()==Some(&DEFLATED_DELIVERY)=>{
                         // Each packet contains one independent zlib stream. The restored
@@ -603,7 +657,7 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
                         if !deliver_receipt_batch(&data,&mut pending,&mut heads){break "RECEIPT_INVALID";}
                     },
                     Some(Ok(Message::Binary(data))) if scoped&&data.len()==6&&data[0]==ATTACHED=>{
-                        let Some(ScopePending::Attach{id,pin,reply})=scope_pending.take() else{break "SCOPE_FRAME_INVALID";};
+                        let Some(ScopePending::Attach{id,pin,deadline:until,reply})=scope_pending.take() else{break "SCOPE_FRAME_INVALID";};
                         if data[1..5]!=id.to_be_bytes(){break "SCOPE_FRAME_INVALID";}
                         if let Some(probe)=&mut keepalive{probe.confirmed_traffic(tokio::time::Instant::now());}
                         if data[5]==255{let _=reply.send(false);continue;}
@@ -615,7 +669,7 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
                             if scopes[slot].is_some(){break "SCOPE_FRAME_INVALID";}
                             scopes[slot]=Some(pin.clone());
                         }
-                        if delivery.try_send(Input::Attached(pin)).is_err(){break "INPUT_QUEUE_FULL";}
+                        if delivery.try_send(Input::Attached(pin,until)).is_err(){break "INPUT_QUEUE_FULL";}
                         let _=reply.send(true);
                     },
                     Some(Ok(Message::Binary(data))) if scoped&&data.len()==2&&data[0]==DETACHED=>{
@@ -644,7 +698,7 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
         // Record the ending before the input channel closes. An earlier cause wins.
         let _=ended.set(reason);
     });
-    (CompactChannel{scopes,pulse_clock:Default::default(),missed_receipts:Default::default(),ended:exit,rotation:rotation.map(|(challenge,_)|(challenge,rotate)),changes:scoped.then_some(changes),requests,connection},frames)
+    (CompactChannel{scopes,pulse_clock:Default::default(),missed_receipts:Default::default(),ended:exit,rotation:rotation.map(|terms|(terms,rotate)),changes:scoped.then_some(changes),requests,connection},frames)
 }
 
 
@@ -675,7 +729,7 @@ mod tests {
         let public=base64url(key.verifying_key().as_bytes());
         let sent=tokio::time::Instant::now();
         let deadline=sent+Duration::from_secs(5);
-        let request=||PendingGrant{binding:vec![23;88],sent};
+        let request=||PendingGrant{binding:vec![23;88],sent,all_scopes:false};
         let grant=|server:u64,lifetime:u64|{
             let times=[server.to_be_bytes(),(server+lifetime).to_be_bytes()].concat();
             let message=[b"peerwork.rotate.grant.v1\0".as_slice(),&request().binding,&times].concat();
@@ -695,6 +749,29 @@ mod tests {
         other.binding[32]^=1;
         assert!(other.verify(&valid,&public,15000,deadline).is_none());
         assert!(request().verify(&valid[..80],&public,15000,deadline).is_none());
+    }
+
+    #[test]
+    fn renewal_for_every_mailbox_is_early_but_still_bound_to_its_own_request() {
+        let key=ed25519_dalek::SigningKey::from_bytes(&[1;32]);
+        let public=base64url(key.verifying_key().as_bytes());
+        let sent=tokio::time::Instant::now();
+        let deadline=sent+Duration::from_secs(30);
+        let request=|all_scopes|PendingGrant{binding:vec![23;140],sent,all_scopes};
+        let grant=|kind:u8,domain:&[u8]|{
+            let times=[10000u64.to_be_bytes(),260000u64.to_be_bytes()].concat();
+            let message=[domain,&request(true).binding,&times].concat();
+            [&[kind][..],&times,&key.sign(&message).to_bytes()].concat()
+        };
+        let valid=grant(ROTATED_ALL,b"peerwork.rotate.grant.v2\0");
+        let verified=request(true).verify(&valid,&public,40000,deadline).unwrap();
+        assert_eq!((verified.expires,verified.deadline),(260000,sent+Duration::from_secs(250)));
+        // Neither form accepts a reply made for the other.
+        assert!(request(false).verify(&valid,&public,40000,deadline).is_none());
+        assert!(request(true).verify(&grant(17,b"peerwork.rotate.grant.v1\0"),&public,40000,deadline).is_none());
+        assert!(request(true).verify(&grant(ROTATED_ALL,b"peerwork.rotate.grant.v1\0"),&public,40000,deadline).is_none());
+        // The single-mailbox form still refuses a grant this far from expiry.
+        assert!(request(false).verify(&grant(17,b"peerwork.rotate.grant.v1\0"),&public,40000,deadline).is_none());
     }
 
     #[test]
@@ -840,8 +917,8 @@ mod tests {
                 server.send(Message::Binary(receipt.into())).await.unwrap();
             };
             let client=async{
-                assert!(channel.attach("signed-grant".into(),moved.clone()).await);
-                assert!(matches!(input.recv().await,Some(Input::Attached(pin)) if same_scope(&pin,&moved)));
+                assert!(channel.attach("signed-grant".into(),moved.clone(),tokio::time::Instant::now()+Duration::from_secs(240)).await);
+                assert!(matches!(input.recv().await,Some(Input::Attached(pin,_)) if same_scope(&pin,&moved)));
                 assert!(matches!(input.recv().await,Some(Input::Data(bytes)) if bytes.as_ref()==[3]));
                 assert!(matches!(input.recv().await,Some(Input::Data(bytes)) if bytes.as_ref()==b"event: delivery\ndata: {}\n\n"));
                 assert!(channel.renew(1,10,&json!({}),[0;16],&cancel).await.is_none());
