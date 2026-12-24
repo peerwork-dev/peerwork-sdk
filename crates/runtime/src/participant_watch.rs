@@ -1397,8 +1397,10 @@ pub(crate) async fn run(
                                 stream_retry = now + stream_backoff.disconnected(now, value.as_ref().err())
                                     + if dropped {reconnect_jitter(jitter_seed)} else {Duration::ZERO};
                                 for s in slots.values_mut().filter(|s|!s.blocked&&s.receive_fault.is_none()){s.end_link(end,now);s.disconnects=s.disconnects.saturating_add(1);
-                                    // A transport drop leaves the original ten-second key deadline armed.
-                                    if value.is_err()&&!dropped{s.full_keys_at=None;s.next_keys=Instant::now();}
+                                    // Only a dropped socket keeps its key proof: the original
+                                    // ten-second deadline stays armed and the next renewal
+                                    // must confirm the exact head. Others read it again.
+                                    if value.is_err()&&end!=LinkEnd::Dropped{s.full_keys_at=None;s.next_keys=Instant::now();}
                                     if fatal{s.fail(Failure{no_effect:false,code:code.clone().unwrap_or_else(||"STREAM_VERIFICATION_FAILED".into()),retryable:false});}
                                     else{s.state("RECONNECTING",code.clone());
                                         // Revalidate each fenced mailbox independently after a

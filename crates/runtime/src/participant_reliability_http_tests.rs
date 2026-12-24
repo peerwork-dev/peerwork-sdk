@@ -1357,10 +1357,11 @@ async fn measure_idle_tls(rotate: bool) {
 #[tokio::test(flavor="multi_thread",worker_threads=2)]
 #[ignore="requires isolated PostgreSQL, local TLS and a compact receiving socket"]
 async fn connection_cost_by_scenario() {
-    // One idle mailbox. The scenario only changes what the service or link does.
+    // Idle mailboxes. The scenario only changes what the service or link does.
     let scenario=std::env::var("PEERWORK_COST_SCENARIO").unwrap_or_else(|_|"idle".into());
     let seconds=std::env::var("PEERWORK_COST_SECONDS").ok().map(|n|n.parse::<u64>().unwrap()).unwrap_or(180);
-    let c=Cohort::with_destination(1,Some("d".repeat(64))).await;
+    let scopes=std::env::var("PEERWORK_TEST_SCOPE_COUNT").ok().map(|n|n.parse::<usize>().unwrap()).unwrap_or(1);
+    let c=Cohort::with_destination(scopes,Some("d".repeat(64))).await;
     assert!(c.service.bootstrap["tls_root"].is_string());
     if scenario=="missing_key" {
         // The participant loses its only copy of the current key.
@@ -1389,7 +1390,7 @@ async fn connection_cost_by_scenario() {
         let n=n.as_u64().unwrap()-before["actions"][name].as_u64().unwrap_or(0);
         if n>0 {actions.insert(name.clone(),json!(n));}
     }
-    eprintln!("connection_cost {}",json!({"scenario":scenario,"seconds":elapsed.round(),
+    eprintln!("connection_cost {}",json!({"scenario":scenario,"mailboxes":scopes,"seconds":elapsed.round(),
         "bytes_per_second":(wire as f64/elapsed).round(),"mib_per_day":(wire as f64/elapsed*86400.0/1048576.0*10.0).round()/10.0,
         "tls_opens":delta("encrypted_wire","connections"),"sockets_opened":delta("compact_wire","opened"),
         "http_streams":after["native_streams"].as_u64().unwrap()-before["native_streams"].as_u64().unwrap(),

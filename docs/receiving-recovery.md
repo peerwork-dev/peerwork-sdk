@@ -50,9 +50,9 @@ failure. Further compact retries use exponential backoff and per-identity
 jitter. The runtime leaves the fallback stream when a retry is due. Successfully renewing on
 compact clears the failure run.
 
-A plain transport drop keeps the mailbox lease for at most 15 seconds and
-leaves the original signed key read deadline in place. A verification or scope
-failure revalidates both at once. One late renewal receipt sends a signed
+A dropped socket keeps the mailbox lease for at most 15 seconds and leaves the
+original signed key read deadline in place. An HTTP stream drop or any
+verification or scope failure reads the keys again on reconnect. One late renewal receipt sends a signed
 observation and keeps the socket. A second consecutive one closes it.
 
 Signed reads for a key that has not been delivered back off from 2 to 30
