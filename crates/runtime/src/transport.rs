@@ -302,8 +302,13 @@ impl HttpTransport {
             Exchange::Cancelled => Some(Err(cancelled)),
             Exchange::Reply(response) => Some(Ok(response)),
             Exchange::Lost => {
-                // Do not send another command into a silent socket.
-                if let Ok(mut current) = self.socket_commands.lock() { *current = None; }
+                // Do not send another command into a silent socket, without
+                // clearing a newer socket that has already replaced it.
+                if let Ok(mut current) = self.socket_commands.lock() {
+                    if current.as_ref().is_some_and(|active| active.same_connection(&commands)) {
+                        *current = None;
+                    }
+                }
                 Some(Err(lost))
             }
         }
@@ -1351,6 +1356,32 @@ mod tests {
         assert!(SignedEcho::restore(Some(&long), reply(&echo.tag.repeat(1000))).is_err());
         assert!(SignedEcho::of(br#"{"jws":"a\"b"}"#).is_none());
         assert!(SignedEcho::of(b"not json").is_none());
+    }
+
+    #[tokio::test]
+    async fn lost_socket_command_does_not_clear_a_newer_socket() {
+        let transport = HttpTransport::new(TransportConfig::new("https://example.invalid")).unwrap();
+        let (out_old, mut rx_old) = tokio::sync::mpsc::channel(4);
+        let (out_new, rx_new) = tokio::sync::mpsc::channel(4);
+        let old = crate::socket_commands::SocketCommands::new(out_old);
+        let newer = crate::socket_commands::SocketCommands::new(out_new);
+        transport.use_socket_commands(old);
+        let cmd = serde_json::json!({"action_id":"structure.mailbox.ack","workspace_id":"W"}).to_string();
+        let body = serde_json::json!({"jws":format!("e30.{}.{}",peerwork_core::crypto::base64url(cmd.as_bytes()),peerwork_core::crypto::base64url(&[7;64]))}).to_string().into_bytes();
+        let cancel = CancellationToken::new();
+        let lost_fut = transport.socket_exchange(&[], &body, TransportError::SubmittedUncertain, TransportError::Cancelled, &cancel);
+        let replace = async {
+            let pending = rx_old.recv().await.unwrap();
+            // A newer receiving socket replaces the old one before the old reply fails.
+            transport.use_socket_commands(newer.clone());
+            drop(pending.reply);
+        };
+        let (result, ()) = tokio::join!(lost_fut, replace);
+        assert!(matches!(result, Some(Err(TransportError::SubmittedUncertain))));
+        // The newer socket remains active for subsequent commands.
+        let active = transport.socket_commands.lock().unwrap().clone();
+        assert!(active.is_some_and(|current| current.same_connection(&newer)));
+        drop(rx_new);
     }
 
     #[tokio::test]

@@ -1508,3 +1508,59 @@ async fn held_presence_stays_current_with_few_heartbeats_and_reports_a_lost_host
     }
     c.client.close().await.unwrap();
 }
+
+#[tokio::test(flavor="multi_thread",worker_threads=4)]
+#[ignore="requires PostgreSQL, the compact socket and WORKSPACE_SOCKET_COMMANDS=1"]
+async fn socket_command_write_drop_reconciles_without_duplicating_message() {
+    assert_eq!(std::env::var("PEERWORK_TEST_COMPACT_RECEIVING").as_deref(), Ok("1"));
+    assert_eq!(std::env::var("WORKSPACE_SOCKET_COMMANDS").as_deref(), Ok("1"));
+    let mut cohort = Cohort::start(1).await;
+    cohort.service.config(json!({"resident_worker":true})).await;
+    let member = &cohort.members[0];
+    let room = peerwork_core::communication::space_conversation_id(&member.options.workspace_id).unwrap();
+    // Confirm commands are actively traveling over the compact socket.
+    let _ = selected(&cohort.client, "structure.conversation.messages.read", &member.scope, json!({"conversation_id":room})).await;
+    let before = cohort.service.counts().await;
+    assert!(before["scope_wire"]["command_requests"].as_u64().unwrap_or(0) >= 1, "expected command on socket: {before}");
+    assert!(before["socket_commands"].as_u64().unwrap_or(0) >= 1, "fixture should count socket commands: {before}");
+    // Drop the receiving socket right after the write commits, before the reply frame leaves.
+    cohort.service.config(json!({"drop_socket_action":"structure.conversation.post"})).await;
+    let mut post = Invoke::new("socket-drop-write-1", "structure.conversation.post", member.scope.clone(), json!({
+        "conversation_id":room,"audience":"SPACE_MEMBERS","thread_root":null,"reply_to":null,
+        "context":null,"mentions":[cohort.client.actor_id()],"delivery_mode":"MENTIONS",
+        "content":{"mode":"WORKSPACE_E2EE"}
+    }));
+    post.plaintext_message = Some("committed before socket drop".into());
+    let op = cohort.client.invoke(post.clone(), Duration::ZERO).await.unwrap();
+    // Wait for the write to hit the socket, commit in Postgres, and drop the socket before reply.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while cohort.service.counts().await["socket_command_drops"] != 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    let mid = cohort.service.counts().await;
+    assert_eq!(mid["socket_command_drops"], 1, "write should have dropped the socket after commit: {mid}");
+    assert_eq!(mid["socket_actions"]["structure.conversation.post"], 1, "write should have arrived on the socket: {mid}");
+    // Reconciliation resolves the uncertain write to its committed receipt without duplicating the message.
+    let recovered = super::wait_terminal(&cohort.client, &op.operation_id).await;
+    assert_eq!(recovered.effect_certainty, "COMMITTED");
+    let message_id = structure(&recovered)["message_id"].clone();
+    assert!(message_id.is_string());
+    // The watcher reconnects and receives the message exactly once.
+    let delivered = watch_until(&mut cohort.members[0].watch, |p| p.items.iter()
+        .any(|item| item["envelope"]["message"]["message_id"] == message_id)).await;
+    let matching = delivered.items.iter().filter(|item| item["envelope"]["message"]["message_id"] == message_id).count();
+    assert_eq!(matching, 1, "message must not be duplicated");
+    // Replaying the exact same operation returns the same committed message without new events.
+    let events_before_replay = cohort.service.counts().await["events"].as_u64().unwrap();
+    let replay = cohort.client.invoke(post, Duration::from_secs(10)).await.unwrap();
+    assert_eq!(replay.command_id, recovered.command_id);
+    assert_eq!(structure(&replay)["message_id"], message_id);
+    assert_eq!(cohort.service.counts().await["events"].as_u64().unwrap(), events_before_replay);
+    // Subsequent commands work again after the socket reconnects.
+    let after_post = cohort.post_text(0, "socket-after-drop-2", "second message after reconnect").await;
+    let delivered2 = watch_until(&mut cohort.members[0].watch, |p| p.items.iter()
+        .any(|item| item["envelope"]["message"]["message_id"] == after_post["message_id"])).await;
+    assert!(delivered2.receiver_link_verified && delivered2.verification_failure.is_none());
+    cohort.client.close().await.unwrap();
+}

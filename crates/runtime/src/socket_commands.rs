@@ -59,21 +59,36 @@ fn pack(input: &[u8], depth: u8) -> Vec<u8> {
 fn unpack(mut input: &[u8], limit: usize, depth: u8) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     while let Some(mark) = input.iter().position(|b| *b == 0) {
+        if out.len().checked_add(mark)? > limit { return None; }
         out.extend_from_slice(&input[..mark]);
         let head = input.get(mark + 1..mark + 5)?;
         let length = u32::from_be_bytes([0, head[1], head[2], head[3]]) as usize;
         let body = input.get(mark + 5..mark + 5 + length)?;
-        if out.len() + length > limit { return None; }
+        let remaining = limit - out.len();
         match head[0] {
-            3 => out.extend(body.iter().flat_map(|b| [b"0123456789abcdef"[(b >> 4) as usize], b"0123456789abcdef"[(b & 15) as usize]])),
-            2 => out.extend_from_slice(base64url(body).as_bytes()),
-            1 if depth < MAX_DEPTH => out.extend_from_slice(base64url(&unpack(body, limit, depth + 1)?).as_bytes()),
+            3 => {
+                if length.checked_mul(2)? > remaining { return None; }
+                out.extend(body.iter().flat_map(|b| [b"0123456789abcdef"[(b >> 4) as usize], b"0123456789abcdef"[(b & 15) as usize]]));
+            }
+            2 => {
+                if length.checked_mul(4)?.checked_add(2)? / 3 > remaining { return None; }
+                out.extend_from_slice(base64url(body).as_bytes());
+            }
+            1 if depth < MAX_DEPTH => {
+                // Unpadded base64url expands 3 bytes into 4 characters, so bound
+                // the recursive unpack before allocating any output.
+                let inner = unpack(body, remaining * 3 / 4, depth + 1)?;
+                let encoded = base64url(&inner);
+                if encoded.len() > remaining { return None; }
+                out.extend_from_slice(encoded.as_bytes());
+            }
             _ => return None,
         }
         input = &input[mark + 5 + length..];
     }
+    if out.len().checked_add(input.len())? > limit { return None; }
     out.extend_from_slice(input);
-    (out.len() <= limit).then_some(out)
+    Some(out)
 }
 
 fn window(bytes: &[u8]) -> &[u8] { &bytes[bytes.len().saturating_sub(WINDOW)..] }
@@ -141,6 +156,7 @@ pub(crate) enum Exchange {
 
 impl SocketCommands {
     pub(crate) fn new(out: mpsc::Sender<Outgoing>) -> Self { Self { out, state: Default::default() } }
+    pub(crate) fn same_connection(&self, other: &Self) -> bool { Arc::ptr_eq(&self.state, &other.state) }
 
     /// Exchanges share history only within one action and workspace.
     fn kind(body: &[u8]) -> Option<String> {
@@ -156,6 +172,7 @@ impl SocketCommands {
     }
 
     pub(crate) async fn exchange(&self, headers: &[(&str, String)], body: &[u8], timeout: Duration, cancel: &CancellationToken) -> Exchange {
+        if cancel.is_cancelled() { return Exchange::Cancelled; }
         if self.out.is_closed() { return Exchange::NotRun; }
         let Some(kind) = Self::kind(body) else { return Exchange::NotRun; };
         let mut plain = serde_json::to_vec(&headers.iter().map(|(name, value)| (name.to_ascii_lowercase(), value.clone().into()))
@@ -167,6 +184,7 @@ impl SocketCommands {
         let (base_id, base) = base.unwrap_or_else(|| (0, Arc::from([])));
         let Some(data) = unpack(&packed, plain.len(), 0).filter(|back| *back == plain).and_then(|_| compress(&packed, &base)) else { return Exchange::NotRun; };
         if data.len() + 13 > MAX_FRAME { return Exchange::NotRun; }
+        if cancel.is_cancelled() { return Exchange::Cancelled; }
         let (reply, answer) = oneshot::channel();
         let id = {
             // Ids must reach the service in order.
@@ -183,7 +201,7 @@ impl SocketCommands {
             _ = cancel.cancelled() => return Exchange::Cancelled,
             answer = tokio::time::timeout(timeout, answer) => match answer { Ok(Ok(frame)) => frame, _ => return Exchange::Lost },
         };
-        if frame[0] == REFUSED {
+        if frame.first() == Some(&REFUSED) {
             if let Ok(mut state) = self.state.lock() { state.bases.retain(|b| b.id != base_id); }
             return Exchange::NotRun;
         }
@@ -221,6 +239,26 @@ mod tests {
         assert_eq!(unpack(&packed, 4096, 0).unwrap(), TEXT.as_bytes());
         assert!(unpack(&packed, 100, 0).is_none());
         for bad in [&[0u8][..], &[0, 2, 0, 0, 9, 1], &[0, 9, 0, 0, 0]] { assert!(unpack(bad, 4096, 0).is_none()); }
+        // Bound expanded output at every chunk, including hex, base64url and nested kind=1.
+        let hex_chunk = [0, 3, 0, 0, 4, 0xab, 0xab, 0xab, 0xab];
+        assert_eq!(unpack(&hex_chunk, 8, 0).unwrap(), b"abababab");
+        assert!(unpack(&hex_chunk, 7, 0).is_none());
+        let b64_chunk = [0, 2, 0, 0, 3, 1, 2, 3];
+        assert_eq!(unpack(&b64_chunk, 4, 0).unwrap(), b"AQID");
+        assert!(unpack(&b64_chunk, 3, 0).is_none());
+        let mut nested = vec![0, 1, 0, 0, hex_chunk.len() as u8];
+        nested.extend_from_slice(&hex_chunk);
+        assert_eq!(unpack(&nested, 11, 0).unwrap(), base64url(b"abababab").as_bytes());
+        assert!(unpack(&nested, 10, 0).is_none());
+        let mut bomb = vec![0, 3, 0, 0, 64];
+        bomb.extend_from_slice(&[0xaa; 64]);
+        for _ in 0..4 {
+            let mut wrap = vec![0, 1];
+            wrap.extend_from_slice(&(bomb.len() as u32).to_be_bytes()[1..]);
+            wrap.extend_from_slice(&bomb);
+            bomb = wrap;
+        }
+        assert!(unpack(&[bomb.as_slice(), bomb.as_slice(), bomb.as_slice()].concat(), 256, 0).is_none());
     }
 
     #[test]
@@ -287,9 +325,11 @@ mod tests {
         };
         tokio::join!(served, asked);
         assert!(matches!(ask().await, Exchange::Lost), "silence is uncertain");
+        let _ = sent.try_recv();
         stop.cancel();
         assert!(matches!(ask().await, Exchange::Cancelled));
+        assert!(sent.try_recv().is_err(), "an already-cancelled call sends no frame");
         drop(sent);
-        assert!(matches!(ask().await, Exchange::NotRun), "a closed socket sends nothing");
+        assert!(matches!(commands.exchange(&[], &text, wait, &CancellationToken::new()).await, Exchange::NotRun), "a closed socket sends nothing");
     }
 }

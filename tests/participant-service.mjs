@@ -75,7 +75,7 @@ if(!Number.isSafeInteger(shortGrant)||shortGrant!==0&&(shortGrant<5000||shortGra
 const sockets=compactReceiving?new (require('ws').WebSocketServer)({noServer:true,maxPayload:8196,perMessageDeflate:false}):null;
 const socketCounters={opened:0,request_bytes:0,response_bytes:0};
 const socketOrigins=new Map();
-const scopeTraffic={attach_requests:0,detach_requests:0,connection_probes:0,combined_probes:0,signed_rotations:0};
+const scopeTraffic={attach_requests:0,detach_requests:0,connection_probes:0,combined_probes:0,signed_rotations:0,command_requests:0,command_replies:0,command_refusals:0,packed_deliveries:0};
 sockets?.on('connection',ws=>{
  const socket=ws._socket,baseline=[socket.bytesRead,socket.bytesWritten];
  const duration=streamDurationOnce;
@@ -92,6 +92,11 @@ sockets?.on('connection',ws=>{
    setTimeout(()=>{if(ws.readyState===1)send(data,...args);},receiptDelayMs);
    return;
   }
+  if(Buffer.isBuffer(data)){
+   if(data[0]===24)scopeTraffic.command_replies++;
+   else if(data[0]===25)scopeTraffic.command_refusals++;
+   else if(data[0]===26)scopeTraffic.packed_deliveries++;
+  }
   if(Buffer.isBuffer(data)&&data.length===10&&data[0]===0x90){
    const ttl=data.readUInt16BE(8)*2;
    if(ttl>=60000&&ttl<=90000)scopeTraffic.combined_probes++;
@@ -104,6 +109,7 @@ sockets?.on('connection',ws=>{
   if(data[0]===11)scopeTraffic.detach_requests++;
   if(data[0]===13)scopeTraffic.connection_probes++;
   if(data[0]===16||data[0]===19)scopeTraffic.signed_rotations++;
+  if(data[0]===23)scopeTraffic.command_requests++;
  });
  socketOrigins.set(socket,baseline);
  ws.once('close',()=>{
@@ -127,9 +133,13 @@ const encryptedTraffic={request_bytes:0,response_bytes:0,connections:0};
 const plainTraffic={request_bytes:0,response_bytes:0};
 const commandBodies=Object.create(null);
 const app=(f.control??createPostgresControlApp)(f.kernel,{source:()=> '127.0.0.1',compactReceiving});
+const appFetch=app.fetch.bind(app);
+// Socket-carried commands call app.fetch with env.socketCommand=true; route
+// them through handle so fixture delays, counts and drop hooks apply equally.
+app.fetch=(request,env)=>env?.socketCommand?handle(request,env):appFetch(request,env);
 let activeControl=app;
 let rollbackControl=null;
-let offline=false,dropAction=null,delayName=null,delayAction=null,release=null,streamDurationOnce=0;
+let offline=false,dropAction=null,dropSocketAction=null,delayName=null,delayAction=null,release=null,streamDurationOnce=0;
 let rejectNextRebindMailbox=null,corruptFrame=null,keyDelayWorkspace=null,delayMailbox=null;
 let keyDelayMs=0,earlyEofCount=0,timeoutAction=null;const timeoutReleases=new Set();
 let resourceRefusal=null;const signedResourceRefusals=new Map();
@@ -137,7 +147,7 @@ let ignoreLeasePreference=false;
 let advertiseActionFeatures=true;
 let rejectSocket=false;
 const leaseReplies={preferred:0,compact:0,full:0};
-const counts={key_head_reads:0,key_head_bytes:0,commands:0,discovery:0,context:0,journal_reads:0,dropped:0,native_streams:0,corrupted_frames:0,delayed_keys:0,delayed:0,delayed_completed:0,members_batches:0,grant_batches:0,claim_commands:[],actions:{},ack_batches:{RECEIVER_STORED:{requests:0,items:0,max:0},APPLICATION_CONSUMED:{requests:0,items:0,max:0}},command_request_bytes:0,command_response_bytes:0,sse_bytes:0};
+const counts={key_head_reads:0,key_head_bytes:0,commands:0,socket_commands:0,socket_command_drops:0,discovery:0,context:0,journal_reads:0,dropped:0,native_streams:0,corrupted_frames:0,delayed_keys:0,delayed:0,delayed_completed:0,members_batches:0,grant_batches:0,claim_commands:[],actions:{},socket_actions:{},ack_batches:{RECEIVER_STORED:{requests:0,items:0,max:0},APPLICATION_CONSUMED:{requests:0,items:0,max:0}},command_request_bytes:0,command_response_bytes:0,sse_bytes:0};
 const instanceResolve={preferred:0,full:{requests:0,response_bytes:0},routing:{requests:0,response_bytes:0}};
 const commandIds=new Set();
 // Explicit maintainer measurement only. Buffer closed metadata in memory and
@@ -209,6 +219,7 @@ const handle=async (request,env)=>{
    if(!result.expired)throw Error('synthetic body did not expire');
   }
   if(options.drop_action!==undefined)dropAction=options.drop_action;
+  if(options.drop_socket_action!==undefined)dropSocketAction=options.drop_socket_action;
   if(options.hold_dropped_operation!==undefined)holdDroppedOperation=options.hold_dropped_operation===true;
   if(options.release_held_operation===true)heldOperation=null;
   if(options.reject_next_rebind_mailbox!==undefined)rejectNextRebindMailbox=options.reject_next_rebind_mailbox;
@@ -267,6 +278,10 @@ const handle=async (request,env)=>{
    counts.key_head_bytes+=Buffer.byteLength(wire);
   }
   counts.commands++;commandIds.add(command.command_id);
+  if(env?.socketCommand){
+   counts.socket_commands++;
+   counts.socket_actions[command.action_id]=(counts.socket_actions[command.action_id]??0)+1;
+  }
   if(heldOperation?.actor_id===command.actor_id&&(command.command_id===heldOperation.command_id||
      command.action_id==='structure.operation.get'&&command.body.command_id===heldOperation.command_id)){
    counts.held_operation_reads=(counts.held_operation_reads??0)+1;
@@ -333,8 +348,9 @@ const handle=async (request,env)=>{
   request=new Request(request,{headers});
  }
  const selectedControl=activeControl;
- const measured=queryObserver?await queryObserver.measure(()=>selectedControl.fetch(request,env)):null;
- let response=measured?measured.value:await selectedControl.fetch(request,env);
+ const dispatch=selectedControl===app?appFetch:selectedControl.fetch.bind(selectedControl);
+ const measured=queryObserver?await queryObserver.measure(()=>dispatch(request,env)):null;
+ let response=measured?measured.value:await dispatch(request,env);
  const readJson=async()=>{
   const wire=Buffer.from(await response.clone().arrayBuffer());
   return JSON.parse((response.headers.get('Content-Encoding')==='deflate'?inflateSync(wire):wire).toString());
@@ -437,6 +453,15 @@ const handle=async (request,env)=>{
     }
    }}catch{close();}})();
   },cancel(){closed=true;clearTimeout(timer);return reader.cancel().catch(()=>{});}}),{status:response.status,headers:response.headers});
+ }
+ if(env?.socketCommand&&command?.action_id===dropSocketAction&&response.status===200){
+  const result=await readJson();
+  if(result.result?.workspace_id&&!result.result.error){
+   dropSocketAction=null;counts.socket_command_drops++;
+   for(const socket of sockets?.clients??[])socket.terminate();
+   await pause(20);
+   return response;
+  }
  }
  if(command?.action_id===dropAction&&response.status===200){
   const result=await readJson();
