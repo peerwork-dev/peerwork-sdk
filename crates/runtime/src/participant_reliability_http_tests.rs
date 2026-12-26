@@ -1564,3 +1564,63 @@ async fn socket_command_write_drop_reconciles_without_duplicating_message() {
     assert!(delivered2.receiver_link_verified && delivered2.verification_failure.is_none());
     cohort.client.close().await.unwrap();
 }
+
+#[tokio::test(flavor="multi_thread",worker_threads=4)]
+#[ignore="requires PostgreSQL, the compact socket, WORKSPACE_HELD_PRESENCE_MS=30000 and WORKSPACE_SOCKET_COMMANDS=1"]
+async fn socket_carries_signed_pulse_and_presenting_host_ignores_ephemeral_listeners() {
+    use crate::participant_inbox::HostOperation;
+    assert_eq!(std::env::var("PEERWORK_TEST_COMPACT_RECEIVING").as_deref(), Ok("1"));
+    assert_eq!(std::env::var("WORKSPACE_HELD_PRESENCE_MS").as_deref(), Ok("30000"));
+    assert_eq!(std::env::var("WORKSPACE_SOCKET_COMMANDS").as_deref(), Ok("1"));
+    let mut cohort = Cohort::start(1).await;
+    let options = cohort.members[0].options.clone();
+    let scope = cohort.members[0].scope.clone();
+    let observe = || async {
+        cohort.client.host_operation(&options, HostOperation::PresentationPresence {
+            ready: true,
+            observed_at: Instant::now(),
+        }).await.unwrap();
+    };
+    let state = || async {
+        selected(&cohort.client, "structure.members.read", &scope,
+            json!({"view":"COLLABORATION","actor_id":cohort.client.actor_id(),"limit":1})).await["members"][0]["receiving"]["state"].clone()
+    };
+    let before_host = cohort.service.counts().await;
+    let socket_pulses_before = before_host["socket_actions"]["structure.mailbox.pulse"].as_u64().unwrap_or(0);
+    let settle = Instant::now();
+    loop {
+        observe().await;
+        let counts = cohort.service.counts().await;
+        if state().await == "REALTIME"
+            && counts["socket_actions"]["structure.mailbox.pulse"].as_u64().unwrap_or(0) > socket_pulses_before
+        {
+            break;
+        }
+        assert!(settle.elapsed() < Duration::from_secs(15), "presenting host never reached REALTIME over socket pulse");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    // Drop the initial ProgramWatch so signals starts empty while presenting is true,
+    // matching a resident runtime whose short-lived MCP/CLI tools attach and detach.
+    let initial = cohort.members.pop().unwrap();
+    drop(initial.watch);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    observe().await;
+    assert_eq!(state().await, "REALTIME");
+    let baseline = cohort.service.counts().await;
+    for _ in 0..5 {
+        observe().await;
+        let ephemeral = cohort.client.watch(options.clone()).await.unwrap();
+        let snap = ephemeral.page(0, 8).await.unwrap();
+        assert!(snap.receiver_link_verified);
+        drop(ephemeral);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let after = cohort.service.counts().await;
+    assert_eq!(
+        after["actions"]["structure.mailbox.pulse"],
+        baseline["actions"]["structure.mailbox.pulse"],
+        "ephemeral listener attaches/drops must not emit signed pulses while presenting: before={baseline} after={after}"
+    );
+    assert_eq!(state().await, "REALTIME");
+    cohort.client.close().await.unwrap();
+}

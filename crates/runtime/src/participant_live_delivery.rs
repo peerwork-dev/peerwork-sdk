@@ -107,7 +107,7 @@ fn checked_status(value: &Value, watch: &WatchOptions, binding: &Value) -> Resul
         || observed["binding"] != json!(watch)
         || item["revision"].as_u64().is_none()
         || observed["notification"]["revision"] != item["revision"]
-        || !matches!(value["sdk_version"].as_str(), Some("1.0.6" | "1.0.7" | "1.0.8" | "1.0.9" | "1.0.10"))
+        || !matches!(value["sdk_version"].as_str(), Some("1.0.6" | "1.0.7" | "1.0.8" | "1.0.9" | "1.0.10" | "1.0.11"))
         || value["actor_id"] != binding["actor_id"]
         || value["origin"] != binding["origin"]
         || [
@@ -340,11 +340,11 @@ mod tests {
         let mut status = json!({"actor_id":"actor","origin":"origin",
             "destinations":[{"destination_digest":destination(&watch),"revision":19,"control_state":"PAUSED"}],
             "observations":[{"binding":watch,"receiving_binding":binding,"notification":{"revision":19}}]});
-        for version in ["1.0.5", "1.0.11", "1.1.0"] {
+        for version in ["1.0.5", "1.0.12", "1.1.0"] {
             status["sdk_version"] = json!(version);
             assert!(checked_status(&status, &watch, &binding).is_err());
         }
-        for version in ["1.0.6", "1.0.7", "1.0.8", "1.0.9", "1.0.10"] {
+        for version in ["1.0.6", "1.0.7", "1.0.8", "1.0.9", "1.0.10", "1.0.11"] {
             status["sdk_version"] = json!(version);
             assert_eq!(
                 checked_status(&status, &watch, &binding).unwrap()["runtime_version"],

@@ -20,6 +20,7 @@ const MAX_REPLY: usize = 1024 * 1024;
 const MAX_BASES: usize = 6;
 const WINDOW: usize = 32_000;
 const MAX_DEPTH: u8 = 4;
+const PULSE_SOCKET_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Replace long base64url and hex runs with the bytes they stand for. A zero
 /// byte, which JSON text never holds, starts each: kind, 24-bit length, bytes.
@@ -159,22 +160,23 @@ impl SocketCommands {
     pub(crate) fn same_connection(&self, other: &Self) -> bool { Arc::ptr_eq(&self.state, &other.state) }
 
     /// Exchanges share history only within one action and workspace.
-    fn kind(body: &[u8]) -> Option<String> {
+    fn kind(body: &[u8]) -> Option<(String, bool)> {
         #[derive(serde::Deserialize)]
         struct Envelope { jws: String }
         #[derive(serde::Deserialize)]
         struct Command { action_id: String, workspace_id: Option<String> }
         let envelope = serde_json::from_slice::<Envelope>(body).ok()?;
         let command: Command = serde_json::from_slice(&decode_base64url(envelope.jws.split('.').nth(1)?).ok()?).ok()?;
-        // These repair the socket itself, so they must not depend on it.
-        if matches!(command.action_id.as_str(), "structure.mailbox.pulse" | "structure.communication.stream.get") { return None; }
-        Some(format!("{}\n{}", command.action_id, command.workspace_id.unwrap_or_default()))
+        // Opening a receiving stream repairs the socket itself, so it must not depend on it.
+        if command.action_id == "structure.communication.stream.get" { return None; }
+        let pulse = command.action_id == "structure.mailbox.pulse";
+        Some((format!("{}\n{}", command.action_id, command.workspace_id.unwrap_or_default()), pulse))
     }
 
     pub(crate) async fn exchange(&self, headers: &[(&str, String)], body: &[u8], timeout: Duration, cancel: &CancellationToken) -> Exchange {
         if cancel.is_cancelled() { return Exchange::Cancelled; }
         if self.out.is_closed() { return Exchange::NotRun; }
-        let Some(kind) = Self::kind(body) else { return Exchange::NotRun; };
+        let Some((kind, pulse)) = Self::kind(body) else { return Exchange::NotRun; };
         let mut plain = serde_json::to_vec(&headers.iter().map(|(name, value)| (name.to_ascii_lowercase(), value.clone().into()))
             .collect::<serde_json::Map<_, _>>()).unwrap_or_default();
         plain.push(b'\n');
@@ -197,9 +199,10 @@ impl SocketCommands {
             state.last_id = id;
             id
         };
+        let wait = if pulse { timeout.min(PULSE_SOCKET_TIMEOUT) } else { timeout };
         let frame = tokio::select! {
             _ = cancel.cancelled() => return Exchange::Cancelled,
-            answer = tokio::time::timeout(timeout, answer) => match answer { Ok(Ok(frame)) => frame, _ => return Exchange::Lost },
+            answer = tokio::time::timeout(wait, answer) => match answer { Ok(Ok(frame)) => frame, _ => return Exchange::Lost },
         };
         if frame.first() == Some(&REFUSED) {
             if let Ok(mut state) = self.state.lock() { state.bases.retain(|b| b.id != base_id); }
@@ -289,10 +292,8 @@ mod tests {
         let wait = Duration::from_millis(50);
         let text = body("structure.mailbox.ack");
         let ask = || commands.exchange(&[], &text, wait, &stop);
-        // These repair the socket, so they never use it.
-        for action in ["structure.mailbox.pulse", "structure.communication.stream.get"] {
-            assert!(matches!(commands.exchange(&[], &body(action), wait, &stop).await, Exchange::NotRun));
-        }
+        // Opening a stream repairs the socket itself, so it never uses it.
+        assert!(matches!(commands.exchange(&[], &body("structure.communication.stream.get"), wait, &stop).await, Exchange::NotRun));
         assert!(sent.try_recv().is_err());
         // An answered exchange becomes the base of the next one.
         let reply = b"{\"ok\":true}".to_vec();
@@ -331,5 +332,40 @@ mod tests {
         assert!(sent.try_recv().is_err(), "an already-cancelled call sends no frame");
         drop(sent);
         assert!(matches!(commands.exchange(&[], &text, wait, &CancellationToken::new()).await, Exchange::NotRun), "a closed socket sends nothing");
+    }
+
+    #[tokio::test]
+    async fn signed_pulses_use_socket_dictionary_and_cap_silent_socket_wait() {
+        let (out, mut sent) = mpsc::channel(4);
+        let (commands, stop) = (SocketCommands::new(out), CancellationToken::new());
+        let pulse = body("structure.mailbox.pulse");
+        let reply = b"{\"mailbox\":{\"lease_until\":90000}}".to_vec();
+        let served = async {
+            let first: Outgoing = sent.recv().await.unwrap();
+            let length = u32::from_be_bytes(first.wire[9..13].try_into().unwrap()) as usize;
+            let request = expand(&first.wire[13..], &[], length).unwrap();
+            assert!(unpack(&request, 4096, 0).unwrap().ends_with(&pulse));
+            let mut frame = vec![REPLY];
+            frame.extend_from_slice(&first.id.to_be_bytes());
+            frame.extend_from_slice(&[3, 0, 200, 0, 0, 0, reply.len() as u8]);
+            frame.extend_from_slice(&compress(&reply, &request).unwrap());
+            let _ = first.reply.send(frame.into());
+            let second: Outgoing = sent.recv().await.unwrap();
+            assert_eq!(second.wire[5..9], first.id.to_be_bytes(), "subsequent pulse reuses prior pulse dictionary");
+            assert!(second.wire.len() * 2 < first.wire.len());
+            // Hold `second.reply` open without answering to simulate a silent blackholed socket.
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            drop(second);
+        };
+        let asked = async {
+            assert!(matches!(commands.exchange(&[], &pulse, Duration::from_secs(15), &stop).await,
+                Exchange::Reply(value) if value.status == 200 && value.wire == reply));
+            let started = tokio::time::Instant::now();
+            assert!(matches!(commands.exchange(&[], &pulse, Duration::from_secs(15), &stop).await, Exchange::Lost));
+            let elapsed = started.elapsed();
+            assert!((Duration::from_millis(1900)..Duration::from_millis(2800)).contains(&elapsed),
+                "silent pulse socket waited {elapsed:?}, expected ~2s inside the 5 s pulse budget");
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(4), async { tokio::select! { _ = served => {}, _ = asked => {} } }).await.unwrap();
     }
 }

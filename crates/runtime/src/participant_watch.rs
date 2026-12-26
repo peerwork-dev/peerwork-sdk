@@ -485,10 +485,31 @@ impl Slot {
         self.next_keys = Instant::now();
         self.next_control = Instant::now();
     }
+    fn presenting(&self) -> bool {
+        self.binding.options.host_destination.is_none() && self.presence.current_host_ready()
+    }
+    fn active_consumer(&self) -> bool {
+        !self.signals.is_empty() || self.presenting()
+    }
+    fn execution_state(&self) -> &'static str {
+        if self.active_consumer() { "UNKNOWN" } else { "OFFLINE" }
+    }
+    fn attach_signal(&mut self) -> mpsc::Receiver<()> {
+        let was_active = self.active_consumer();
+        let (tx, rx) = mpsc::channel(1);
+        let _ = tx.try_send(());
+        self.signals.push(tx);
+        if was_active != self.active_consumer() {
+            self.presence.version = self.presence.version.saturating_add(1);
+        }
+        rx
+    }
     fn retain_signals(&mut self) {
-        let had_listener=!self.signals.is_empty();
-        self.signals.retain(|s|!s.is_closed());
-        if had_listener&&self.signals.is_empty(){self.presence.version=self.presence.version.saturating_add(1);}
+        let was_active = self.active_consumer();
+        self.signals.retain(|s| !s.is_closed());
+        if was_active != self.active_consumer() {
+            self.presence.version = self.presence.version.saturating_add(1);
+        }
     }
     fn notify(&mut self) {
         self.generation = self.generation.saturating_add(1);
@@ -1114,8 +1135,7 @@ pub(crate) async fn run(
                             slots.insert(key.clone(),value);
                         }
                         let entry=slots.get_mut(&key).unwrap();entry.enabled=true;
-                        if entry.signals.is_empty(){entry.presence.version=entry.presence.version.saturating_add(1);}
-                        let (tx,rx)=mpsc::channel(1);let _=tx.try_send(());entry.signals.push(tx);Ok(rx)
+                        Ok(entry.attach_signal())
                     })();let _=reply.send(attached);
                 },
                 Some(Command::RecentReply{namespace,options,item,reply})=>{
@@ -1631,20 +1651,14 @@ pub(crate) async fn run(
                     s.pulse_cancel=Some(stop.clone());
                     let access=access.clone(); let options=options.clone(); let work_key=work_key.clone();
                     let mut fence=json!({"mailbox_id":pins.mailbox_id,"receiver_id":pins.receiver_id,"epoch":pins.epoch});
-                    let presenting = options.host_destination.is_none() && s.presence.current_host_ready();
-                    fence["ready"] = json!(s.receive_fault.is_none() && s.link_verified
-                        && (!s.signals.is_empty() || presenting));
+                    fence["ready"] = json!(s.receive_fault.is_none() && s.link_verified && s.active_consumer());
                     let ordered_ready = !store.host_has_unknown(&options.workspace_id, &options.mailbox_id).unwrap_or(true);
                     let presence_version = s.presence.version;
                     let presence = (options.host_destination.is_some() || s.presence.host_at.is_some())
                         .then(|| s.presence.clone());
                     let destination = pins.destination_digest.clone();
                     fence["event_format"]=json!(peerwork_core::communication::WORKSPACE_EVENT_FORMAT);
-                    fence["execution_state"] = json!(if s.signals.is_empty() {
-                        "OFFLINE"
-                    } else {
-                        "UNKNOWN"
-                    });
+                    fence["execution_state"] = json!(s.execution_state());
                     if let Some(presence)=&presence {
                         fence["presence"]=presence.wire(&destination,ordered_ready);
                     }
@@ -2750,5 +2764,55 @@ mod reliability_tests {
         assert_eq!(s.state,"BLOCKED");
         s.ack_failure(Failure{no_effect:true,code:"MAILBOX_EPOCH_MISMATCH".into(),retryable:false});
         assert!(s.blocked);
+    }
+    #[test]
+    fn presenting_host_ignores_ephemeral_listener_flips_while_plain_watch_tracks_them() {
+        let mut plain = selected();
+        assert!(!plain.active_consumer());
+        assert_eq!(plain.execution_state(), "OFFLINE");
+        let v0 = plain.presence.version;
+        let rx1 = plain.attach_signal();
+        assert!(plain.active_consumer());
+        assert_eq!(plain.execution_state(), "UNKNOWN");
+        assert_eq!(plain.presence.version, v0 + 1);
+        let rx2 = plain.attach_signal();
+        assert_eq!(plain.presence.version, v0 + 1);
+        drop(rx1);
+        plain.retain_signals();
+        assert_eq!(plain.presence.version, v0 + 1);
+        drop(rx2);
+        plain.retain_signals();
+        assert!(!plain.active_consumer());
+        assert_eq!(plain.execution_state(), "OFFLINE");
+        assert_eq!(plain.presence.version, v0 + 2);
+
+        let mut live = selected();
+        live.host_observed(json!({"mode":"LIVE","ready":true,"execution_state":"IDLE"}), Instant::now()).unwrap();
+        assert!(live.presenting());
+        assert!(live.active_consumer());
+        assert_eq!(live.execution_state(), "UNKNOWN");
+        let live_version = live.presence.version;
+        let ephemeral = live.attach_signal();
+        assert_eq!(live.presence.version, live_version, "ephemeral listener attach must not bump presence when already presenting");
+        assert_eq!(live.execution_state(), "UNKNOWN");
+        drop(ephemeral);
+        live.retain_signals();
+        assert_eq!(live.presence.version, live_version, "ephemeral listener drop must not flip presenting host to OFFLINE");
+        assert!(live.active_consumer());
+        assert_eq!(live.execution_state(), "UNKNOWN");
+
+        let mut bridged = selected();
+        bridged.binding.options.host_destination = Some("a".repeat(64));
+        bridged.host_observed(json!({"mode":"LIVE","ready":true,"execution_state":"IDLE"}), Instant::now()).unwrap();
+        assert!(!bridged.presenting(), "host_destination requires its own attached listener");
+        assert_eq!(bridged.execution_state(), "OFFLINE");
+        let bv = bridged.presence.version;
+        let brx = bridged.attach_signal();
+        assert_eq!(bridged.presence.version, bv + 1);
+        assert_eq!(bridged.execution_state(), "UNKNOWN");
+        drop(brx);
+        bridged.retain_signals();
+        assert_eq!(bridged.presence.version, bv + 2);
+        assert_eq!(bridged.execution_state(), "OFFLINE");
     }
 }
