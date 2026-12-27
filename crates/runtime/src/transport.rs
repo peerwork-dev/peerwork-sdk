@@ -10,15 +10,22 @@ use std::sync::{Arc,atomic::{AtomicU64,Ordering}};
 
 // Leave room for multi-page scans of small results. The independent byte
 // limit still bounds total retained result bytes.
-const MAX_VERIFIED_RECORD_PAGES: usize = 32;
-const MAX_VERIFIED_RECORD_AUTHORS: usize = 24;
+const MAX_VERIFIED_RECORD_PAGES: usize = 256;
+const MAX_AUTHOR_SCOPES: usize = 4;
+const MAX_CACHED_RECORD_AUTHORS_PER_SCOPE: usize = 48;
+const MAX_WIRE_RECORD_AUTHORS: usize = 24;
+const MIN_CACHED_AUTHOR_BYTES: usize = 512;
 const MAX_RECORD_CACHE_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Default)]
 struct RecordReadCache {
-    routes: VecDeque<RecordRoute>,
     pages: VecDeque<([u8; 32], Arc<VerifiedRecordPage>)>,
-    author_scope: Option<[u8; 32]>,
+    scopes: VecDeque<ScopedRecordCache>,
+}
+
+struct ScopedRecordCache {
+    scope: [u8; 32],
+    routes: VecDeque<RecordRoute>,
     authors: VecDeque<(String, Arc<str>)>,
 }
 
@@ -35,7 +42,7 @@ pub(crate) fn record_scope(receipt_key: &str, actor: &str, workspace: &str) -> [
     peerwork_core::crypto::sha256(format!("{receipt_key}:{actor}:{workspace}").as_bytes())
 }
 
-impl RecordReadCache {
+impl ScopedRecordCache {
     fn index_routes(&mut self, value: &peerwork_core::wire_json::WireValue) {
         use peerwork_core::wire_json::WireValue;
         let Some(instance) = value.get("instance_id").and_then(WireValue::as_string) else { return };
@@ -301,8 +308,11 @@ impl HttpTransport {
             Exchange::NotRun => None,
             Exchange::Cancelled => Some(Err(cancelled)),
             Exchange::Reply(response) => Some(Ok(response)),
-            Exchange::Lost => {
-                // Do not send another command into a silent socket, without
+            // Keep the socket handle in suspect quarantine so monotonic IDs and
+            // dictionaries survive once inbound traffic proves the socket is live.
+            Exchange::TimedOut => Some(Err(lost)),
+            Exchange::Closed => {
+                // Do not send another command into a closed socket, without
                 // clearing a newer socket that has already replaced it.
                 if let Ok(mut current) = self.socket_commands.lock() {
                     if current.as_ref().is_some_and(|active| active.same_connection(&commands)) {
@@ -763,14 +773,16 @@ impl HttpTransport {
 
     pub(crate) fn verified_record_route(&self, scope: [u8; 32], instance: &str, record: &str) -> Option<(String, String)> {
         let cache = self.record_page.lock().ok()?;
-        if cache.author_scope != Some(scope) { return None; }
-        let route = cache.routes.iter().rev().find(|r| r.instance == instance && r.record == record)?;
+        let scoped = cache.scopes.iter().find(|s| s.scope == scope)?;
+        let route = scoped.routes.iter().rev().find(|r| r.instance == instance && r.record == record)?;
         Some((route.context.clone(), route.protocol.clone()))
     }
 
     pub(crate) fn verified_record_authors(&self, scope: [u8; 32]) -> Vec<(String, Arc<str>)> {
-        self.record_page.lock().ok().filter(|cache| cache.author_scope == Some(scope))
-            .map(|cache| cache.authors.iter().cloned().collect()).unwrap_or_default()
+        self.record_page.lock().ok()
+            .and_then(|cache| cache.scopes.iter().find(|s| s.scope == scope)
+                .map(|s| s.authors.iter().rev().take(MAX_WIRE_RECORD_AUTHORS).cloned().collect()))
+            .unwrap_or_default()
     }
 
     pub(crate) fn remember_verified_read(&self, key: [u8; 32], author_scope: Option<[u8; 32]>, result: &str, history_read: bool) {
@@ -785,25 +797,33 @@ impl HttpTransport {
                 || cache.pages.iter().map(|(_,page)| page.result.len()+page.history.as_ref().map_or(0,String::len)).sum::<usize>() > MAX_RECORD_CACHE_BYTES {
                 cache.pages.pop_front();
             }
-            let Some(scope)=author_scope else { return; };
-            if cache.author_scope != Some(scope) {
-                cache.author_scope = Some(scope);
-                cache.authors.clear();
-                cache.routes.clear();
-            }
-            let Some(value) = value else { return; };
-            cache.index_routes(&value);
-            let Some(peerwork_core::wire_json::WireValue::Object(sources)) = value.get("sources") else { return; };
-            for (_, source) in sources {
-                let (Some(digest), Some(wire)) = (source.get("intent_digest").and_then(|v| v.as_string()),
-                    source.get("author_intent").and_then(|v| v.as_string())) else { continue; };
-                if wire.len() < 1024 || digest != peerwork_core::crypto::sha256_hex(wire.as_bytes()) { continue; }
-                cache.authors.retain(|(saved, _)| saved != &digest);
-                cache.authors.push_back((digest, Arc::from(wire)));
-                while cache.authors.len() > MAX_VERIFIED_RECORD_AUTHORS
-                    || cache.authors.iter().map(|(_,wire)| wire.len()).sum::<usize>() > MAX_RECORD_CACHE_BYTES {
-                    cache.authors.pop_front();
+            let Some(scope) = author_scope else { return; };
+            let mut scoped = cache.scopes.iter().position(|s| s.scope == scope)
+                .and_then(|index| cache.scopes.remove(index))
+                .unwrap_or_else(|| ScopedRecordCache { scope, routes: VecDeque::new(), authors: VecDeque::new() });
+            if let Some(value) = value {
+                scoped.index_routes(&value);
+                if let Some(peerwork_core::wire_json::WireValue::Object(sources)) = value.get("sources") {
+                    for (_, source) in sources {
+                        let (Some(digest), Some(wire)) = (source.get("intent_digest").and_then(|v| v.as_string()),
+                            source.get("author_intent").and_then(|v| v.as_string())) else { continue; };
+                        if wire.len() < MIN_CACHED_AUTHOR_BYTES || wire.len() > MAX_RECORD_CACHE_BYTES
+                            || digest != peerwork_core::crypto::sha256_hex(wire.as_bytes()) { continue; }
+                        scoped.authors.retain(|(saved, _)| saved != &digest);
+                        scoped.authors.push_back((digest, Arc::from(wire)));
+                        while scoped.authors.len() > MAX_CACHED_RECORD_AUTHORS_PER_SCOPE {
+                            scoped.authors.pop_front();
+                        }
+                    }
                 }
+            }
+            cache.scopes.push_back(scoped);
+            while cache.scopes.len() > MAX_AUTHOR_SCOPES {
+                cache.scopes.pop_front();
+            }
+            while cache.scopes.iter().flat_map(|s| &s.authors).map(|(_, wire)| wire.len()).sum::<usize>() > MAX_RECORD_CACHE_BYTES {
+                let Some(oldest) = cache.scopes.iter_mut().find(|s| !s.authors.is_empty()) else { break; };
+                oldest.authors.pop_front();
             }
         }
     }
@@ -1385,6 +1405,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn timed_out_socket_command_quarantines_without_clearing_live_socket_handle() {
+        let mut cfg = TransportConfig::new("https://example.invalid");
+        cfg.timeout = Duration::from_millis(40);
+        let transport = HttpTransport::new(cfg).unwrap();
+        let (out, mut rx) = tokio::sync::mpsc::channel(4);
+        let sc = crate::socket_commands::SocketCommands::new(out);
+        transport.use_socket_commands(sc.clone());
+        let cmd = serde_json::json!({"action_id":"structure.mailbox.ack","workspace_id":"W"}).to_string();
+        let body = serde_json::json!({"jws":format!("e30.{}.{}",peerwork_core::crypto::base64url(cmd.as_bytes()),peerwork_core::crypto::base64url(&[7;64]))}).to_string().into_bytes();
+        let cancel = CancellationToken::new();
+
+        // Hold the oneshot open so exchange times out instead of closing.
+        let timed_out = async {
+            transport.socket_exchange(&[], &body, TransportError::Network, TransportError::Cancelled, &cancel).await
+        };
+        let hold = async {
+            let pending = rx.recv().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            pending
+        };
+        let (res, _held) = tokio::join!(timed_out, hold);
+        assert!(matches!(res, Some(Err(TransportError::Network))));
+        assert!(sc.is_suspect(), "timeout quarantines the socket handle");
+        assert!(transport.socket_commands.lock().unwrap().as_ref().is_some_and(|active| active.same_connection(&sc)),
+            "timeout must not clear self.socket_commands so monotonic IDs and bases survive");
+        // While suspect, socket_exchange immediately yields None (0ms HTTPS fallback).
+        assert!(transport.socket_exchange(&[], &body, TransportError::Network, TransportError::Cancelled, &cancel).await.is_none());
+        // Inbound proof of life unquarantines the same socket handle.
+        sc.note_inbound();
+        assert!(!sc.is_suspect());
+    }
+
+    #[tokio::test]
     async fn send_phase_scope_excludes_interleaved_and_spawned_work_and_survives_cancellation(){
         let transport=HttpTransport::new(TransportConfig::new("https://example.invalid")).unwrap();
         tokio::join!(
@@ -1552,32 +1605,79 @@ mod tests {
             http.remember_verified_read([0;32],Some(scope),&page.to_string(),false);
         }
         assert!(http.verified_record_route(scope,&instance,&id(0)).is_none());
-        assert_eq!(http.verified_record_route(scope,&instance,&id(1)),Some((context,protocol)));
+        assert_eq!(http.verified_record_route(scope,&instance,&id(1)),Some((context.clone(),protocol.clone())));
         assert!(http.verified_record_route(scope,"other",&id(1)).is_none());
         for other in [record_scope("key","other","space"),record_scope("changed","actor","space"),record_scope("key","actor","other")] {
             assert!(http.verified_record_route(other,&instance,&id(1)).is_none());
         }
-        http.remember_verified_read([0;32],Some([1;32]),"{}",false);
+        // Up to 4 workspace scopes coexist without wiping each other; a 5th evicts the LRU scope.
+        for s in [[1;32],[2;32],[3;32]] {
+            http.remember_verified_read([0;32],Some(s),"{}",false);
+        }
+        assert_eq!(http.verified_record_route(scope,&instance,&id(1)),Some((context,protocol)));
+        http.remember_verified_read([0;32],Some([4;32]),"{}",false);
         assert!(http.verified_record_route(scope,&instance,&id(1)).is_none());
     }
 
     #[test]
     fn verified_pages_respect_count_and_total_byte_bounds() {
         let http = HttpTransport::new(local_config("http://127.0.0.1:9000/".into())).unwrap();
-        for i in 0..=32 {
-            http.remember_verified_read([i; 32], Some([1; 32]), "{}", false);
+        let key = |i: u16| {
+            let mut k = [0u8; 32];
+            k[..2].copy_from_slice(&i.to_le_bytes());
+            k
+        };
+        for i in 0..=256 {
+            http.remember_verified_read(key(i), Some([1; 32]), "{}", false);
         }
-        assert!(http.verified_record_page([0; 32]).is_none());
-        assert!(http.verified_record_page([1; 32]).is_some());
-        http.remember_verified_read([33; 32], Some([1; 32]), "{}", false);
-        assert!(http.verified_record_page([2; 32]).is_none());
+        assert!(http.verified_record_page(key(0)).is_none());
+        assert!(http.verified_record_page(key(1)).is_some());
+        http.remember_verified_read(key(257), Some([1; 32]), "{}", false);
+        assert!(http.verified_record_page(key(2)).is_none());
+        assert!(http.verified_record_page(key(1)).is_some());
         let large = format!(r#""{}""#, "x".repeat(1024 * 1024 - 2));
-        for i in 34..37 {
-            http.remember_verified_read([i; 32], Some([1; 32]), &large, false);
+        for i in 258..261 {
+            http.remember_verified_read(key(i), Some([1; 32]), &large, false);
         }
-        assert!(http.verified_record_page([34; 32]).is_none());
+        assert!(http.verified_record_page(key(258)).is_none());
         assert_eq!(http.record_page.lock().unwrap().pages.len(), 2);
-        assert_eq!(&*http.verified_record_page([35; 32]).unwrap().result, large);
+        assert_eq!(&*http.verified_record_page(key(259)).unwrap().result, large);
+    }
+
+    #[test]
+    fn verified_authors_admit_512b_intents_retain_4_scopes_and_cap_wire_header_at_24_newest() {
+        let http = HttpTransport::new(local_config("http://127.0.0.1:9000/".into())).unwrap();
+        let scope_a = record_scope("key", "actor", "space-a");
+        let small = "s".repeat(400);
+        let small_digest = peerwork_core::crypto::sha256_hex(small.as_bytes());
+        http.remember_verified_read([1; 32], Some(scope_a),
+            &serde_json::json!({"sources":{"s":{"intent_digest":small_digest,"author_intent":small}}}).to_string(), false);
+        assert!(http.verified_record_authors(scope_a).is_empty(), "<512 B author intents stay inline");
+
+        let mut digests = Vec::new();
+        for i in 0..40usize {
+            let wire = format!("author-{i:03}-{}", "a".repeat(600));
+            let digest = peerwork_core::crypto::sha256_hex(wire.as_bytes());
+            digests.push(digest.clone());
+            let page = serde_json::json!({"sources":{"a":{"intent_digest":digest,"author_intent":wire}}});
+            http.remember_verified_read([2; 32], Some(scope_a), &page.to_string(), false);
+        }
+        let wire_authors = http.verified_record_authors(scope_a);
+        assert_eq!(wire_authors.len(), 24, "outbound pw-record-authors inventory must never exceed 24 digests");
+        let returned_digests: Vec<String> = wire_authors.into_iter().map(|(d, _)| d).collect();
+        let expected_newest: Vec<String> = digests[16..40].iter().rev().cloned().collect();
+        assert_eq!(returned_digests, expected_newest, "wire slice must take the 24 most-recent digests");
+
+        // Three additional workspace scopes retain scope_a's authors without wiping.
+        for label in ["space-b", "space-c", "space-d"] {
+            let other = record_scope("key", "actor", label);
+            let wire = format!("{label}-{}", "b".repeat(600));
+            let digest = peerwork_core::crypto::sha256_hex(wire.as_bytes());
+            let page = serde_json::json!({"sources":{"a":{"intent_digest":digest,"author_intent":wire}}});
+            http.remember_verified_read([3; 32], Some(other), &page.to_string(), false);
+            assert_eq!(http.verified_record_authors(other).len(), 1);
+        }
+        assert_eq!(http.verified_record_authors(scope_a).len(), 24);
     }
 
     #[tokio::test]

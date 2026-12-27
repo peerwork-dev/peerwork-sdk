@@ -6,7 +6,7 @@
 use crate::transport::ExactHttpResponse;
 use miniz_oxide::{deflate::core as deflate, inflate::{core as inflate, TINFLStatus}};
 use peerwork_core::crypto::{base64url, decode_base64url};
-use std::{collections::VecDeque, sync::{Arc, Mutex}, time::Duration};
+use std::{collections::VecDeque, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, time::Duration};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tokio_tungstenite::tungstenite::Bytes;
@@ -144,20 +144,27 @@ struct State { last_id: u32, bases: VecDeque<Base> }
 pub(crate) struct SocketCommands {
     out: mpsc::Sender<Outgoing>,
     state: Arc<Mutex<State>>,
+    suspect: Arc<AtomicBool>,
 }
 
 pub(crate) enum Exchange {
     /// The service has not run it, or can safely be given the same command again.
     NotRun,
-    /// Sent, and the socket ended or stayed silent.
-    Lost,
+    /// Sent, and waiting for the socket reply timed out; quarantine until inbound proof of life.
+    TimedOut,
+    /// Sent, and the socket ended or returned an unreadable reply.
+    Closed,
     Cancelled,
     Reply(ExactHttpResponse),
 }
 
 impl SocketCommands {
-    pub(crate) fn new(out: mpsc::Sender<Outgoing>) -> Self { Self { out, state: Default::default() } }
+    pub(crate) fn new(out: mpsc::Sender<Outgoing>) -> Self {
+        Self { out, state: Default::default(), suspect: Arc::new(AtomicBool::new(false)) }
+    }
     pub(crate) fn same_connection(&self, other: &Self) -> bool { Arc::ptr_eq(&self.state, &other.state) }
+    pub(crate) fn note_inbound(&self) { self.suspect.store(false, Ordering::Release); }
+    pub(crate) fn is_suspect(&self) -> bool { self.suspect.load(Ordering::Acquire) }
 
     /// Exchanges share history only within one action and workspace.
     fn kind(body: &[u8]) -> Option<(String, bool)> {
@@ -175,7 +182,7 @@ impl SocketCommands {
 
     pub(crate) async fn exchange(&self, headers: &[(&str, String)], body: &[u8], timeout: Duration, cancel: &CancellationToken) -> Exchange {
         if cancel.is_cancelled() { return Exchange::Cancelled; }
-        if self.out.is_closed() { return Exchange::NotRun; }
+        if self.out.is_closed() || self.is_suspect() { return Exchange::NotRun; }
         let Some((kind, pulse)) = Self::kind(body) else { return Exchange::NotRun; };
         let mut plain = serde_json::to_vec(&headers.iter().map(|(name, value)| (name.to_ascii_lowercase(), value.clone().into()))
             .collect::<serde_json::Map<_, _>>()).unwrap_or_default();
@@ -189,9 +196,9 @@ impl SocketCommands {
         if cancel.is_cancelled() { return Exchange::Cancelled; }
         let (reply, answer) = oneshot::channel();
         let id = {
-            // Ids must reach the service in order.
+            // Ids must reach the service in strict monotonic order without wrapping.
             let Ok(mut state) = self.state.lock() else { return Exchange::NotRun; };
-            let id = state.last_id.wrapping_add(1);
+            let Some(id) = state.last_id.checked_add(1) else { return Exchange::NotRun; };
             let mut wire = vec![REQUEST];
             for value in [id, base_id, packed.len() as u32] { wire.extend_from_slice(&value.to_be_bytes()); }
             wire.extend_from_slice(&data);
@@ -202,10 +209,19 @@ impl SocketCommands {
         let wait = if pulse { timeout.min(PULSE_SOCKET_TIMEOUT) } else { timeout };
         let frame = tokio::select! {
             _ = cancel.cancelled() => return Exchange::Cancelled,
-            answer = tokio::time::timeout(wait, answer) => match answer { Ok(Ok(frame)) => frame, _ => return Exchange::Lost },
+            answer = tokio::time::timeout(wait, answer) => match answer {
+                Ok(Ok(frame)) => frame,
+                Ok(Err(_)) => return Exchange::Closed,
+                Err(_) => {
+                    self.suspect.store(true, Ordering::Release);
+                    return Exchange::TimedOut;
+                }
+            },
         };
         if frame.first() == Some(&REFUSED) {
-            if let Ok(mut state) = self.state.lock() { state.bases.retain(|b| b.id != base_id); }
+            if frame.get(5) == Some(&3) {
+                if let Ok(mut state) = self.state.lock() { state.bases.retain(|b| b.id != base_id); }
+            }
             return Exchange::NotRun;
         }
         let decode = || {
@@ -216,7 +232,7 @@ impl SocketCommands {
             let wire = if flags & 1 == 1 { unpack(&restored, MAX_REPLY, 0)? } else { restored.clone() };
             Some((flags, ExactHttpResponse { status, wire }, restored))
         };
-        let Some((flags, response, restored)) = decode() else { return Exchange::Lost; };
+        let Some((flags, response, restored)) = decode() else { return Exchange::Closed; };
         if flags & 2 == 2 {
             if let Ok(mut state) = self.state.lock() {
                 state.bases.push_back(Base { id, kind, packed: [&packed[..], &restored[..]].concat().into() });
@@ -307,10 +323,17 @@ mod tests {
             frame.extend_from_slice(&[3, 0, 200, 0, 0, 0, reply.len() as u8]);
             frame.extend_from_slice(&compress(&reply, &request).unwrap());
             let _ = first.reply.send(frame.into());
+            // BUSY (2) refuses the request without invalidating the saved base.
+            let busy_req = sent.recv().await.unwrap();
+            assert_eq!(busy_req.wire[5..9], first.id.to_be_bytes());
+            let mut busy = vec![REFUSED];
+            busy.extend_from_slice(&busy_req.id.to_be_bytes());
+            busy.push(2);
+            let _ = busy_req.reply.send(busy.into());
             let second = sent.recv().await.unwrap();
-            assert_eq!(second.wire[5..9], first.id.to_be_bytes());
+            assert_eq!(second.wire[5..9], first.id.to_be_bytes(), "BUSY preserves the dictionary");
             assert!(second.wire.len() * 2 < first.wire.len());
-            // A refusal ran nothing and forgets the base.
+            // UNKNOWN_BASE (3) forgets the base.
             let mut refused = vec![REFUSED];
             refused.extend_from_slice(&second.id.to_be_bytes());
             refused.push(3);
@@ -322,11 +345,23 @@ mod tests {
         let asked = async {
             assert!(matches!(ask().await, Exchange::Reply(value) if value.status == 200 && value.wire == reply));
             assert!(matches!(ask().await, Exchange::NotRun));
-            assert!(matches!(ask().await, Exchange::Lost));
+            assert!(matches!(ask().await, Exchange::NotRun));
+            assert!(matches!(ask().await, Exchange::Closed));
         };
         tokio::join!(served, asked);
-        assert!(matches!(ask().await, Exchange::Lost), "silence is uncertain");
+        // Timeout sets suspect quarantine; subsequent calls immediately return NotRun until inbound life.
+        let held_fut = ask();
+        assert!(matches!(held_fut.await, Exchange::TimedOut), "silence times out and quarantines");
+        assert!(commands.is_suspect());
         let _ = sent.try_recv();
+        assert!(matches!(ask().await, Exchange::NotRun), "quarantined socket yields immediate HTTPS fallback");
+        assert!(sent.try_recv().is_err(), "quarantined socket queues nothing");
+        commands.note_inbound();
+        assert!(!commands.is_suspect());
+        // Exhausted u32 command IDs fall back to HTTPS rather than wrapping to 0.
+        commands.state.lock().unwrap().last_id = u32::MAX;
+        assert!(matches!(ask().await, Exchange::NotRun));
+        commands.state.lock().unwrap().last_id = 10;
         stop.cancel();
         assert!(matches!(ask().await, Exchange::Cancelled));
         assert!(sent.try_recv().is_err(), "an already-cancelled call sends no frame");
@@ -335,7 +370,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn signed_pulses_use_socket_dictionary_and_cap_silent_socket_wait() {
+    async fn signed_pulses_use_socket_dictionary_and_quarantine_silent_socket_with_self_heal() {
         let (out, mut sent) = mpsc::channel(4);
         let (commands, stop) = (SocketCommands::new(out), CancellationToken::new());
         let pulse = body("structure.mailbox.pulse");
@@ -351,21 +386,39 @@ mod tests {
             frame.extend_from_slice(&compress(&reply, &request).unwrap());
             let _ = first.reply.send(frame.into());
             let second: Outgoing = sent.recv().await.unwrap();
+            assert_eq!(second.id, 2);
             assert_eq!(second.wire[5..9], first.id.to_be_bytes(), "subsequent pulse reuses prior pulse dictionary");
             assert!(second.wire.len() * 2 < first.wire.len());
-            // Hold `second.reply` open without answering to simulate a silent blackholed socket.
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            // Hold `second.reply` open past the 2 s pulse cap, then wait for recovery exchange id=3.
+            let third: Outgoing = sent.recv().await.unwrap();
+            assert_eq!(third.id, 3, "resumed socket command keeps monotonic id");
+            assert_eq!(third.wire[5..9], first.id.to_be_bytes(), "resumed socket command keeps dictionary");
+            let t_len = u32::from_be_bytes(third.wire[9..13].try_into().unwrap()) as usize;
+            let base = [&request[..], &reply[..]].concat();
+            let t_req = expand(&third.wire[13..], window(&base), t_len).unwrap();
+            let mut frame3 = vec![REPLY];
+            frame3.extend_from_slice(&third.id.to_be_bytes());
+            frame3.extend_from_slice(&[3, 0, 200, 0, 0, 0, reply.len() as u8]);
+            frame3.extend_from_slice(&compress(&reply, window(&[&base[..], &t_req[..]].concat())).unwrap());
+            let _ = third.reply.send(frame3.into());
             drop(second);
         };
         let asked = async {
             assert!(matches!(commands.exchange(&[], &pulse, Duration::from_secs(15), &stop).await,
                 Exchange::Reply(value) if value.status == 200 && value.wire == reply));
             let started = tokio::time::Instant::now();
-            assert!(matches!(commands.exchange(&[], &pulse, Duration::from_secs(15), &stop).await, Exchange::Lost));
+            assert!(matches!(commands.exchange(&[], &pulse, Duration::from_secs(15), &stop).await, Exchange::TimedOut));
             let elapsed = started.elapsed();
             assert!((Duration::from_millis(1900)..Duration::from_millis(2800)).contains(&elapsed),
                 "silent pulse socket waited {elapsed:?}, expected ~2s inside the 5 s pulse budget");
+            assert!(commands.is_suspect());
+            let fallback_started = tokio::time::Instant::now();
+            assert!(matches!(commands.exchange(&[], &pulse, Duration::from_secs(15), &stop).await, Exchange::NotRun));
+            assert!(fallback_started.elapsed() < Duration::from_millis(25), "quarantine fallback must be immediate");
+            commands.note_inbound();
+            assert!(matches!(commands.exchange(&[], &pulse, Duration::from_secs(15), &stop).await,
+                Exchange::Reply(value) if value.status == 200 && value.wire == reply));
         };
-        let _ = tokio::time::timeout(Duration::from_secs(4), async { tokio::select! { _ = served => {}, _ = asked => {} } }).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(served, asked); }).await.unwrap();
     }
 }

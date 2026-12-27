@@ -144,7 +144,7 @@ pub(crate) struct CompactChannel {
     requests:mpsc::Sender<Request>,
     rotation:Option<(RotationTerms,mpsc::Sender<Rotation>)>,
     held:bool,
-    commands:Option<mpsc::Sender<crate::socket_commands::Outgoing>>,
+    commands:Option<crate::socket_commands::SocketCommands>,
     pulse_clock:Arc<Mutex<Option<VerifiedGrant>>>,
     missed_receipts:Arc<AtomicU8>,
     ended:Arc<OnceLock<&'static str>>,
@@ -527,8 +527,8 @@ pub(crate) async fn connect(transport:&HttpTransport,token:&str,stream_id:&str,i
     };
     let (mut channel,input)=drive(socket,pins,cancel,deadline,batched,scoped,connection_lease,short,rotation);
     channel.held=held;
-    if let Some(out)=channel.commands.take().filter(|_|commands){
-        transport.use_socket_commands(crate::socket_commands::SocketCommands::new(out));
+    if let Some(sc)=channel.commands.take().filter(|_|commands){
+        transport.use_socket_commands(sc);
     }
     Ok((channel,input))
 }
@@ -545,6 +545,8 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
     let (rotate,mut rotations)=mpsc::channel(1);
     let (changes,mut change_rx)=mpsc::channel(1);
     let (commands,mut command_rx)=mpsc::channel::<crate::socket_commands::Outgoing>(4);
+    let socket_commands=crate::socket_commands::SocketCommands::new(commands);
+    let channel_commands=socket_commands.clone();
     let scopes=Arc::new(Mutex::new(pins.into_iter().map(Some).collect::<Vec<_>>()));
     let channel_scopes=scopes.clone();
     let connection=cancel.clone();
@@ -640,20 +642,25 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
                 },
                 message=socket.next()=>match message{
                     Some(Ok(Message::Binary(data))) if rotation.is_some_and(|terms|data.first()==Some(if terms.all_scopes{&ROTATED_ALL}else{&17}))=>{
+                        socket_commands.note_inbound();
                         if delivery.try_send(Input::Grant(data)).is_err(){break "INPUT_QUEUE_FULL";}
                     },
                     Some(Ok(Message::Binary(data))) if rotation.is_some_and(|terms|terms.all_scopes)&&data.len()==2&&data[0]==ROTATION_REFUSED=>{
+                        socket_commands.note_inbound();
                         if delivery.try_send(Input::GrantRefused(data[1])).is_err(){break "INPUT_QUEUE_FULL";}
                     },
                     Some(Ok(Message::Binary(data))) if data.len()>5&&matches!(data[0],crate::socket_commands::REPLY|crate::socket_commands::REFUSED)=>{
+                        socket_commands.note_inbound();
                         // An abandoned request has no reader left.
                         if let Some(reply)=command_replies.remove(&u32::from_be_bytes(data[1..5].try_into().unwrap())){let _=reply.send(data);}
                     },
                     Some(Ok(Message::Binary(data))) if scoped&&data.first()==Some(&crate::socket_commands::PACKED_DELIVERY)=>{
                         let Some(frame)=crate::socket_commands::delivery(&data) else{break "DELIVERY_ENCODING";};
+                        socket_commands.note_inbound();
                         if delivery.try_send(Input::Data(frame.into())).is_err(){break "INPUT_QUEUE_FULL";}
                     },
                     Some(Ok(Message::Binary(data))) if scoped&&data.len()==2&&data[0]==KEY_HEAD_CHANGED=>{
+                        socket_commands.note_inbound();
                         let pin=channel_scopes.lock().ok().and_then(|scopes|scopes.get(data[1] as usize).cloned().flatten());
                         if let Some(pin)=pin{
                             if delivery.try_send(Input::KeyHeadChanged(pin)).is_err(){break "INPUT_QUEUE_FULL";}
@@ -663,16 +670,21 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
                         // Each packet contains one independent zlib stream. The restored
                         // signed envelope follows the same verification path as plain data.
                         let Ok(frame)=crate::transport::inflate_json(&data[1..],MAX_FRAME_BYTES+63,&cancel).await else{break "DELIVERY_ENCODING";};
-                        if frame.is_empty()||delivery.try_send(Input::Data(frame.into())).is_err(){break "INPUT_QUEUE_FULL";}
+                        if frame.is_empty(){break "INPUT_QUEUE_FULL";}
+                        socket_commands.note_inbound();
+                        if delivery.try_send(Input::Data(frame.into())).is_err(){break "INPUT_QUEUE_FULL";}
                     },
                     Some(Ok(Message::Binary(data))) if data.first()==Some(&DELIVERY)=>{
+                        socket_commands.note_inbound();
                         if delivery.try_send(Input::Data(data.slice(1..))).is_err(){break "INPUT_QUEUE_FULL";}
                     },
                     Some(Ok(Message::Binary(data))) if connection_lease&&data.len()==5&&data[0]==PROBE_ACK=>{
+                        socket_commands.note_inbound();
                         keepalive.as_mut().unwrap().acknowledge(u32::from_be_bytes(data[1..].try_into().unwrap()),tokio::time::Instant::now());
                     },
                     Some(Ok(Message::Binary(data))) if connection_lease&&data.first()==Some(&SCOPE_LEASES)=>{
                         let Some(leases)=read_scope_leases(&data) else{break "LEASE_FRAME_INVALID";};
+                        socket_commands.note_inbound();
                         let Ok(scopes)=channel_scopes.lock() else{break "DRIVER_CLOSED";};
                         let mut renewed=Vec::with_capacity(leases.len());
                         for (slot,ttl) in leases{
@@ -689,12 +701,14 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
                     },
                     Some(Ok(Message::Binary(data))) if !batched&&data.first()==Some(&RECEIPT)&&data.len()>=10=>{
                         if !deliver_receipt(&data,&mut pending,&mut heads){break "RECEIPT_INVALID";}
+                        socket_commands.note_inbound();
                     },
                     Some(Ok(Message::Binary(data))) if short && data.first().is_some_and(|v|v & 0xf8 == SHORT_RECEIPT)=>{
                         let ttl=short_probe_ttl(&data,combined);
                         let body=if ttl.is_some(){&data[..8]}else{&data[..]};
                         let Some(receipt)=expand_short_receipt(body,&pending) else{break "RECEIPT_INVALID";};
                         if !deliver_receipt(&receipt,&mut pending,&mut heads){break "RECEIPT_INVALID";}
+                        socket_commands.note_inbound();
                         let now=tokio::time::Instant::now();
                         if let (Some(ttl),Some(probe))=(ttl,keepalive.as_mut()){
                             let Ok(scopes)=channel_scopes.lock() else{break "DRIVER_CLOSED";};
@@ -711,10 +725,12 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
                     },
                     Some(Ok(Message::Binary(data))) if batched&&data.first()==Some(&RECEIPT_BATCH)=>{
                         if !deliver_receipt_batch(&data,&mut pending,&mut heads){break "RECEIPT_INVALID";}
+                        socket_commands.note_inbound();
                     },
                     Some(Ok(Message::Binary(data))) if scoped&&data.len()==6&&data[0]==ATTACHED=>{
                         let Some(ScopePending::Attach{id,pin,deadline:until,reply})=scope_pending.take() else{break "SCOPE_FRAME_INVALID";};
                         if data[1..5]!=id.to_be_bytes(){break "SCOPE_FRAME_INVALID";}
+                        socket_commands.note_inbound();
                         if let Some(probe)=&mut keepalive{probe.confirmed_traffic(tokio::time::Instant::now());}
                         if data[5]==255{let _=reply.send(false);continue;}
                         let slot=data[5] as usize;
@@ -731,6 +747,7 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
                     Some(Ok(Message::Binary(data))) if scoped&&data.len()==2&&data[0]==DETACHED=>{
                         let slot=data[1];
                         if slot as usize>=BATCH_LIMIT{break "SCOPE_FRAME_INVALID";}
+                        socket_commands.note_inbound();
                         if let Some((_,reply))=pending.remove(&slot){let _=reply.send(None);}
                         heads.remove(&slot);
                         anchors.remove(&slot);
@@ -754,7 +771,7 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
         // Record the ending before the input channel closes. An earlier cause wins.
         let _=ended.set(reason);
     });
-    (CompactChannel{scopes,held:false,commands:Some(commands),pulse_clock:Default::default(),missed_receipts:Default::default(),ended:exit,rotation:rotation.map(|terms|(terms,rotate)),changes:scoped.then_some(changes),requests,connection},frames)
+    (CompactChannel{scopes,held:false,commands:Some(channel_commands),pulse_clock:Default::default(),missed_receipts:Default::default(),ended:exit,rotation:rotation.map(|terms|(terms,rotate)),changes:scoped.then_some(changes),requests,connection},frames)
 }
 
 
@@ -1079,5 +1096,62 @@ mod tests {
         assert!(channel.renew(0, 4, &body, [0; 16], &cancel).await.is_none());
         assert!(connection.is_cancelled());
         assert_eq!(channel.exit_reason(), Some("RECEIPT_MISSED"));
+    }
+
+    #[tokio::test]
+    async fn inbound_binary_server_frame_heals_suspect_socket_commands_without_resetting_state() {
+        tokio::task::LocalSet::new().run_until(async {
+            let (client, server) = tokio::io::duplex(4096);
+            let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+            let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+            let cancel = KernelCancellationToken::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let (mut channel, mut input) = drive(client, vec![test_pin("one")], cancel.clone(), deadline, true, true, true, false, None);
+            let sc = channel.commands.take().unwrap();
+            let cmd = serde_json::json!({"action_id":"structure.mailbox.ack","workspace_id":"W"}).to_string();
+            let body = serde_json::json!({"jws":format!("e30.{}.{}",base64url(cmd.as_bytes()),base64url(&[5;64]))}).to_string().into_bytes();
+            let stop = tokio_util::sync::CancellationToken::new();
+
+            let peer = async {
+                // Consume initial PROBE frame from connection_lease keepalive, then first REQUEST (id=1), without replying yet.
+                let first_msg = server.next().await.unwrap().unwrap();
+                let req1 = match first_msg {
+                    Message::Binary(frame) if frame[0] == PROBE => {
+                        let Message::Binary(req) = server.next().await.unwrap().unwrap() else { panic!("req1"); };
+                        req
+                    }
+                    Message::Binary(req) => req,
+                    other => panic!("unexpected {other:?}"),
+                };
+                assert_eq!(req1[0], crate::socket_commands::REQUEST);
+                assert_eq!(&req1[1..5], &1u32.to_be_bytes());
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                // Ping must not clear suspect; an authenticated binary frame (DELIVERY) clears suspect.
+                server.send(Message::Ping(Bytes::from_static(b"p"))).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                server.send(Message::Binary(Bytes::from_static(&[DELIVERY, 9]))).await.unwrap();
+                // Expect next REQUEST to preserve monotonic id=2 on the same socket.
+                let req2 = loop {
+                    match server.next().await.unwrap().unwrap() {
+                        Message::Binary(frame) if frame[0] == crate::socket_commands::REQUEST => break frame,
+                        _ => continue,
+                    }
+                };
+                assert_eq!(&req2[1..5], &2u32.to_be_bytes());
+                let mut refused = vec![crate::socket_commands::REFUSED];
+                refused.extend_from_slice(&2u32.to_be_bytes());
+                refused.push(2);
+                server.send(Message::Binary(refused.into())).await.unwrap();
+            };
+            let caller = async {
+                assert!(matches!(sc.exchange(&[], &body, Duration::from_millis(40), &stop).await, crate::socket_commands::Exchange::TimedOut));
+                assert!(sc.is_suspect());
+                assert!(matches!(sc.exchange(&[], &body, Duration::from_millis(40), &stop).await, crate::socket_commands::Exchange::NotRun));
+                assert!(matches!(input.recv().await, Some(Input::Data(bytes)) if bytes.as_ref() == [9]));
+                assert!(!sc.is_suspect());
+                assert!(matches!(sc.exchange(&[], &body, Duration::from_secs(1), &stop).await, crate::socket_commands::Exchange::NotRun));
+            };
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(peer, caller); }).await.unwrap();
+        }).await;
     }
 }
