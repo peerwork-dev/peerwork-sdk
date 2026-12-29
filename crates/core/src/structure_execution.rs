@@ -12,7 +12,8 @@ pub fn is_record_page_read(action: &str) -> bool {
 pub const RESULT_VALIDATOR: &str = "application/json; pw-result=";
 pub fn is_conditional_result_read(action: &str) -> bool {
     matches!(action, "structure.instance.get" | "structure.instance.resolve"
-        | "structure.protocol.resolve" | "structure.conversation.messages.read")
+        | "structure.protocol.resolve" | "structure.conversation.messages.read"
+        | "structure.grant.get" | "structure.record.get" | "structure.conversation.deliveries.read")
 }
 pub const PROTOCOL_UPGRADE_FEATURE: &str = "protocol-instance-upgrade-v1";
 pub const ACTION_REVISION_DIAGNOSTICS_FEATURE: &str = "action-revision-diagnostics-v1";

@@ -355,7 +355,7 @@ impl Hub {
         if wait_ms == 0 {
             return self.poll_admitted(client, options,admission).await;
         }
-        let mut watch = client.watch(options.clone()).await?;
+        let mut watch = client.watch_internal_observer(options.clone()).await?;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
         loop {
             let changed = self.changed.notified();
@@ -904,6 +904,7 @@ fn compact(entry: &Value) -> Result<Value> {
                 "thread_root",
                 "message_kind",
                 "conversation_id",
+                "conversation",
                 "context",
                 "mentions",
                 "event",

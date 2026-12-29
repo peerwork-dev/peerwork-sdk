@@ -1,6 +1,13 @@
 //! Aliases are addressing conveniences, not grants. An exact instance in a
 //! selected Space uses the existing client and current service resolution.
 use super::*;
+use std::{collections::BTreeMap, sync::{Mutex, OnceLock}};
+
+fn resolved_instance_cache() -> &'static Mutex<BTreeMap<String, String>> {
+    static CACHE: OnceLock<Mutex<BTreeMap<String, String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
 impl AgentTools {
     pub(super) async fn select_instance(&self, selector: &str, request: &AgentRequest) -> Result<Self> {
         let (workspace, instance) = match selector.split_once('/') {
@@ -28,23 +35,55 @@ impl AgentTools {
             // A metadata route may be broader than the selected sender. It
             // resolves the instance but never becomes an action credential.
             let client = &self.client;
-            let original_id = match request {
-                AgentRequest::Act { operation_id, .. } | AgentRequest::Status { operation_id, .. } | AgentRequest::Recover { operation_id, .. } => Some(operation_id),
-                _ => None,
-            };
-            if let Some(id) = original_id {
-                selected.profile.protocols.insert(selector.into(), Scope { workspace_id: Some(workspace.clone()), instance_id: Some(instance.into()), ..Default::default() });
-                selected.protocol_clients.insert(selector.into(), client.clone());
-                if let Some((_, scope, _, _)) = selected.original_protocol_operation(selector, id).await? {
-                    let scope=scope.clone();selected.profile.protocols.insert(selector.into(), scope);return Ok(selected);
+            // Cross-binding workspace record reads and default-execution reads
+            // never sign a pre-resolved protocol_digest, so avoid an extra
+            // structure.instance.resolve round trip on every page.
+            let needs_protocol_digest = !matches!(
+                request,
+                AgentRequest::Read { view, execution_context_id, record_id, .. }
+                    if execution_context_id.is_some()
+                        || record_id.is_some()
+                        || matches!(view.as_str(), "records" | "instance" | "summary" | "revision")
+            );
+            if !needs_protocol_digest {
+                (Scope { workspace_id: Some(workspace), instance_id: Some(instance.into()), protocol_digest: None }, client.clone())
+            } else {
+                let original_id = match request {
+                    AgentRequest::Act { operation_id, .. } | AgentRequest::Status { operation_id, .. } | AgentRequest::Recover { operation_id, .. } => Some(operation_id),
+                    _ => None,
+                };
+                if let Some(id) = original_id {
+                    selected.profile.protocols.insert(selector.into(), Scope { workspace_id: Some(workspace.clone()), instance_id: Some(instance.into()), ..Default::default() });
+                    selected.protocol_clients.insert(selector.into(), client.clone());
+                    if let Some((_, scope, _, _)) = selected.original_protocol_operation(selector, id).await? {
+                        let scope=scope.clone();selected.profile.protocols.insert(selector.into(), scope);return Ok(selected);
+                    }
+                    if !matches!(request, AgentRequest::Act { .. }) {return Err(invalid("OPERATION_NOT_FOUND"));}
                 }
-                if !matches!(request, AgentRequest::Act { .. }) {return Err(invalid("OPERATION_NOT_FOUND"));}
+                let cache_key = serde_json::json!([self.client.origin(), self.client.actor_id(), &workspace, instance]).to_string();
+                let cached = if matches!(request, AgentRequest::Read { .. } | AgentRequest::Protocol { .. }) {
+                    resolved_instance_cache().lock().ok().and_then(|c| c.get(&cache_key).cloned())
+                } else {
+                    None
+                };
+                let digest = if let Some(digest) = cached {
+                    digest
+                } else {
+                    let observed = self.read_client(self.directory_client(&workspace), "structure.instance.resolve", Scope { workspace_id: Some(workspace.clone()), ..Default::default() }, serde_json::json!({"instance_id":instance,"view":"ROUTING"})).await?;
+                    let digest = observed["default_binding"]["protocol_digest"].as_str()
+                        .or_else(|| observed["instance"]["protocol_digest"].as_str())
+                        .ok_or_else(|| invalid("PROTOCOL_RESOLUTION_FAILED"))?
+                        .to_owned();
+                    if let Ok(mut c) = resolved_instance_cache().lock() {
+                        if c.len() >= 128 && !c.contains_key(&cache_key) {
+                            if let Some(first) = c.keys().next().cloned() { c.remove(&first); }
+                        }
+                        c.insert(cache_key, digest.clone());
+                    }
+                    digest
+                };
+                (Scope { workspace_id: Some(workspace), instance_id: Some(instance.into()), protocol_digest: Some(digest) }, client.clone())
             }
-            let observed = self.read_client(self.directory_client(&workspace), "structure.instance.resolve", Scope { workspace_id: Some(workspace.clone()), ..Default::default() }, serde_json::json!({"instance_id":instance,"view":"ROUTING"})).await?;
-            let digest = observed["default_binding"]["protocol_digest"].as_str()
-                .or_else(|| observed["instance"]["protocol_digest"].as_str())
-                .ok_or_else(|| invalid("PROTOCOL_RESOLUTION_FAILED"))?;
-            (Scope { workspace_id: Some(workspace), instance_id: Some(instance.into()), protocol_digest: Some(digest.into()) }, client.clone())
         };
         selected.profile.protocols.insert(selector.into(), scope);
         selected.protocol_clients.insert(selector.into(), client);

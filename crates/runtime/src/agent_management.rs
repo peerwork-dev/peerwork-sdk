@@ -140,7 +140,7 @@ impl AgentTools {
                 object.insert("instance_id".into(),json!(instance));
             }
         }
-        if name=="grant.read"&&!object.contains_key("view"){object.insert("view".into(),json!("SUMMARY"));}
+        if matches!(name,"grant.get"|"grant.read")&&!object.contains_key("view"){object.insert("view".into(),json!("SUMMARY"));}
         for field in spec.required {if !object.contains_key(*field){let mut e=invalid("MANAGEMENT_FIELD_REQUIRED");e.details=Some(json!({"operation":name,"field":field,"next_action":"DESCRIBE_SELECTED_OPERATION"}));return Err(e);}}
         let (fallback,scope)=match spec.scope {
             "identity" if workspace.is_none()&&protocol.is_none()&&instance_id.is_none()=>(&self.client,Scope::default()),

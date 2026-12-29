@@ -8,18 +8,24 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use std::sync::{Arc,atomic::{AtomicU64,Ordering}};
 
-// Leave room for multi-page scans of small results. The independent byte
-// limit still bounds total retained result bytes.
+// Leave room for multi-page scans so 20-40 page instance reads do not Belady-thrash,
+// while isolating metadata/conversation validators in their own bounded LRU.
 const MAX_VERIFIED_RECORD_PAGES: usize = 256;
+const MAX_RECORD_PAGE_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_VERIFIED_METADATA_RESULTS: usize = 128;
+const MAX_METADATA_CACHE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_AUTHOR_SCOPES: usize = 4;
-const MAX_CACHED_RECORD_AUTHORS_PER_SCOPE: usize = 48;
+const MAX_CACHED_RECORD_AUTHORS_PER_SCOPE: usize = 512;
+const MAX_AUTHOR_CACHE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WIRE_RECORD_AUTHORS: usize = 24;
 const MIN_CACHED_AUTHOR_BYTES: usize = 512;
-const MAX_RECORD_CACHE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CACHED_MESSAGES_PER_SCOPE: usize = 128;
+const MAX_MESSAGE_CACHE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Default)]
 struct RecordReadCache {
-    pages: VecDeque<([u8; 32], Arc<VerifiedRecordPage>)>,
+    record_pages: VecDeque<([u8; 32], Arc<VerifiedRecordPage>)>,
+    metadata_results: VecDeque<([u8; 32], Arc<VerifiedRecordPage>)>,
     scopes: VecDeque<ScopedRecordCache>,
 }
 
@@ -27,6 +33,7 @@ struct ScopedRecordCache {
     scope: [u8; 32],
     routes: VecDeque<RecordRoute>,
     authors: VecDeque<(String, Arc<str>)>,
+    messages: VecDeque<(String, Arc<str>)>,
 }
 
 // A page can establish an immutable record's execution context. It cannot
@@ -67,18 +74,26 @@ pub(crate) struct VerifiedRecordPage {
     pub(crate) validator: String,
     pub(crate) result: Arc<str>,
     history: Option<String>,
-    unchanged: std::sync::atomic::AtomicU8,
+    author_digests: Vec<String>,
 }
 
 impl VerifiedRecordPage {
-    // Limit extra request bytes during stable polling. The first change
-    // after backoff travels in full and starts a fresh window.
-    pub(crate) fn note_unchanged(&self) {
-        use std::sync::atomic::Ordering::Relaxed;
-        if self.history.is_some() {
-            let _ = self.unchanged.fetch_update(Relaxed, Relaxed, |n| (n < 2).then(|| n + 1));
-        }
+    pub(crate) fn note_unchanged(&self) {}
+}
+
+fn active_message_entries(result: &str) -> Vec<(String, String)> {
+    use peerwork_core::{canonical::Path, crypto::{base64url, sha256},
+        wire_json::{canonical_wire_value, parse_wire_json_bounded, WireValue}};
+    let Ok(value) = parse_wire_json_bounded(result.as_bytes(), 32, 1024 * 1024) else { return Vec::new(); };
+    let Some(WireValue::Array(items)) = value.get("messages") else { return Vec::new(); };
+    let mut out = Vec::new();
+    for item in items.iter().take(32) {
+        if item.get("state").and_then(WireValue::as_string).as_deref() != Some("ACTIVE") { continue; }
+        let Ok(canonical) = canonical_wire_value(item, Path::STRUCTURED) else { continue; };
+        let digest = base64url(&sha256(canonical.as_bytes()));
+        out.push((digest, canonical));
     }
+    out
 }
 
 fn history_inventory(result: &str) -> Option<String> {
@@ -708,7 +723,7 @@ impl HttpTransport {
     /// A typed, non-mutating structure read cannot leave an uncertain business
     /// submission. Preserve timeout/network/cancellation causes instead of
     /// classifying every failed HTTP POST as SubmittedUncertain.
-    pub(crate) async fn post_structure_read(&self,signed:&peerwork_core::prepared_command::SignedPreparedCommand,cancel:&CancellationToken,prefer_minimal:bool, cached:Option<&VerifiedRecordPage>,known_authors:&[(String, Arc<str>)])->Result<ExactHttpResponse,TransportError> {
+    pub(crate) async fn post_structure_read(&self,signed:&peerwork_core::prepared_command::SignedPreparedCommand,cancel:&CancellationToken,prefer_minimal:bool, cached:Option<&VerifiedRecordPage>,known_authors:&[(String, Arc<str>)],standalone_history:Option<&str>)->Result<ExactHttpResponse,TransportError> {
         if peerwork_core::structure_execution::operation_kind(signed.proof().action_id())!=Some(peerwork_core::structure_execution::StructureOperationKind::Read)
             || !valid_command_path(signed.proof().path()) || signed.http_body().is_empty() || signed.http_body().len()>262_144 {
             return Err(TransportError::InvalidOrigin);
@@ -739,11 +754,13 @@ impl HttpTransport {
         } else if let Some(saved)=cached.filter(|_|conditional) {
             let prefix=peerwork_core::structure_execution::RESULT_VALIDATOR;
             let mut accept=format!("{prefix}{}",saved.validator);
-            if let Some(inventory)=saved.history.as_ref().filter(|_| saved.unchanged.load(std::sync::atomic::Ordering::Relaxed) < 2) {
+            if let Some(inventory)=saved.history.as_ref() {
                 accept.push_str(", application/json; pw-history=");
                 accept.push_str(inventory);
             }
             headers.push(("accept",accept));
+        } else if let Some(inventory)=standalone_history.filter(|_|signed.proof().action_id()=="structure.conversation.messages.read") {
+            headers.push(("accept",format!("application/json, application/json; pw-history={inventory}")));
         }
         if signed.proof().path()=="/api/workspace/v1/commands" {
             // A read changes nothing, so a lost one is simply asked again.
@@ -764,10 +781,16 @@ impl HttpTransport {
 
     pub(crate) fn verified_record_page(&self, key: [u8; 32]) -> Option<Arc<VerifiedRecordPage>> {
         let mut cache = self.record_page.lock().ok()?;
-        let index = cache.pages.iter().position(|(saved, _)| *saved == key)?;
-        let entry = cache.pages.remove(index)?;
+        if let Some(index) = cache.record_pages.iter().position(|(saved, _)| *saved == key) {
+            let entry = cache.record_pages.remove(index)?;
+            let page = entry.1.clone();
+            cache.record_pages.push_back(entry);
+            return Some(page);
+        }
+        let index = cache.metadata_results.iter().position(|(saved, _)| *saved == key)?;
+        let entry = cache.metadata_results.remove(index)?;
         let page = entry.1.clone();
-        cache.pages.push_back(entry);
+        cache.metadata_results.push_back(entry);
         Some(page)
     }
 
@@ -778,52 +801,132 @@ impl HttpTransport {
         Some((route.context.clone(), route.protocol.clone()))
     }
 
+    #[cfg(test)]
     pub(crate) fn verified_record_authors(&self, scope: [u8; 32]) -> Vec<(String, Arc<str>)> {
-        self.record_page.lock().ok()
-            .and_then(|cache| cache.scopes.iter().find(|s| s.scope == scope)
-                .map(|s| s.authors.iter().rev().take(MAX_WIRE_RECORD_AUTHORS).cloned().collect()))
-            .unwrap_or_default()
+        self.verified_record_authors_for_page(scope, None, false)
+    }
+
+    pub(crate) fn verified_record_authors_for_page(&self, scope: [u8; 32], cached: Option<&VerifiedRecordPage>, continuation: bool) -> Vec<(String, Arc<str>)> {
+        let Ok(cache) = self.record_page.lock() else { return Vec::new(); };
+        let Some(scoped) = cache.scopes.iter().find(|s| s.scope == scope) else { return Vec::new(); };
+        if let Some(page) = cached {
+            let mut selected = Vec::with_capacity(MAX_WIRE_RECORD_AUTHORS);
+            for digest in page.author_digests.iter().take(MAX_WIRE_RECORD_AUTHORS) {
+                if let Some(entry) = scoped.authors.iter().find(|(saved, _)| saved == digest) {
+                    selected.push(entry.clone());
+                }
+            }
+            if !continuation && selected.len() < MAX_WIRE_RECORD_AUTHORS {
+                for entry in scoped.authors.iter().rev() {
+                    if selected.len() >= MAX_WIRE_RECORD_AUTHORS { break; }
+                    if !selected.iter().any(|(d, _)| d == &entry.0) {
+                        selected.push(entry.clone());
+                    }
+                }
+            }
+            return selected;
+        }
+        if continuation && scoped.authors.len() > MAX_WIRE_RECORD_AUTHORS {
+            return Vec::new();
+        }
+        scoped.authors.iter().rev().take(MAX_WIRE_RECORD_AUTHORS).cloned().collect()
+    }
+
+    pub(crate) fn verified_standalone_message_history(&self, scope: [u8; 32]) -> Option<(String, String)> {
+        let cache = self.record_page.lock().ok()?;
+        let scoped = cache.scopes.iter().find(|s| s.scope == scope)?;
+        let mut digests = Vec::with_capacity(32);
+        let mut bodies = Vec::with_capacity(32);
+        let mut bytes = 16usize;
+        for (digest, raw) in scoped.messages.iter().rev().take(32) {
+            if bytes + raw.len() + 1 > 900_000 { break; }
+            bytes += raw.len() + 1;
+            digests.push(digest.as_str());
+            bodies.push(raw.as_ref());
+        }
+        if digests.len() < 2 { return None; }
+        Some((digests.join("."), format!("{{\"messages\":[{}]}}", bodies.join(","))))
     }
 
     pub(crate) fn remember_verified_read(&self, key: [u8; 32], author_scope: Option<[u8; 32]>, result: &str, history_read: bool) {
+        self.remember_verified_read_typed(key, author_scope, result, !history_read, history_read);
+    }
+
+    pub(crate) fn remember_verified_read_typed(&self, key: [u8; 32], scope_opt: Option<[u8; 32]>, result: &str, is_record_page: bool, history_read: bool) {
         if result.len() > 1024 * 1024 { return; }
         let history = if history_read { history_inventory(result) } else { None };
-        let value = author_scope.and_then(|_|peerwork_core::wire_json::parse_wire_json_bounded(result.as_bytes(), 40, 1024 * 1024).ok());
+        let active_messages = if history_read && scope_opt.is_some() { active_message_entries(result) } else { Vec::new() };
+        let value = if is_record_page && scope_opt.is_some() {
+            peerwork_core::wire_json::parse_wire_json_bounded(result.as_bytes(), 40, 1024 * 1024).ok()
+        } else {
+            None
+        };
         if let Ok(mut cache) = self.record_page.lock() {
-            let validator = peerwork_core::crypto::base64url(&peerwork_core::crypto::sha256(result.as_bytes()));
-            cache.pages.retain(|(saved, _)| saved != &key);
-            cache.pages.push_back((key, Arc::new(VerifiedRecordPage { validator, history, unchanged: Default::default(), result: Arc::from(result) })));
-            while cache.pages.len() > MAX_VERIFIED_RECORD_PAGES
-                || cache.pages.iter().map(|(_,page)| page.result.len()+page.history.as_ref().map_or(0,String::len)).sum::<usize>() > MAX_RECORD_CACHE_BYTES {
-                cache.pages.pop_front();
-            }
-            let Some(scope) = author_scope else { return; };
-            let mut scoped = cache.scopes.iter().position(|s| s.scope == scope)
-                .and_then(|index| cache.scopes.remove(index))
-                .unwrap_or_else(|| ScopedRecordCache { scope, routes: VecDeque::new(), authors: VecDeque::new() });
-            if let Some(value) = value {
-                scoped.index_routes(&value);
-                if let Some(peerwork_core::wire_json::WireValue::Object(sources)) = value.get("sources") {
+            let mut author_digests = Vec::new();
+            let mut new_authors = Vec::new();
+            if let Some(ref val) = value {
+                if let Some(peerwork_core::wire_json::WireValue::Object(sources)) = val.get("sources") {
                     for (_, source) in sources {
                         let (Some(digest), Some(wire)) = (source.get("intent_digest").and_then(|v| v.as_string()),
                             source.get("author_intent").and_then(|v| v.as_string())) else { continue; };
-                        if wire.len() < MIN_CACHED_AUTHOR_BYTES || wire.len() > MAX_RECORD_CACHE_BYTES
+                        if wire.len() < MIN_CACHED_AUTHOR_BYTES || wire.len() > MAX_AUTHOR_CACHE_BYTES
                             || digest != peerwork_core::crypto::sha256_hex(wire.as_bytes()) { continue; }
-                        scoped.authors.retain(|(saved, _)| saved != &digest);
-                        scoped.authors.push_back((digest, Arc::from(wire)));
-                        while scoped.authors.len() > MAX_CACHED_RECORD_AUTHORS_PER_SCOPE {
-                            scoped.authors.pop_front();
+                        if author_digests.len() < MAX_WIRE_RECORD_AUTHORS && !author_digests.contains(&digest) {
+                            author_digests.push(digest.clone());
                         }
+                        new_authors.push((digest, wire));
                     }
+                }
+            }
+            let validator = peerwork_core::crypto::base64url(&peerwork_core::crypto::sha256(result.as_bytes()));
+            let entry = (key, Arc::new(VerifiedRecordPage { validator, history, author_digests, result: Arc::from(result) }));
+            if is_record_page {
+                cache.record_pages.retain(|(saved, _)| saved != &key);
+                cache.record_pages.push_back(entry);
+                while cache.record_pages.len() > MAX_VERIFIED_RECORD_PAGES
+                    || cache.record_pages.iter().map(|(_, page)| page.result.len()).sum::<usize>() > MAX_RECORD_PAGE_CACHE_BYTES {
+                    cache.record_pages.pop_front();
+                }
+            } else {
+                cache.metadata_results.retain(|(saved, _)| saved != &key);
+                cache.metadata_results.push_back(entry);
+                while cache.metadata_results.len() > MAX_VERIFIED_METADATA_RESULTS
+                    || cache.metadata_results.iter().map(|(_, page)| page.result.len() + page.history.as_ref().map_or(0, String::len)).sum::<usize>() > MAX_METADATA_CACHE_BYTES {
+                    cache.metadata_results.pop_front();
+                }
+            }
+            let Some(scope) = scope_opt else { return; };
+            let mut scoped = cache.scopes.iter().position(|s| s.scope == scope)
+                .and_then(|index| cache.scopes.remove(index))
+                .unwrap_or_else(|| ScopedRecordCache { scope, routes: VecDeque::new(), authors: VecDeque::new(), messages: VecDeque::new() });
+            if let Some(val) = value {
+                scoped.index_routes(&val);
+            }
+            for (digest, wire) in new_authors {
+                scoped.authors.retain(|(saved, _)| saved != &digest);
+                scoped.authors.push_back((digest, Arc::from(wire)));
+                while scoped.authors.len() > MAX_CACHED_RECORD_AUTHORS_PER_SCOPE {
+                    scoped.authors.pop_front();
+                }
+            }
+            for (digest, canonical) in active_messages {
+                scoped.messages.retain(|(saved, _)| saved != &digest);
+                scoped.messages.push_back((digest, Arc::from(canonical)));
+                while scoped.messages.len() > MAX_CACHED_MESSAGES_PER_SCOPE {
+                    scoped.messages.pop_front();
                 }
             }
             cache.scopes.push_back(scoped);
             while cache.scopes.len() > MAX_AUTHOR_SCOPES {
                 cache.scopes.pop_front();
             }
-            while cache.scopes.iter().flat_map(|s| &s.authors).map(|(_, wire)| wire.len()).sum::<usize>() > MAX_RECORD_CACHE_BYTES {
+            while cache.scopes.iter().flat_map(|s| &s.authors).map(|(_, wire)| wire.len()).sum::<usize>() > MAX_AUTHOR_CACHE_BYTES {
                 let Some(oldest) = cache.scopes.iter_mut().find(|s| !s.authors.is_empty()) else { break; };
                 oldest.authors.pop_front();
+            }
+            while cache.scopes.iter().flat_map(|s| &s.messages).map(|(_, raw)| raw.len()).sum::<usize>() > MAX_MESSAGE_CACHE_BYTES {
+                let Some(oldest) = cache.scopes.iter_mut().find(|s| !s.messages.is_empty()) else { break; };
+                oldest.messages.pop_front();
             }
         }
     }
@@ -1636,12 +1739,15 @@ mod tests {
         assert!(http.verified_record_page(key(2)).is_none());
         assert!(http.verified_record_page(key(1)).is_some());
         let large = format!(r#""{}""#, "x".repeat(1024 * 1024 - 2));
-        for i in 258..261 {
+        // Metadata cache stays isolated from record-page cache and bounded at 4 MiB.
+        http.remember_verified_read_typed(key(900), Some([1; 32]), "{}", false, false);
+        for i in 258..276 {
             http.remember_verified_read(key(i), Some([1; 32]), &large, false);
         }
         assert!(http.verified_record_page(key(258)).is_none());
-        assert_eq!(http.record_page.lock().unwrap().pages.len(), 2);
-        assert_eq!(&*http.verified_record_page(key(259)).unwrap().result, large);
+        assert_eq!(http.record_page.lock().unwrap().record_pages.len(), 16);
+        assert_eq!(&*http.verified_record_page(key(260)).unwrap().result, large);
+        assert!(http.verified_record_page(key(900)).is_some(), "record-page scans must not evict metadata validators");
     }
 
     #[test]
@@ -1678,6 +1784,39 @@ mod tests {
             assert_eq!(http.verified_record_authors(other).len(), 1);
         }
         assert_eq!(http.verified_record_authors(scope_a).len(), 24);
+
+        // Per-page author selection sends the page's own cached digests on re-reads
+        // and suppresses blind 24-tail headers on uncached cold continuations.
+        let p0_digest = digests[0].clone();
+        let p0_wire = format!("author-000-{}", "a".repeat(600));
+        let p0 = serde_json::json!({"sources":{"a":{"intent_digest":p0_digest,"author_intent":p0_wire}}});
+        http.remember_verified_read([99; 32], Some(scope_a), &p0.to_string(), false);
+        let cached_p0 = http.verified_record_page([99; 32]).unwrap();
+        let page_authors = http.verified_record_authors_for_page(scope_a, Some(&cached_p0), true);
+        assert_eq!(page_authors.len(), 1);
+        assert_eq!(page_authors[0].0, p0_digest);
+        assert!(http.verified_record_authors_for_page(scope_a, None, true).is_empty(),
+            "cold multi-page continuation must not send unrelated newest-24 tail");
+        assert_eq!(http.verified_record_authors_for_page(scope_a, None, false).len(), 24,
+            "cold first page still sends newest-24 tail");
+
+        // History reuse persists past >=2 unchanged hits and across standalone queries in the same scope.
+        let mid1 = "M".repeat(43);
+        let mid2 = "N".repeat(43);
+        let hist_json = serde_json::json!({"messages":[
+            {"message_id":mid1,"state":"ACTIVE","content":"hello"},
+            {"message_id":mid2,"state":"ACTIVE","content":"world"}
+        ]}).to_string();
+        http.remember_verified_read_typed([77; 32], Some(scope_a), &hist_json, false, true);
+        let cached_hist = http.verified_record_page([77; 32]).unwrap();
+        for _ in 0..5 {
+            cached_hist.note_unchanged();
+        }
+        assert!(cached_hist.history.is_some(), "pw-history must remain active after >2 unchanged hits");
+        let (standalone_hdr, standalone_base) = http.verified_standalone_message_history(scope_a).unwrap();
+        assert!(standalone_hdr.contains('.'));
+        assert!(standalone_base.contains(&mid1) && standalone_base.contains(&mid2));
+        assert!(http.verified_standalone_message_history(record_scope("key", "actor", "space-b")).is_none());
     }
 
     #[tokio::test]

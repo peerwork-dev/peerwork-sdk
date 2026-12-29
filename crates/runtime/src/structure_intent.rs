@@ -796,22 +796,37 @@ impl KernelClient {
         let (page_key,continuation)=verified_read_key(signed,receipt_key,prefer_minimal)
             .map_or((None,false),|(key,continuation)|(Some(key),continuation));
         let page=page_key.and_then(|key| self.transport.verified_record_page(key));
-        let author_scope=page_key.filter(|_|peerwork_core::structure_execution::is_record_page_read(signed.proof().action_id())).and_then(|_|signed.proof().workspace_id())
+        let is_record_page=peerwork_core::structure_execution::is_record_page_read(signed.proof().action_id());
+        let is_messages_read=signed.proof().action_id()=="structure.conversation.messages.read";
+        let workspace_scope=page_key.filter(|_|is_record_page||is_messages_read).and_then(|_|signed.proof().workspace_id())
             .map(|workspace|crate::transport::record_scope(receipt_key,signed.proof().actor_id(),workspace));
-        // Continuation keys include the signed cursor and its frontier. A known
-        // page can use its exact validator without resending an author list.
-        // A changed page still returns all proofs needed for verification.
-        let known_authors=author_scope.filter(|_| !continuation || page.is_none())
-            .map(|scope|self.transport.verified_record_authors(scope)).unwrap_or_default();
+        let known_authors=workspace_scope.filter(|_|is_record_page)
+            .map(|scope|self.transport.verified_record_authors_for_page(scope,page.as_deref(),continuation)).unwrap_or_default();
+        let standalone_history=if is_messages_read && page.is_none() {
+            workspace_scope.and_then(|scope|self.transport.verified_standalone_message_history(scope))
+        } else { None };
         let response=if peerwork_core::structure_execution::operation_kind(signed.proof().action_id())==Some(peerwork_core::structure_execution::StructureOperationKind::Read){
-            self.transport.post_structure_read(signed,cancel,prefer_minimal,page.as_deref(),&known_authors).await?
+            self.transport.post_structure_read(signed,cancel,prefer_minimal,page.as_deref(),&known_authors,standalone_history.as_ref().map(|(inv,_)|inv.as_str())).await?
         }else{
             let prefer_lease_only=prefer_minimal&&signed.proof().action_id()=="structure.mailbox.pulse";
             self.transport.post_exact_with_preference(signed.proof().path(),signed.http_body().to_vec(),cancel,prefer_lease_only).await?
         };
+        let cached_for_verify=if response.status==200 {
+            if let Some(ref p)=page {
+                Some(p.result.as_ref())
+            } else if let Some((_,ref synthetic))=standalone_history {
+                // Standalone pw-history never sends pw-result, so never allow a null result to forge a synthetic page.
+                let is_null_result=parse_wire_json_bounded(&response.wire,8,32*1024*1024)
+                    .is_ok_and(|v|matches!(v.get("result"),Some(WireValue::Null)));
+                (!is_null_result).then_some(synthetic.as_str())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let proof=peerwork_core::receipt_wire::verify_http_response_with_record_objects(
-            &response.wire,signed.proof(),receipt_key,
-            page.as_ref().filter(|_|response.status==200).map(|page|page.result.as_ref()),&known_authors);
+            &response.wire,signed.proof(),receipt_key,cached_for_verify,&known_authors);
         if !(200..300).contains(&response.status)&&proof.is_err(){
             let has_receipt=parse_wire_json_bounded(&response.wire,33,1024*1024).is_ok_and(|v|v.get("receipt").is_some());
             if has_receipt{return Err(JournalError::InvalidReceipt.into());}
@@ -824,7 +839,7 @@ impl KernelClient {
         let result=KernelAcceptedResult::from_verified(proof,signed.proof(),None)?;
         if let Some(page)=unchanged.filter(|_|result.outcome_state()=="ACCEPTED"){page.note_unchanged();}
         if let Some((key,raw))=raw.filter(|_|result.outcome_state()=="ACCEPTED"){
-            self.transport.remember_verified_read(key,author_scope,&raw,signed.proof().action_id()=="structure.conversation.messages.read");
+            self.transport.remember_verified_read_typed(key,workspace_scope,&raw,is_record_page,is_messages_read);
         }
         Ok(result)
     }

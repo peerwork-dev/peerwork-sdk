@@ -1058,6 +1058,12 @@ impl ParticipantClient {
     /// notifications; each next() reads a bounded, verified local snapshot.
     /// Dropping a handle does not cancel persisted reception or ACK recovery.
     pub async fn watch(&self, options: WatchOptions) -> Result<ProgramWatch> {
+        self.attach_watch(options, false).await
+    }
+    pub(crate) async fn watch_internal_observer(&self, options: WatchOptions) -> Result<ProgramWatch> {
+        self.attach_watch(options, true).await
+    }
+    async fn attach_watch(&self, options: WatchOptions, internal_observer: bool) -> Result<ProgramWatch> {
         options.authorize(&self.capability)?;
         let (tx, rx) = oneshot::channel();
         self.send(Command::Watch {
@@ -1066,6 +1072,7 @@ impl ParticipantClient {
                 local_live: self.local_live.clone(),
                 namespace: self.namespace.clone(),
                 options: options.clone(),
+                internal_observer,
                 reply: tx,
             },
         })?;

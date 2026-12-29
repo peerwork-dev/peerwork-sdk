@@ -643,24 +643,29 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
                 message=socket.next()=>match message{
                     Some(Ok(Message::Binary(data))) if rotation.is_some_and(|terms|data.first()==Some(if terms.all_scopes{&ROTATED_ALL}else{&17}))=>{
                         socket_commands.note_inbound();
+                        if let Some(probe)=&mut keepalive{probe.confirmed_traffic(tokio::time::Instant::now());}
                         if delivery.try_send(Input::Grant(data)).is_err(){break "INPUT_QUEUE_FULL";}
                     },
                     Some(Ok(Message::Binary(data))) if rotation.is_some_and(|terms|terms.all_scopes)&&data.len()==2&&data[0]==ROTATION_REFUSED=>{
                         socket_commands.note_inbound();
+                        if let Some(probe)=&mut keepalive{probe.confirmed_traffic(tokio::time::Instant::now());}
                         if delivery.try_send(Input::GrantRefused(data[1])).is_err(){break "INPUT_QUEUE_FULL";}
                     },
                     Some(Ok(Message::Binary(data))) if data.len()>5&&matches!(data[0],crate::socket_commands::REPLY|crate::socket_commands::REFUSED)=>{
                         socket_commands.note_inbound();
+                        if let Some(probe)=&mut keepalive{probe.confirmed_traffic(tokio::time::Instant::now());}
                         // An abandoned request has no reader left.
                         if let Some(reply)=command_replies.remove(&u32::from_be_bytes(data[1..5].try_into().unwrap())){let _=reply.send(data);}
                     },
                     Some(Ok(Message::Binary(data))) if scoped&&data.first()==Some(&crate::socket_commands::PACKED_DELIVERY)=>{
                         let Some(frame)=crate::socket_commands::delivery(&data) else{break "DELIVERY_ENCODING";};
                         socket_commands.note_inbound();
+                        if let Some(probe)=&mut keepalive{probe.confirmed_traffic(tokio::time::Instant::now());}
                         if delivery.try_send(Input::Data(frame.into())).is_err(){break "INPUT_QUEUE_FULL";}
                     },
                     Some(Ok(Message::Binary(data))) if scoped&&data.len()==2&&data[0]==KEY_HEAD_CHANGED=>{
                         socket_commands.note_inbound();
+                        if let Some(probe)=&mut keepalive{probe.confirmed_traffic(tokio::time::Instant::now());}
                         let pin=channel_scopes.lock().ok().and_then(|scopes|scopes.get(data[1] as usize).cloned().flatten());
                         if let Some(pin)=pin{
                             if delivery.try_send(Input::KeyHeadChanged(pin)).is_err(){break "INPUT_QUEUE_FULL";}
@@ -672,10 +677,12 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
                         let Ok(frame)=crate::transport::inflate_json(&data[1..],MAX_FRAME_BYTES+63,&cancel).await else{break "DELIVERY_ENCODING";};
                         if frame.is_empty(){break "INPUT_QUEUE_FULL";}
                         socket_commands.note_inbound();
+                        if let Some(probe)=&mut keepalive{probe.confirmed_traffic(tokio::time::Instant::now());}
                         if delivery.try_send(Input::Data(frame.into())).is_err(){break "INPUT_QUEUE_FULL";}
                     },
                     Some(Ok(Message::Binary(data))) if data.first()==Some(&DELIVERY)=>{
                         socket_commands.note_inbound();
+                        if let Some(probe)=&mut keepalive{probe.confirmed_traffic(tokio::time::Instant::now());}
                         if delivery.try_send(Input::Data(data.slice(1..))).is_err(){break "INPUT_QUEUE_FULL";}
                     },
                     Some(Ok(Message::Binary(data))) if connection_lease&&data.len()==5&&data[0]==PROBE_ACK=>{
@@ -685,6 +692,8 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
                     Some(Ok(Message::Binary(data))) if connection_lease&&data.first()==Some(&SCOPE_LEASES)=>{
                         let Some(leases)=read_scope_leases(&data) else{break "LEASE_FRAME_INVALID";};
                         socket_commands.note_inbound();
+                        let now=tokio::time::Instant::now();
+                        if let Some(probe)=&mut keepalive{probe.confirmed_traffic(now);}
                         let Ok(scopes)=channel_scopes.lock() else{break "DRIVER_CLOSED";};
                         let mut renewed=Vec::with_capacity(leases.len());
                         for (slot,ttl) in leases{
@@ -693,7 +702,7 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
                             let elapsed_budget=LEASE_RESERVE.as_millis() as u64;
                             let budget=Duration::from_millis(ttl.saturating_sub(elapsed_budget));
                             if !budget.is_zero(){
-                                let until=(tokio::time::Instant::now()+budget).min(deadline);
+                                let until=(now+budget).min(deadline);
                                 renewed.push((pin.clone(),until.into_std()));
                             }
                         }
@@ -702,6 +711,7 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
                     Some(Ok(Message::Binary(data))) if !batched&&data.first()==Some(&RECEIPT)&&data.len()>=10=>{
                         if !deliver_receipt(&data,&mut pending,&mut heads){break "RECEIPT_INVALID";}
                         socket_commands.note_inbound();
+                        if let Some(probe)=&mut keepalive{probe.confirmed_traffic(tokio::time::Instant::now());}
                     },
                     Some(Ok(Message::Binary(data))) if short && data.first().is_some_and(|v|v & 0xf8 == SHORT_RECEIPT)=>{
                         let ttl=short_probe_ttl(&data,combined);
@@ -726,6 +736,7 @@ where S:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+'static,
                     Some(Ok(Message::Binary(data))) if batched&&data.first()==Some(&RECEIPT_BATCH)=>{
                         if !deliver_receipt_batch(&data,&mut pending,&mut heads){break "RECEIPT_INVALID";}
                         socket_commands.note_inbound();
+                        if let Some(probe)=&mut keepalive{probe.confirmed_traffic(tokio::time::Instant::now());}
                     },
                     Some(Ok(Message::Binary(data))) if scoped&&data.len()==6&&data[0]==ATTACHED=>{
                         let Some(ScopePending::Attach{id,pin,deadline:until,reply})=scope_pending.take() else{break "SCOPE_FRAME_INVALID";};

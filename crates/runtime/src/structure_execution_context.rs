@@ -145,14 +145,37 @@ impl KernelClient {
             selected=Some(context);
         }
         if selected.is_none()&&peerwork_core::structure_execution::has_body_instance_selector(&action) {
-            if let Some(protocol)=request["body"]["protocol_digest"].as_str(){let data=self.execution_instance(identity,authority,&workspace,&instance,json!({"protocol_digest":protocol}),true,cancel).await?;selected=Some((data["instance"]["execution_context_id"].as_str().ok_or(KernelClientError::InvalidResult)?.to_owned(),data["instance"]["protocol_digest"].as_str().ok_or(KernelClientError::InvalidResult)?.to_owned()));}
+            if let Some(protocol)=request["body"]["protocol_digest"].as_str(){
+                let key=json!([self.origin(),self.discovery.receipt_public_key(),identity.actor_id(),&workspace,&instance,format!("proto:{protocol}")]).to_string();
+                if let Some(found)=cache().lock().map_err(|_|invalid())?.get(&key).cloned(){
+                    selected=Some(found);
+                }else{
+                    let data=self.execution_instance(identity,authority,&workspace,&instance,json!({"protocol_digest":protocol}),true,cancel).await?;
+                    let pair=(data["instance"]["execution_context_id"].as_str().ok_or(KernelClientError::InvalidResult)?.to_owned(),data["instance"]["protocol_digest"].as_str().ok_or(KernelClientError::InvalidResult)?.to_owned());
+                    remember_route(&key,&pair.0,&pair.1);
+                    selected=Some(pair);
+                }
+            }
         }
         if selected.is_none()&&(request["default_execution"]==true||matches!(action.as_str(),"structure.protocol.resolve"|"structure.protocol.resource.get")) {
             let current=self.execution_instance(identity,authority,&workspace,&instance,json!({}),true,cancel).await?;
-            selected=Some((current["default_binding"]["execution_context_id"].as_str().ok_or(KernelClientError::InvalidResult)?.to_owned(),current["default_binding"]["protocol_digest"].as_str().ok_or(KernelClientError::InvalidResult)?.to_owned()));
+            let pair=(current["default_binding"]["execution_context_id"].as_str().ok_or(KernelClientError::InvalidResult)?.to_owned(),current["default_binding"]["protocol_digest"].as_str().ok_or(KernelClientError::InvalidResult)?.to_owned());
+            let proto_key=json!([self.origin(),self.discovery.receipt_public_key(),identity.actor_id(),&workspace,&instance,format!("proto:{}",pair.1)]).to_string();
+            remember_route(&proto_key,&pair.0,&pair.1);
+            selected=Some(pair);
         }
         if selected.is_none()&&action!="structure.action" {
-            if let Some(protocol)=request["protocol_digest"].as_str(){let data=self.execution_instance(identity,authority,&workspace,&instance,json!({"protocol_digest":protocol}),true,cancel).await?;selected=Some((data["instance"]["execution_context_id"].as_str().ok_or(KernelClientError::InvalidResult)?.to_owned(),protocol.to_owned()));}
+            if let Some(protocol)=request["protocol_digest"].as_str(){
+                let key=json!([self.origin(),self.discovery.receipt_public_key(),identity.actor_id(),&workspace,&instance,format!("proto:{protocol}")]).to_string();
+                if let Some(found)=cache().lock().map_err(|_|invalid())?.get(&key).cloned(){
+                    selected=Some(found);
+                }else{
+                    let data=self.execution_instance(identity,authority,&workspace,&instance,json!({"protocol_digest":protocol}),true,cancel).await?;
+                    let pair=(data["instance"]["execution_context_id"].as_str().ok_or(KernelClientError::InvalidResult)?.to_owned(),protocol.to_owned());
+                    remember_route(&key,&pair.0,&pair.1);
+                    selected=Some(pair);
+                }
+            }
         }
         if selected.is_none()&&action=="structure.action" {
             let selector=request["protocol_digest"].as_str().map(|protocol|json!({"protocol_digest":protocol})).unwrap_or_else(||json!({}));

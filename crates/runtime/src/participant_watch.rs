@@ -200,6 +200,7 @@ pub(crate) enum Command {
         local_live:Arc<std::sync::atomic::AtomicBool>,
         namespace: String,
         options: WatchOptions,
+        internal_observer: bool,
         reply: oneshot::Sender<Result<mpsc::Receiver<()>>>,
     },
     Snapshot {
@@ -315,6 +316,7 @@ struct Slot {
     enabled: bool,
     binding: Binding,
     signals: Vec<mpsc::Sender<()>>,
+    observer_signals: Vec<mpsc::Sender<()>>,
     generation: u64,
     state: String,
     code: Option<String>,
@@ -326,6 +328,7 @@ struct Slot {
     connection_lease: bool,
     hold: Hold,
     published_presence_version: Option<u64>,
+    published_ordered_ready: Option<bool>,
     next_control: Instant,
     retry_at: Instant,
     failures: u8,
@@ -356,6 +359,29 @@ struct Slot {
     prefer_consumed_ack: bool,
     custody_ack_not_before: Option<Instant>,
 }
+fn same_key_hint(left: &Value, right: &Value) -> bool {
+    match (left.as_object(), right.as_object()) {
+        (Some(a), Some(b))
+            if a.contains_key("usable")
+                && b.contains_key("usable")
+                && a.contains_key("intent_digest")
+                && b.contains_key("intent_digest") =>
+        {
+            a.get("usable") == b.get("usable")
+                && a.get("intent_digest") == b.get("intent_digest")
+                && match (a.get("key_id"), b.get("key_id")) {
+                    (Some(x), Some(y)) => x == y,
+                    _ => true,
+                }
+                && match (a.get("epoch"), b.get("epoch")) {
+                    (Some(x), Some(y)) => x == y,
+                    _ => true,
+                }
+        }
+        _ => left == right,
+    }
+}
+
 fn authenticated_time_fault(diagnostic: &Value) -> bool {
     diagnostic["code"] == "STREAM_TIME_WINDOW_INVALID"
         && diagnostic["phase"] == "FRAME_VERIFICATION"
@@ -469,7 +495,7 @@ impl Slot {
     /// head is read at once. An unchanged head re-attests the last negative
     /// result without repeating its signed read.
     fn unconfirmed_key_hint(&mut self, hint: &Value, started: Instant, now: Instant) {
-        if self.full_keys_at.is_some() || self.key_hint != *hint {
+        if self.full_keys_at.is_some() || !same_key_hint(&self.key_hint, hint) {
             self.key_misses = 0;
             self.presence.keys_held_until = None;
             self.next_keys = now;
@@ -504,9 +530,16 @@ impl Slot {
         }
         rx
     }
+    fn attach_observer_signal(&mut self) -> mpsc::Receiver<()> {
+        let (tx, rx) = mpsc::channel(1);
+        let _ = tx.try_send(());
+        self.observer_signals.push(tx);
+        rx
+    }
     fn retain_signals(&mut self) {
         let was_active = self.active_consumer();
         self.signals.retain(|s| !s.is_closed());
+        self.observer_signals.retain(|s| !s.is_closed());
         if was_active != self.active_consumer() {
             self.presence.version = self.presence.version.saturating_add(1);
         }
@@ -515,6 +548,9 @@ impl Slot {
         self.generation = self.generation.saturating_add(1);
         self.retain_signals();
         for s in &self.signals {
+            let _ = s.try_send(());
+        }
+        for s in &self.observer_signals {
             let _ = s.try_send(());
         }
     }
@@ -904,7 +940,7 @@ enum Work {
     Session(std::result::Result<MailSession, Failure>),
     Inspect(String, std::result::Result<Value, Failure>),
     Claim(String, std::result::Result<Value, Failure>),
-    Pulse(String, Instant, u64, Option<crate::participant_presence::Presence>, [u8;16], Option<u64>, Option<&'static str>, std::result::Result<Value, Failure>),
+    Pulse(String, Instant, u64, bool, Option<crate::participant_presence::Presence>, [u8;16], Option<u64>, Option<&'static str>, std::result::Result<Value, Failure>),
     Keys(String, Vec<String>, std::result::Result<Value, Failure>),
     Ack(
         String,
@@ -1082,7 +1118,18 @@ pub(crate) async fn run(
                             Op::Attach(host)=>{if !local_live.load(std::sync::atomic::Ordering::Acquire){return Err(error("LOCAL_CLIENT_REVOKED"));}if selected.is_none(){return Err(error("WATCH_NOT_FOUND"));}store.host_attach(&namespace,&options,&host)?;Reply::Saved},
                             Op::Due{limit}=>Reply::Due(if live{store.host_due(&namespace,&options,limit)?}else{Vec::new()}),
                             Op::Begin{item,frame}=>{if !local_live.load(std::sync::atomic::Ordering::Acquire){return Err(error("LOCAL_CLIENT_REVOKED"));}if !live{return Err(error("WATCH_NOT_CONNECTED"));}Reply::Call(store.host_begin(&identity,&namespace,&options,&item,frame)?)},
-                            Op::Finish{call,outcome}=>{store.host_finish(&identity,&namespace,&options,&call,outcome)?;if let Some(s)=slots.get_mut(&options.key()){s.presence.version=s.presence.version.saturating_add(1);s.next_control=Instant::now();s.notify();}Reply::Saved},
+                            Op::Finish{call,outcome}=>{
+                                store.host_finish(&identity,&namespace,&options,&call,outcome)?;
+                                let ordered_ready = !store.host_has_unknown(&options.workspace_id, &options.mailbox_id).unwrap_or(true);
+                                if let Some(s)=slots.get_mut(&options.key()){
+                                    if s.published_ordered_ready != Some(ordered_ready) {
+                                        s.presence.version=s.presence.version.saturating_add(1);
+                                        s.next_control=Instant::now();
+                                    }
+                                    s.notify();
+                                }
+                                Reply::Saved
+                            },
                             Op::Defer{item,code}=>{
                                 store.host_defer(&namespace,&options,&item,&code)?;
                                 if code=="CONTENT_KEY_REQUIRED"{
@@ -1117,7 +1164,7 @@ pub(crate) async fn run(
                         }Ok(())
                     });let _=reply.send(stopped);
                 },
-                Some(Command::Attach{local_live,namespace,options,reply})=>{
+                Some(Command::Attach{local_live,namespace,options,internal_observer,reply})=>{
                     let attached=(||->Result<_>{
                         if resident.paused(&options){return Err(error("HOST_REBIND_PENDING_RESUME_ORIGINAL_OPERATION"));}
                         if !local_live.load(std::sync::atomic::Ordering::Acquire){return Err(error("LOCAL_CLIENT_REVOKED"));}
@@ -1125,7 +1172,11 @@ pub(crate) async fn run(
                         // admission reservation. Preserve room to restore it.
                         let reserved=slots.get(&options.key()).is_some_and(|s|s.enabled||resident.paused(&s.binding.options));
                         if !reserved&&slots.values().filter(|s|s.enabled||resident.paused(&s.binding.options)).count()>=8{return Err(error("WATCH_SCOPE_LIMIT"));}
-                        if let Some(s)=slots.get_mut(&options.key()){s.retain_signals();if s.signals.len()>=16{return Err(error("WATCH_LISTENER_LIMIT"));}}
+                        if let Some(s)=slots.get_mut(&options.key()){
+                            s.retain_signals();
+                            let count = if internal_observer { s.observer_signals.len() } else { s.signals.len() };
+                            if count>=16{return Err(error("WATCH_LISTENER_LIMIT"));}
+                        }
                         let binding=store.attach_watch(&identity, &namespace,&options)?;
                         let key=options.key();
                         if !slots.contains_key(&key) {
@@ -1135,7 +1186,7 @@ pub(crate) async fn run(
                             slots.insert(key.clone(),value);
                         }
                         let entry=slots.get_mut(&key).unwrap();entry.enabled=true;
-                        Ok(entry.attach_signal())
+                        Ok(if internal_observer { entry.attach_observer_signal() } else { entry.attach_signal() })
                     })();let _=reply.send(attached);
                 },
                 Some(Command::RecentReply{namespace,options,item,reply})=>{
@@ -1182,6 +1233,7 @@ pub(crate) async fn run(
                         // Consumption is durable local work for the ACK queue,
                         // not a change of lease/readiness. The loop schedules
                         // the ACK immediately without forcing a preceding pulse.
+                        slot.prefer_consumed_ack = true;
                         let commit_ms=commit.elapsed().as_millis() as u64;
                         slot.notify();
                         Ok(json!({"queue_ms":started.duration_since(queued).as_millis() as u64,
@@ -1371,7 +1423,7 @@ pub(crate) async fn run(
                                 }
                                 s.fail(e)
                             }}},
-                            Work::Pulse(key,started,version,presence,tag,compact_generation,fallback,value)=>if let Some(s)=slots.get_mut(&key){s.pulse_busy=false;s.pulse_cancel=None;if let Some(reason)=fallback{let count=s.signed_renewal_reasons.entry(reason).or_default();*count=count.saturating_add(1);}match value{Ok(value)=>{
+                            Work::Pulse(key,started,version,ordered_ready,presence,tag,compact_generation,fallback,value)=>if let Some(s)=slots.get_mut(&key){s.pulse_busy=false;s.pulse_cancel=None;if let Some(reason)=fallback{let count=s.signed_renewal_reasons.entry(reason).or_default();*count=count.saturating_add(1);}match value{Ok(value)=>{
                                 let m=&value["mailbox"];let ttl=m["lease_until"].as_u64().unwrap_or(0).saturating_sub(m["server_time"].as_u64().unwrap_or(u64::MAX));
                                 let remaining=Duration::from_millis(ttl.min(if s.connection_lease{participant_compact_receiving::CONNECTION_LEASE_MS}else{15000})).saturating_sub(started.elapsed());
                                 if !remaining.is_zero() {
@@ -1401,7 +1453,9 @@ pub(crate) async fn run(
                                     }else if s.full_keys_at.is_some(){
                                         s.next_keys=s.next_keys.min(now+Duration::from_secs(10));
                                     }
-                                    if !hint.is_null(){s.key_hint=hint.clone();}
+                                    if !hint.is_null() && !(same_key_hint(&s.key_hint, hint) && hint.get("key_id").is_none() && s.key_hint.get("key_id").is_some()) {
+                                        s.key_hint=hint.clone();
+                                    }
                                     if matches!(&active_stream,Some(ReceivingStream::Compact(channel)) if channel.held()){
                                         if compact_generation.is_some(){
                                             // Its lease frame follows this receipt.
@@ -1421,6 +1475,7 @@ pub(crate) async fn run(
                                     let until=now+remaining;
                                     s.lease_until=Some(if s.connection_lease{s.lease_until.map_or(until,|prior|prior.max(until))}else{until});
                                     s.published_presence_version=Some(version);
+                                    s.published_ordered_ready=Some(ordered_ready);
                                     if let Some(uploaded)=presence{s.presence.uploaded(&uploaded);}
                                     let http_sse=matches!(active_stream,Some(ReceivingStream::HttpSse));
                                     let delay=if version==s.presence.version{regular_pulse_delay(remaining,http_sse)}else{Duration::ZERO};
@@ -1453,7 +1508,9 @@ pub(crate) async fn run(
                                     let ready=matches!(data["state"].as_str(),Some("READY"|"NOT_REQUIRED"));
                                     let now=Instant::now();
                                     s.keys_result(ready,now);
-                                    let before=s.presence.version;s.presence.keys(data.clone());if before!=s.presence.version{s.next_control=now;}else{s.next_control=s.presence.next_pulse(s.next_control);}s.notify();
+                                    let before=s.presence.version;s.presence.keys(data.clone());
+                                    s.hold_keys(now);
+                                    if before!=s.presence.version{s.next_control=now;}else{s.next_control=s.presence.next_pulse(s.next_control);}s.notify();
                                 }
                             },
                             Work::Report(key,id,version,value)=>if let Some(s)=slots.get_mut(&key){
@@ -1698,6 +1755,7 @@ pub(crate) async fn run(
                             work_key,
                             started,
                             presence_version,
+                            ordered_ready,
                             presence.clone(),
                             tag,
                             compact_generation,
@@ -1959,6 +2017,7 @@ fn slot(binding: Binding) -> Slot {
         enabled: true,
         binding,
         signals: Vec::new(),
+        observer_signals: Vec::new(),
         generation: 1,
         state: "LOCAL_CONFIGURED".into(),
         code: None,
@@ -1971,6 +2030,7 @@ fn slot(binding: Binding) -> Slot {
         connection_lease:false,
         hold:Hold::default(),
         published_presence_version:None,
+        published_ordered_ready:None,
         next_control: Instant::now(),
         retry_at: Instant::now(),
         failures: 0,
@@ -2814,5 +2874,50 @@ mod reliability_tests {
         bridged.retain_signals();
         assert_eq!(bridged.presence.version, bv + 2);
         assert_eq!(bridged.execution_state(), "OFFLINE");
+
+        // Internal wait_poll observer signals wake on notify() without flipping
+        // unconfirmed sessions to active_consumer() or bumping presence.version.
+        let mut unconfirmed = selected();
+        let uv = unconfirmed.presence.version;
+        let mut obs = unconfirmed.attach_observer_signal();
+        assert!(obs.try_recv().is_ok());
+        assert!(!unconfirmed.active_consumer());
+        assert_eq!(unconfirmed.execution_state(), "OFFLINE");
+        assert_eq!(unconfirmed.presence.version, uv);
+        unconfirmed.notify();
+        assert!(obs.try_recv().is_ok());
+        drop(obs);
+        unconfirmed.retain_signals();
+        assert_eq!(unconfirmed.presence.version, uv);
+    }
+
+    #[test]
+    fn semantic_key_hint_matching_and_held_keys_prevent_redundant_key_polls() {
+        let now = Instant::now();
+        let signed_hint = json!({"key_id":null,"epoch":0,"intent_digest":"a".repeat(64),"rotation":null,"usable":false});
+        let compact_hint = json!({"intent_digest":"a".repeat(64),"usable":false});
+        let changed_hint = json!({"intent_digest":"b".repeat(64),"usable":false});
+        assert!(same_key_hint(&signed_hint, &compact_hint));
+        assert!(!same_key_hint(&signed_hint, &changed_hint));
+
+        let mut s = selected();
+        s.key_hint = signed_hint;
+        s.key_misses = 3;
+        let future_check = now + Duration::from_secs(45);
+        s.next_keys = future_check;
+        s.unconfirmed_key_hint(&compact_hint, now, now);
+        assert_eq!(s.next_keys, future_check, "matching 2-field compact hint must not reset backoff");
+        assert_eq!(s.key_misses, 3);
+        s.unconfirmed_key_hint(&changed_hint, now, now);
+        assert_eq!(s.next_keys, now, "changed intent_digest must trigger immediate read");
+        assert_eq!(s.key_misses, 0);
+
+        let mut held = selected();
+        let hold_until = now + Duration::from_secs(75);
+        held.confirm_hold(hold_until, now);
+        held.keys_result(true, now);
+        assert_eq!(held.next_keys, now + Duration::from_secs(10));
+        held.hold_keys(now);
+        assert_eq!(held.next_keys, hold_until, "completed key check on held socket must defer next_keys to hold.until");
     }
 }

@@ -52,6 +52,12 @@ fn instance_view() -> String {
 fn one() -> usize {
     8
 }
+fn chat_page() -> usize {
+    20
+}
+fn max_page() -> usize {
+    32
+}
 fn availability_ttl()->u64{3_600_000}
 const MAX_WRITE_WAIT_MS: u64 = 15_000;
 fn action_budget() -> u64 { 10_000 }
@@ -343,7 +349,7 @@ pub enum AgentRequest {
         actor: Option<String>,
         #[serde(default)]
         cursor: Option<String>,
-        #[serde(default = "one")]
+        #[serde(default = "max_page")]
         limit: usize,
         #[serde(default)]
         scope: Option<String>,
@@ -370,7 +376,7 @@ pub enum AgentRequest {
         #[serde(default)] after_sequence:Option<u64>,
         #[serde(default)] before_sequence:Option<u64>,
         #[serde(default)] summary_audience_digest:Option<String>,
-        #[serde(default="one")] limit:usize,
+        #[serde(default="chat_page")] limit:usize,
     },
     Post {
         #[serde(default)] workspace:Option<String>,
@@ -468,7 +474,7 @@ pub enum AgentRequest {
         message_id: String,
         #[serde(default)] conversation:bool,
         #[serde(default)] after:Option<String>,
-        #[serde(default="one")] limit:usize,
+        #[serde(default="max_page")] limit:usize,
     },
     Wait {
         scope: String,
@@ -507,7 +513,7 @@ pub enum AgentRequest {
         schema: Option<String>,
         #[serde(default)]
         cursor: Option<String>,
-        #[serde(default = "one")]
+        #[serde(default = "max_page")]
         limit: usize,
         #[serde(default)] execution_context_id:Option<String>,
     },
