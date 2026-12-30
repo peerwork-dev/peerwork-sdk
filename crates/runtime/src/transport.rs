@@ -278,7 +278,7 @@ pub struct HttpTransport {
     record_page: Arc<std::sync::Mutex<RecordReadCache>>,
     socket_commands: Arc<std::sync::Mutex<Option<crate::socket_commands::SocketCommands>>>,
     discovery_cache: Arc<std::sync::Mutex<Option<(String, Arc<[u8]>)>>>,
-    mailbox_key_proof: Arc<std::sync::Mutex<Option<([u8; 32], serde_json::Value)>>>,
+    mailbox_key_proof: Arc<std::sync::Mutex<VecDeque<([u8; 32], serde_json::Value)>>>,
 
     pub(crate) context_refresh: Arc<tokio::sync::Mutex<()>>,
     migration_source_clock:std::sync::Arc<std::sync::Mutex<Option<(u64,Instant)>>>,
@@ -553,14 +553,22 @@ impl HttpTransport {
     }
 
     pub(crate) fn cached_mailbox_key_proof(&self,scope:[u8;32])->Option<serde_json::Value>{
-        let cache=self.mailbox_key_proof.lock().ok()?;
-        cache.as_ref().filter(|(saved,_)|*saved==scope).map(|(_,proof)|proof.clone())
+        let mut cache=self.mailbox_key_proof.lock().ok()?;
+        let index=cache.iter().position(|(saved,_)|*saved==scope)?;
+        let entry=cache.remove(index)?;
+        let proof=entry.1.clone();
+        cache.push_back(entry);
+        Some(proof)
     }
 
     pub(crate) fn remember_mailbox_key_proof(&self,scope:[u8;32],proof:serde_json::Value){
-        // One workspace proof is enough for the next verification without an
-        // unbounded cache of author commands.
-        if let Ok(mut cache)=self.mailbox_key_proof.lock(){*cache=Some((scope,proof));}
+        // Retain up to 16 workspace proofs so multi-workspace watches never
+        // evict each other's known_head into full key-proof downloads.
+        if let Ok(mut cache)=self.mailbox_key_proof.lock(){
+            cache.retain(|(saved,_)|*saved!=scope);
+            cache.push_back((scope,proof));
+            while cache.len()>16{cache.pop_front();}
+        }
     }
 
     /// One anonymous selected publication page; never a journal fallback.
@@ -754,7 +762,7 @@ impl HttpTransport {
         } else if let Some(saved)=cached.filter(|_|conditional) {
             let prefix=peerwork_core::structure_execution::RESULT_VALIDATOR;
             let mut accept=format!("{prefix}{}",saved.validator);
-            if let Some(inventory)=saved.history.as_ref() {
+            if let Some(inventory)=standalone_history.or(saved.history.as_ref().map(String::as_str)) {
                 accept.push_str(", application/json; pw-history=");
                 accept.push_str(inventory);
             }
@@ -832,17 +840,35 @@ impl HttpTransport {
         scoped.authors.iter().rev().take(MAX_WIRE_RECORD_AUTHORS).cloned().collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn verified_standalone_message_history(&self, scope: [u8; 32]) -> Option<(String, String)> {
-        let cache = self.record_page.lock().ok()?;
-        let scoped = cache.scopes.iter().find(|s| s.scope == scope)?;
-        let mut digests = Vec::with_capacity(32);
-        let mut bodies = Vec::with_capacity(32);
+        self.verified_message_history_for_page(scope, None)
+    }
+
+    pub(crate) fn verified_message_history_for_page(&self, scope: [u8; 32], cached: Option<&VerifiedRecordPage>) -> Option<(String, String)> {
+        let mut digests: Vec<String> = Vec::with_capacity(32);
+        let mut bodies: Vec<String> = Vec::with_capacity(32);
         let mut bytes = 16usize;
-        for (digest, raw) in scoped.messages.iter().rev().take(32) {
-            if bytes + raw.len() + 1 > 900_000 { break; }
-            bytes += raw.len() + 1;
-            digests.push(digest.as_str());
-            bodies.push(raw.as_ref());
+        if let Some(page) = cached {
+            for (digest, raw) in active_message_entries(&page.result) {
+                if digests.len() >= 32 || bytes + raw.len() + 1 > 900_000 { break; }
+                if !digests.iter().any(|d| d == &digest) {
+                    bytes += raw.len() + 1;
+                    digests.push(digest);
+                    bodies.push(raw);
+                }
+            }
+        }
+        let cache = self.record_page.lock().ok()?;
+        if let Some(scoped) = cache.scopes.iter().find(|s| s.scope == scope) {
+            for (digest, raw) in scoped.messages.iter().rev() {
+                if digests.len() >= 32 { break; }
+                if digests.iter().any(|d| d == digest) { continue; }
+                if bytes + raw.len() + 1 > 900_000 { break; }
+                bytes += raw.len() + 1;
+                digests.push(digest.clone());
+                bodies.push(raw.to_string());
+            }
         }
         if digests.len() < 2 { return None; }
         Some((digests.join("."), format!("{{\"messages\":[{}]}}", bodies.join(","))))
@@ -2044,6 +2070,35 @@ fn canonical_lifecycle_reopen_preserves_existing_bytes() {
     let before = std::fs::read(&path).unwrap(); // Fresh test state contains pins only, no epoch keys.
     drop(SecureLifecycle::open(&path, "http://127.0.0.1:34635/", &actor, &workspace, &actor, &key).unwrap());
     assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn mailbox_key_proof_lru_and_merged_page_message_history_retain_cross_query_state() {
+    let mut cfg = super::TransportConfig::new("http://127.0.0.1:1");
+    cfg.allow_loopback_http = true;
+    let transport = super::HttpTransport::new(cfg).unwrap();
+    for i in 0u8..17 {
+        transport.remember_mailbox_key_proof([i; 32], serde_json::json!({"i": i}));
+    }
+    assert!(transport.cached_mailbox_key_proof([0u8; 32]).is_none(), "17th scope evicts oldest");
+    for i in 1u8..17 {
+        assert_eq!(transport.cached_mailbox_key_proof([i; 32]), Some(serde_json::json!({"i": i})));
+    }
+
+    // A 1-message cached page (saved.history == None) gains pw-history backing once a second active message is observed in the same workspace scope.
+    let scope = [42u8; 32];
+    let page1_key = [1u8; 32];
+    let page2_key = [2u8; 32];
+    let msg1 = r#"{"messages":[{"id":"m1","sequence":1,"state":"ACTIVE"}]}"#;
+    let msg2 = r#"{"messages":[{"id":"m2","sequence":2,"state":"ACTIVE"}]}"#;
+    transport.remember_verified_read_typed(page1_key, Some(scope), msg1, false, true);
+    let cached1 = transport.verified_record_page(page1_key).unwrap();
+    assert!(cached1.history.is_none());
+    assert!(transport.verified_message_history_for_page(scope, Some(&cached1)).is_none());
+    transport.remember_verified_read_typed(page2_key, Some(scope), msg2, false, true);
+    let (inv, synthetic) = transport.verified_message_history_for_page(scope, Some(&cached1)).unwrap();
+    assert_eq!(inv.split('.').count(), 2);
+    assert!(synthetic.contains(r#""id":"m1""#) && synthetic.contains(r#""id":"m2""#));
 }
 
 }

@@ -341,6 +341,7 @@ struct Slot {
     lifecycle: u64,
     pulse_retry_at: Instant,
     last_pulse_tag: Option<[u8;16]>,
+    last_pulse_issued: u64,
     compact_renewals: u64,
     signed_renewals: u64,
     signed_renewal_reasons: std::collections::BTreeMap<&'static str,u64>,
@@ -352,6 +353,7 @@ struct Slot {
     full_keys_at: Option<Instant>,
     key_misses: u8,
     key_hint: Value,
+    key_head_changed_pending: bool,
     last_key_probe: Option<Instant>,
     report_retry: Instant,
     report_code: Option<String>,
@@ -359,6 +361,14 @@ struct Slot {
     prefer_consumed_ack: bool,
     custody_ack_not_before: Option<Instant>,
 }
+fn compact_pulse_issued_ms(candidate_ms: u64, last_pulse_issued: u64) -> u64 {
+    if last_pulse_issued > candidate_ms && last_pulse_issued - candidate_ms <= 1_500 {
+        last_pulse_issued
+    } else {
+        candidate_ms
+    }
+}
+
 fn same_key_hint(left: &Value, right: &Value) -> bool {
     match (left.as_object(), right.as_object()) {
         (Some(a), Some(b))
@@ -437,8 +447,69 @@ impl Slot {
         }
     }
 
+    fn apply_pulse_key_and_hold(
+        &mut self,
+        hint: &Value,
+        local_key_ok: bool,
+        held_socket: bool,
+        compact_accepted: bool,
+        fallback: Option<&'static str>,
+        started: Instant,
+        now: Instant,
+    ) {
+        let head_push = std::mem::take(&mut self.key_head_changed_pending);
+        if self.full_keys_at.is_some() && self.presence.confirms_key_proof(hint) && local_key_ok {
+            self.presence.keys_at = Some(self.presence.keys_at.map_or(started, |at| at.max(started)));
+            // Each exact, authorized scope hint revalidates the cached proof.
+            // On a held socket, bridge the 1.1s re-hold window without polling.
+            let floor = started + Duration::from_secs(if held_socket { 20 } else { 10 });
+            self.next_keys = if held_socket { self.next_keys.max(floor) } else { floor };
+        } else if let Some(verify_by) = self.full_keys_at.map(|at| at + Duration::from_secs(120))
+            .filter(|until| *until > now && hint.get("intent_digest").is_none() && self.presence.confirms_key_head(hint) && local_key_ok) {
+            self.presence.keys_at = Some(self.presence.keys_at.map_or(started, |at| at.max(started)));
+            // The key ID alone does not refresh its signed proof.
+            self.next_keys = self.next_keys.min(verify_by);
+        } else if !hint.is_null() {
+            self.unconfirmed_key_hint(hint, started, now);
+        } else if self.full_keys_at.is_some() {
+            if head_push {
+                self.presence.keys_held_until = None;
+                self.next_keys = now;
+            } else if held_socket && self.presence.keys_current() {
+                self.next_keys = self.next_keys.max(now + Duration::from_secs(15));
+            } else {
+                self.next_keys = self.next_keys.min(now + Duration::from_secs(10));
+            }
+        }
+        if !hint.is_null() && !(same_key_hint(&self.key_hint, hint) && hint.get("key_id").is_none() && self.key_hint.get("key_id").is_some()) {
+            self.key_hint = hint.clone();
+        }
+        if held_socket {
+            if compact_accepted {
+                // Its lease frame follows this receipt.
+                if self.hold.renew_at.is_some_and(|at| at <= now) {
+                    self.hold.renew_at = Some(now + Duration::from_secs(5));
+                }
+                self.hold_keys(now);
+            } else {
+                // A signed report replaces the held facts. Cap key hold to the
+                // signed pulse's 15s window until the next compact re-hold.
+                self.hold.until = None;
+                self.presence.keys_held_until = self.presence.keys_held_until
+                    .filter(|u| *u > now)
+                    .map(|u| u.min(started + Duration::from_secs(15)));
+                self.hold.renew_at = Some(now + if fallback == Some("compact_renewal_failed") {
+                    Duration::from_secs(6)
+                } else {
+                    Duration::from_millis(1100)
+                });
+            }
+        }
+    }
+
     fn end_link(&mut self, end: LinkEnd, now: Instant) {
-        if self.hold.until.is_some() { self.next_keys = self.next_keys.min(now + Duration::from_secs(10)); }
+        self.key_head_changed_pending = false;
+        if self.hold.until.is_some() || self.hold.renew_at.is_some() { self.next_keys = self.next_keys.min(now + Duration::from_secs(10)); }
         if end == LinkEnd::Dropped && self.hold.active(now) {
             // The service also restarts both observation clocks at the drop.
             self.presence.host_uploaded_at = self.presence.host_uploaded_at.map(|_| now);
@@ -940,7 +1011,7 @@ enum Work {
     Session(std::result::Result<MailSession, Failure>),
     Inspect(String, std::result::Result<Value, Failure>),
     Claim(String, std::result::Result<Value, Failure>),
-    Pulse(String, Instant, u64, bool, Option<crate::participant_presence::Presence>, [u8;16], Option<u64>, Option<&'static str>, std::result::Result<Value, Failure>),
+    Pulse(String, Instant, u64, bool, Option<crate::participant_presence::Presence>, [u8;16], Option<u64>, Option<u64>, Option<&'static str>, std::result::Result<Value, Failure>),
     Keys(String, Vec<String>, std::result::Result<Value, Failure>),
     Ack(
         String,
@@ -1295,9 +1366,11 @@ pub(crate) async fn run(
                     Frame::KeyHeadChanged(generation,pin)=>{
                         if active_generation==Some(generation){
                             if let Some(slot)=slots.get_mut(&format!("{}:{}",pin.workspace_id,pin.mailbox_id)){
-                                // The renewal receipt names the new head, which then
-                                // decides whether a signed read is needed.
+                                // The renewal receipt names the new head, or forces a
+                                // signed read when external account guards omit key_head.
+                                slot.key_head_changed_pending=true;
                                 if slot.hold.renew_at.is_some(){slot.hold.renew_at=Some(Instant::now());}
+                                else{slot.next_keys=Instant::now();}
                             }
                         }
                         continue;
@@ -1309,6 +1382,8 @@ pub(crate) async fn run(
                                 slot.link_verified=false;
                                 slot.lease_until=None;
                                 slot.connection_lease=false;
+                                slot.key_head_changed_pending=false;
+                                slot.next_keys=slot.next_keys.min(Instant::now()+Duration::from_secs(10));
                                 slot.hold=Hold::default();
                                 slot.presence.keys_held_until=None;
                                 slot.next_control=Instant::now();
@@ -1423,10 +1498,13 @@ pub(crate) async fn run(
                                 }
                                 s.fail(e)
                             }}},
-                            Work::Pulse(key,started,version,ordered_ready,presence,tag,compact_generation,fallback,value)=>if let Some(s)=slots.get_mut(&key){s.pulse_busy=false;s.pulse_cancel=None;if let Some(reason)=fallback{let count=s.signed_renewal_reasons.entry(reason).or_default();*count=count.saturating_add(1);}match value{Ok(value)=>{
+                            Work::Pulse(key,started,version,ordered_ready,presence,tag,compact_generation,used_issued,fallback,value)=>if let Some(s)=slots.get_mut(&key){s.pulse_busy=false;s.pulse_cancel=None;if let Some(reason)=fallback{let count=s.signed_renewal_reasons.entry(reason).or_default();*count=count.saturating_add(1);}match value{Ok(value)=>{
                                 let m=&value["mailbox"];let ttl=m["lease_until"].as_u64().unwrap_or(0).saturating_sub(m["server_time"].as_u64().unwrap_or(u64::MAX));
                                 let remaining=Duration::from_millis(ttl.min(if s.connection_lease{participant_compact_receiving::CONNECTION_LEASE_MS}else{15000})).saturating_sub(started.elapsed());
                                 if !remaining.is_zero() {
+                                    if let Some(issued_ms)=used_issued.or_else(||m["server_time"].as_u64()) {
+                                        s.last_pulse_issued=s.last_pulse_issued.max(issued_ms);
+                                    }
                                     if let Some(generation)=compact_generation {
                                         s.compact_renewals=s.compact_renewals.saturating_add(1);
                                         if active_generation==Some(generation){compact_retry.recovered();}
@@ -1435,40 +1513,11 @@ pub(crate) async fn run(
                                     let now=Instant::now();
                                     let hint=&m["key_head"];
                                     let workspace=&s.binding.options.workspace_id;
-                                    let local_key_present=||s.presence.key_id().is_none_or(|id|
+                                    let local_key_ok = !hint.is_null() && s.presence.key_id().is_none_or(|id|
                                         access.cached_mail_keys(workspace,&[id.to_owned()])
                                             .is_ok_and(|keys|keys.contains(id)));
-                                    if s.full_keys_at.is_some()&&s.presence.confirms_key_proof(hint)&&local_key_present(){
-                                        s.presence.keys_at=Some(s.presence.keys_at.map_or(started,|at|at.max(started)));
-                                        // Each exact, authorized scope hint revalidates the
-                                        // cached proof. A missing pulse still falls back to a read.
-                                        s.next_keys=started+Duration::from_secs(10);
-                                    }else if let Some(verify_by)=s.full_keys_at.map(|at|at+Duration::from_secs(120))
-                                        .filter(|until|*until>now&&hint.get("intent_digest").is_none()&&s.presence.confirms_key_head(hint)&&local_key_present()){
-                                        s.presence.keys_at=Some(s.presence.keys_at.map_or(started,|at|at.max(started)));
-                                        // The key ID alone does not refresh its signed proof.
-                                        s.next_keys=s.next_keys.min(verify_by);
-                                    }else if !hint.is_null(){
-                                        s.unconfirmed_key_hint(hint,started,now);
-                                    }else if s.full_keys_at.is_some(){
-                                        s.next_keys=s.next_keys.min(now+Duration::from_secs(10));
-                                    }
-                                    if !hint.is_null() && !(same_key_hint(&s.key_hint, hint) && hint.get("key_id").is_none() && s.key_hint.get("key_id").is_some()) {
-                                        s.key_hint=hint.clone();
-                                    }
-                                    if matches!(&active_stream,Some(ReceivingStream::Compact(channel)) if channel.held()){
-                                        if compact_generation.is_some(){
-                                            // Its lease frame follows this receipt.
-                                            if s.hold.renew_at.is_some_and(|at|at<=now){s.hold.renew_at=Some(now+Duration::from_secs(5));}
-                                            s.hold_keys(now);
-                                        }else{
-                                            // A signed report replaces the held facts. Hold the new
-                                            // ones next, but slowly if the socket just declined them.
-                                            s.hold.until=None;
-                                            s.presence.keys_held_until=None;
-                                            s.hold.renew_at=Some(now+if fallback==Some("compact_renewal_failed"){Duration::from_secs(6)}else{Duration::from_millis(1100)});
-                                        }
-                                    }
+                                    let held_socket = matches!(&active_stream,Some(ReceivingStream::Compact(channel)) if channel.held());
+                                    s.apply_pulse_key_and_hold(hint, local_key_ok, held_socket, compact_generation.is_some(), fallback, started, now);
                                 }
                                 if remaining.is_zero(){s.fail(Failure::code("MAILBOX_LEASE_EXPIRED"));}else{
                                     let now=Instant::now();
@@ -1505,6 +1554,7 @@ pub(crate) async fn run(
                                 if store.key_missing(&workspace).unwrap_or(true)&&matches!(data["state"].as_str(),Some("READY"|"NOT_REQUIRED")){data["state"]=json!("MISSING");}
                                 let _=store.wake_key_heads(&workspace);
                                 for s in slots.values_mut().filter(|s|s.binding.options.workspace_id==workspace){
+                                    s.key_head_changed_pending=false;
                                     let ready=matches!(data["state"].as_str(),Some("READY"|"NOT_REQUIRED"));
                                     let now=Instant::now();
                                     s.keys_result(ready,now);
@@ -1720,8 +1770,9 @@ pub(crate) async fn run(
                         fence["presence"]=presence.wire(&destination,ordered_ready);
                     }
                     let tag=participant_compact_receiving::observation_tag(&fence);
+                    let host_hold_lost = s.hold.active(Instant::now()) && s.hold.host && !s.presence.host_current();
                     let compact=match (&active_stream,active_generation) {
-                        (Some(ReceivingStream::Compact(channel)),Some(generation)) if s.last_pulse_tag==Some(tag)=>
+                        (Some(ReceivingStream::Compact(channel)),Some(generation)) if s.last_pulse_tag==Some(tag) && !host_hold_lost=>
                             channel.slot(pins).map(|slot|(channel.clone(),slot,generation)),
                         _=>None,
                     };
@@ -1729,19 +1780,24 @@ pub(crate) async fn run(
                         None=>"no_stream",
                         Some(ReceivingStream::HttpSse)=>"legacy_sse",
                         Some(ReceivingStream::Compact(_)) if s.last_pulse_tag!=Some(tag)=>"observation_changed",
+                        Some(ReceivingStream::Compact(_)) if host_hold_lost=>"host_freshness_expired",
                         Some(ReceivingStream::Compact(_)) if compact.is_none()=>"missing_slot",
                         Some(ReceivingStream::Compact(_))=>"compact_renewal_failed",
                     };
                     let clock=current.clone();
+                    let prior_pulse_issued=s.last_pulse_issued;
                     let handle=jobs.spawn_local(async move {
                         let started = Instant::now();
                         let mut compact_generation=None;
+                        let mut used_issued=None;
                         let mut fallback=None;
                         let result=async {
                             if let Some((channel,slot,generation))=compact {
-                                if let Some(issued)=clock.clock().ok().map(|clock|clock.server_time_ms()).or_else(||channel.pulse_time()) {
+                                if let Some(candidate)=clock.clock().ok().map(|clock|clock.server_time_lower_bound_ms()).or_else(||channel.pulse_time()) {
+                                    let issued=compact_pulse_issued_ms(candidate,prior_pulse_issued);
                                     if let Some(lease)=channel.renew(slot,issued,&fence,tag,&stop).await {
                                         compact_generation=Some(generation);
+                                        used_issued=Some(issued);
                                         return Ok(lease);
                                     }
                                 }
@@ -1759,6 +1815,7 @@ pub(crate) async fn run(
                             presence.clone(),
                             tag,
                             compact_generation,
+                            used_issued,
                             fallback,
                             result,
                         )
@@ -2043,6 +2100,7 @@ fn slot(binding: Binding) -> Slot {
         lifecycle: 1,
         pulse_retry_at: Instant::now(),
         last_pulse_tag:None,
+        last_pulse_issued:0,
         compact_renewals:0,
         signed_renewals:0,
         signed_renewal_reasons:Default::default(),
@@ -2054,6 +2112,7 @@ fn slot(binding: Binding) -> Slot {
         full_keys_at: None,
         key_misses: 0,
         key_hint: Value::Null,
+        key_head_changed_pending: false,
         last_key_probe: None,
         report_retry: Instant::now(),
         report_code: None,
@@ -2919,5 +2978,45 @@ mod reliability_tests {
         assert_eq!(held.next_keys, now + Duration::from_secs(10));
         held.hold_keys(now);
         assert_eq!(held.next_keys, hold_until, "completed key check on held socket must defer next_keys to hold.until");
+    }
+
+    #[test]
+    fn signed_pulse_on_held_socket_preserves_key_hold_and_null_hint_pushes_on_key_head_changed() {
+        let now = Instant::now();
+        let mut s = selected();
+        s.presence.host_observed(json!({"mode":"LIVE","ready":true,"execution_state":"IDLE"}), now).unwrap();
+        s.presence.keys(json!({"state":"READY","key_id":"K","epoch":1,"intent_digest":"d1"}));
+        s.keys_result(true, now);
+        s.presence.keys_at = Some(now - Duration::from_secs(30));
+        let hold_until = now + Duration::from_secs(80);
+        s.confirm_hold(hold_until, now);
+        assert_eq!(s.next_keys, hold_until);
+
+        // Signed pulse on human-guarded Space (hint = Value::Null) preserves >=15s hold bridge without 10s mailbox.get poll.
+        s.apply_pulse_key_and_hold(&Value::Null, false, true, false, Some("observation_changed"), now, now);
+        assert!(s.presence.keys_current());
+        assert_eq!(s.presence.keys_held_until, Some(now + Duration::from_secs(15)));
+        assert_eq!(s.next_keys, hold_until);
+        assert_eq!(s.hold.renew_at, Some(now + Duration::from_millis(1100)));
+
+        // KEY_HEAD_CHANGED followed by a human-guarded null-hint receipt forces immediate signed read.
+        s.key_head_changed_pending = true;
+        s.apply_pulse_key_and_hold(&Value::Null, false, true, true, None, now, now);
+        assert!(!s.key_head_changed_pending);
+        assert_eq!(s.presence.keys_held_until, None);
+        assert_eq!(s.next_keys, now);
+
+        // Confirmed hint on held socket keeps next_keys >= +20s across signed pulse and clamps on drop.
+        s.keys_result(true, now);
+        s.confirm_hold(hold_until, now);
+        s.apply_pulse_key_and_hold(&json!({"intent_digest":"d1","usable":true}), true, true, false, Some("observation_changed"), now, now);
+        assert!(s.next_keys >= now + Duration::from_secs(20));
+        s.end_link(LinkEnd::Dropped, now);
+        assert!(s.next_keys <= now + Duration::from_secs(10));
+
+        // Monotonic compact pulse clamp keeps lower bound within +1.5s of prior server time without forward skew.
+        assert_eq!(compact_pulse_issued_ms(99_960, 100_000), 100_000);
+        assert_eq!(compact_pulse_issued_ms(101_060, 100_000), 101_060);
+        assert_eq!(compact_pulse_issued_ms(95_000, 100_000), 95_000);
     }
 }

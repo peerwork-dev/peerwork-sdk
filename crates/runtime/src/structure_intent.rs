@@ -802,8 +802,8 @@ impl KernelClient {
             .map(|workspace|crate::transport::record_scope(receipt_key,signed.proof().actor_id(),workspace));
         let known_authors=workspace_scope.filter(|_|is_record_page)
             .map(|scope|self.transport.verified_record_authors_for_page(scope,page.as_deref(),continuation)).unwrap_or_default();
-        let standalone_history=if is_messages_read && page.is_none() {
-            workspace_scope.and_then(|scope|self.transport.verified_standalone_message_history(scope))
+        let standalone_history=if is_messages_read {
+            workspace_scope.and_then(|scope|self.transport.verified_message_history_for_page(scope,page.as_deref()))
         } else { None };
         let response=if peerwork_core::structure_execution::operation_kind(signed.proof().action_id())==Some(peerwork_core::structure_execution::StructureOperationKind::Read){
             self.transport.post_structure_read(signed,cancel,prefer_minimal,page.as_deref(),&known_authors,standalone_history.as_ref().map(|(inv,_)|inv.as_str())).await?
@@ -812,15 +812,15 @@ impl KernelClient {
             self.transport.post_exact_with_preference(signed.proof().path(),signed.http_body().to_vec(),cancel,prefer_lease_only).await?
         };
         let cached_for_verify=if response.status==200 {
-            if let Some(ref p)=page {
-                Some(p.result.as_ref())
+            let is_null_result=parse_wire_json_bounded(&response.wire,8,32*1024*1024)
+                .is_ok_and(|v|matches!(v.get("result"),Some(WireValue::Null)));
+            if is_null_result {
+                // Standalone pw-history without a cached page validator never allows a null result to forge a synthetic page.
+                page.as_ref().map(|p|p.result.as_ref())
             } else if let Some((_,ref synthetic))=standalone_history {
-                // Standalone pw-history never sends pw-result, so never allow a null result to forge a synthetic page.
-                let is_null_result=parse_wire_json_bounded(&response.wire,8,32*1024*1024)
-                    .is_ok_and(|v|matches!(v.get("result"),Some(WireValue::Null)));
-                (!is_null_result).then_some(synthetic.as_str())
+                Some(synthetic.as_str())
             } else {
-                None
+                page.as_ref().map(|p|p.result.as_ref())
             }
         } else {
             None
@@ -885,7 +885,12 @@ impl KernelClient {
             return if *persisted {Ok(pending(&command_id,"CANCELLED","AUTHORIZATION",true))} else {Err(TransportError::Cancelled.into())};
         }
         let context=self.fresh_structure_context(cancel).await?;
-        set(&mut command,"issued_at",WireValue::Number(context.server_time_ms() as f64));
+        let issued_ms = if command.get("action_id").and_then(WireValue::as_string).as_deref() == Some("structure.mailbox.pulse") {
+            context.server_time_lower_bound_ms()
+        } else {
+            context.server_time_ms()
+        };
+        set(&mut command,"issued_at",WireValue::Number(issued_ms as f64));
         set(&mut command,"expires_at",WireValue::Number(context.expires_at_ms() as f64));
         if let Some(observed_wire_at)=observed_wire_at {
             if durable || prepared.is_some(){return Err(KernelClientError::InvalidCommand);}

@@ -41,7 +41,7 @@ impl AgentTools {
             | AgentRequest::Act { .. } | AgentRequest::Availability { .. } | AgentRequest::MemberName { .. }
             | AgentRequest::Status { .. } | AgentRequest::Recover { .. } => true,
             AgentRequest::Manage { mode, operation_id, .. } => mode == "invoke" && operation_id.is_some(),
-            AgentRequest::Subscriptions { mode, operation_id, .. } => mode != "list" && operation_id.is_some(),
+            AgentRequest::Subscriptions { mode, operation_id, .. } => matches!(mode.as_str(), "subscribe" | "stop") && operation_id.is_some(),
             _ => false,
         };
         if routing { std::borrow::Cow::Owned(self.for_call()) } else { std::borrow::Cow::Borrowed(self) }

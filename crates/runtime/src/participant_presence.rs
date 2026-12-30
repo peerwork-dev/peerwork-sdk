@@ -65,7 +65,8 @@ impl Presence {
         Ok(())
     }
     pub fn keys(&mut self, value: Value) {
-        if self.keys != value || !self.keys_current() {
+        let ready = matches!(value["state"].as_str(), Some("READY" | "NOT_REQUIRED"));
+        if self.keys != value || (ready && !self.keys_current()) {
             self.version = self.version.saturating_add(1);
         }
         self.keys = value;
@@ -90,7 +91,11 @@ impl Presence {
             Some("READY") => digest.is_string() && hint["usable"] == true
                 && ((hint.get("key_id").is_none() && hint.get("epoch").is_none())
                     || self.confirms_key_head(hint)),
-            Some("NOT_REQUIRED") => digest.is_null() && self.confirms_key_head(hint),
+            Some("NOT_REQUIRED") => digest.is_null()
+                && ((hint.get("key_id").is_none()
+                    && hint.get("epoch").is_none()
+                    && hint.get("usable").and_then(Value::as_bool) == Some(false))
+                    || self.confirms_key_head(hint)),
             _ => false,
         }
     }
@@ -127,8 +132,21 @@ impl Presence {
         at.map(|at| at.elapsed().as_millis().min(60000) as u64)
             .unwrap_or(60000)
     }
+    fn key_age(&self) -> u64 {
+        let raw = Self::age(self.keys_at);
+        let now = Instant::now();
+        match self.keys_held_until.filter(|until| *until > now) {
+            Some(until) => {
+                let held_age = Duration::from_secs(15)
+                    .saturating_sub(until.saturating_duration_since(now))
+                    .as_millis() as u64;
+                raw.min(held_age)
+            }
+            None => raw,
+        }
+    }
     pub fn wire(&self, destination: &str, ordered_ready: bool) -> Value {
-        json!({"mode":self.host["mode"],"host_ready":self.host["ready"],"host_execution":self.host["execution_state"],"host_age_ms":Self::age(self.host_at),"key_state":self.keys["state"],"key_code":self.keys["code"],"key_id":self.keys["key_id"],"key_epoch":self.keys["epoch"],"key_age_ms":Self::age(self.keys_at),"ordered_ready":ordered_ready,"destination_digest":destination})
+        json!({"mode":self.host["mode"],"host_ready":self.host["ready"],"host_execution":self.host["execution_state"],"host_age_ms":Self::age(self.host_at),"key_state":self.keys["state"],"key_code":self.keys["code"],"key_id":self.keys["key_id"],"key_epoch":self.keys["epoch"],"key_age_ms":self.key_age(),"ordered_ready":ordered_ready,"destination_digest":destination})
     }
     pub fn local(&self) -> Value {
         json!({"host":self.host,"host_current":self.host_at.is_some_and(|t|t.elapsed()<Duration::from_secs(10)),"body_key":self.keys,"key_current":self.keys_current(),"model_response":"NOT_ATTESTED"})
@@ -244,6 +262,36 @@ mod tests {
         p.keys_uploaded_at=p.keys_at;assert_eq!(p.next_pulse(regular),regular);
         p.keys_uploaded_at=Some(now-Duration::from_secs(16));
         assert!(p.next_pulse(regular)<now);
+    }
+    #[test]
+    fn held_key_wire_age_stays_fresh_while_held_and_never_extends_dropped_cap() {
+        let mut p = Presence::default();
+        p.keys(json!({"state":"READY","key_id":"K","epoch":1,"intent_digest":"d"}));
+        let now = Instant::now();
+        p.keys_at = Some(now - Duration::from_secs(45));
+        p.keys_held_until = Some(now + Duration::from_secs(65));
+        assert_eq!(p.wire("dest", true)["key_age_ms"], 0);
+
+        p.keys_held_until = Some(now + Duration::from_secs(9));
+        let dropped_age = p.wire("dest", true)["key_age_ms"].as_u64().unwrap();
+        assert!((5900..=6500).contains(&dropped_age), "dropped cap age={dropped_age}");
+
+        p.keys_held_until = Some(now - Duration::from_secs(1));
+        assert!(p.wire("dest", true)["key_age_ms"].as_u64().unwrap() >= 45_000);
+
+        // Unchanged negative key retry does not bump presence.version.
+        let mut missing = Presence::default();
+        missing.keys(json!({"state":"MISSING","key_id":null,"epoch":null}));
+        missing.keys_at = Some(now - Duration::from_secs(30));
+        let v = missing.version;
+        missing.keys(json!({"state":"MISSING","key_id":null,"epoch":null}));
+        assert_eq!(missing.version, v);
+
+        // 2-field NOT_REQUIRED compact hint confirms key proof when usable is false.
+        let mut nr = Presence::default();
+        nr.keys(json!({"state":"NOT_REQUIRED","key_id":null,"epoch":null,"intent_digest":null}));
+        assert!(nr.confirms_key_proof(&json!({"intent_digest":null,"usable":false})));
+        assert!(!nr.confirms_key_proof(&json!({"intent_digest":null,"usable":true})));
     }
 }
 

@@ -64,10 +64,22 @@ fn protocol_route_selection(request:&Invoke)->Result<(String,String)>{
     let mut semantic=request.clone();semantic.scope.protocol_digest=None;
     Ok((route,sha256_hex(serde_json::to_vec(&semantic).map_err(|_|corrupt())?.as_slice())))
 }
+fn input_conflict(id: &str, existing_action: Option<String>, existing_state: Option<String>) -> ParticipantError {
+    let mut error = ParticipantError::local("OPERATION_INPUT_CONFLICT", "PREPARATION").original(id);
+    error.recovery = "USE_NEW_OPERATION_ID_FOR_DIFFERENT_INPUT_OR_OBSERVE_ORIGINAL".into();
+    error.details = Some(json!({
+        "operation_id": id,
+        "payload_differs": true,
+        "existing_action": existing_action,
+        "existing_state": existing_state,
+        "message": "This operation_id is already bound to different saved arguments. Use a fresh operation_id for a new intent, or call status/recover to inspect the original operation."
+    }));
+    error
+}
 fn verify_protocol_route(tx:&rusqlite::Transaction<'_>,session:&str,route:&str,hash:&str,id:&str)->Result<()>{
-    let existing:Option<(String,String)>=tx.query_row("SELECT session,logical_input_hash FROM participant_operations INDEXED BY participant_logical_route WHERE logical_route=?1 AND logical_route IS NOT NULL",[route],|row|Ok((row.get(0)?,row.get(1)?))).optional().map_err(|_|storage())?;
-    if let Some((owner,original))=existing {
-        if original!=hash{return Err(ParticipantError::local("OPERATION_INPUT_CONFLICT","PREPARATION").original(id));}
+    let existing:Option<(String,String,String,String)>=tx.query_row("SELECT session,logical_input_hash,action,status FROM participant_operations INDEXED BY participant_logical_route WHERE logical_route=?1 AND logical_route IS NOT NULL",[route],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional().map_err(|_|storage())?;
+    if let Some((owner,original,action,status))=existing {
+        if original!=hash{return Err(input_conflict(id,Some(action),Some(status)));}
         if owner!=session{let mut error=ParticipantError::local("PROTOCOL_OPERATION_ROUTE_EXISTS","PREPARATION").original(id);error.recovery="USE_ORIGINAL_PROTOCOL_VIEW".into();error.details=Some(json!({"next_action":"RELOAD_ORIGINAL_PROTOCOL_VIEW","operation_id_scope":"LOCAL_PARTICIPANT_INSTANCE","effect":"NO_ADDITIONAL_ADMISSION"}));return Err(error);}
     }
     Ok(())
@@ -199,12 +211,9 @@ impl Store {
     pub fn reserve_resolved(&mut self,session:&str,request:&Invoke,resolved:&Invoke,identity:&KernelIdentity,max_pending:usize,max_bytes:usize,protocol_route:bool)->Result<Operation>{
         let wire = serde_json::to_string(request).map_err(|_| corrupt())?;
         let hash = sha256_hex(wire.as_bytes());
-        if let Some(old) = self.hash(session, &request.operation_id)? {
+        if let Some((old, existing_action, existing_state)) = self.hash_meta(session, &request.operation_id)? {
             if old != hash {
-                return Err(ParticipantError::local(
-                    "OPERATION_INPUT_CONFLICT",
-                    "PREPARATION",
-                ));
+                return Err(input_conflict(&request.operation_id, Some(existing_action), Some(existing_state)));
             }
             return self.get(session, &request.operation_id, identity);
         }
@@ -273,7 +282,7 @@ impl Store {
         request: &Invoke,
         identity: &KernelIdentity,
     ) -> Result<Option<Operation>> {
-        let Some(hash) = self.hash(session, &request.operation_id)? else {
+        let Some((hash, existing_action, existing_state)) = self.hash_meta(session, &request.operation_id)? else {
             return Ok(None);
         };
         let actual = sha256_hex(
@@ -282,19 +291,19 @@ impl Store {
                 .as_bytes(),
         );
         if hash != actual {
-            return Err(ParticipantError::local(
-                "OPERATION_INPUT_CONFLICT",
-                "PREPARATION",
-            ));
+            return Err(input_conflict(&request.operation_id, Some(existing_action), Some(existing_state)));
         }
         self.get(session, &request.operation_id, identity).map(Some)
     }
     fn hash(&self, session: &str, id: &str) -> Result<Option<String>> {
+        Ok(self.hash_meta(session, id)?.map(|(h, _, _)| h))
+    }
+    fn hash_meta(&self, session: &str, id: &str) -> Result<Option<(String, String, String)>> {
         self.db
             .query_row(
-                "SELECT input_hash FROM participant_operations WHERE session=?1 AND id=?2",
+                "SELECT input_hash,action,status FROM participant_operations WHERE session=?1 AND id=?2",
                 params![session, id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .map_err(|_| storage())
@@ -583,7 +592,10 @@ mod tests {
             serde_json::to_value(retained).unwrap());
         let mut conflict = replay;
         conflict.body["name"] = json!("Changed");
-        assert_eq!(store.reserve("program", &conflict, &identity, 64, budget).unwrap_err().code, "OPERATION_INPUT_CONFLICT");
+        let conflict_err = store.reserve("program", &conflict, &identity, 64, budget).unwrap_err();
+        assert_eq!(conflict_err.code, "OPERATION_INPUT_CONFLICT");
+        assert_eq!(conflict_err.details.as_ref().unwrap()["payload_differs"], true);
+        assert_eq!(conflict_err.details.as_ref().unwrap()["existing_action"], "structure.workspace.create");
     }
 
     #[test]
