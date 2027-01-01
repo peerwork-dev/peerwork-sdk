@@ -53,7 +53,7 @@ fn one() -> usize {
     8
 }
 fn chat_page() -> usize {
-    20
+    8
 }
 fn max_page() -> usize {
     32
@@ -1472,8 +1472,9 @@ impl AgentTools {
                     value["recovery_arguments"]=if let Some((key,view))=view{json!({"operation_id":value["operation_id"],(key):view})}else{json!({"operation_id":value["operation_id"],"protocol":protocol})};return Ok(value);
                 }
                 let(client,selected,mut view)=self.action_protocol_route(&protocol,&request).await?;
+                let pre_resolved=serde_json::to_value(&request).ok()!=serde_json::to_value(&selected).ok();
                 request.scope=selected.scope.clone();
-                let selected=if serde_json::to_value(&request).ok()==serde_json::to_value(&selected).ok(){None}else{Some(selected)};
+                let selected=if pre_resolved{Some(selected)}else{None};
                 let mut value=match self.invoke_selected_client(client,request.clone(),selected,true,wait_ms).await {
                     Err(error)if error.code=="PROTOCOL_OPERATION_ROUTE_EXISTS"=>{
                         let(client,scope,original_view,_)=self.original_protocol_operation(&protocol,&request.operation_id).await?.ok_or(error)?;view=original_view;

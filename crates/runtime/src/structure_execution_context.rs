@@ -26,6 +26,25 @@ fn route_gate(key:&str)->Option<std::sync::Arc<Gate>>{
     gates.insert(key.to_owned(),std::sync::Arc::downgrade(&gate));
     Some(gate)
 }
+fn action_kind_cache()->&'static Mutex<BTreeMap<String,String>>{
+    static KINDS:OnceLock<Mutex<BTreeMap<String,String>>>=OnceLock::new();
+    KINDS.get_or_init(||Mutex::new(BTreeMap::new()))
+}
+fn remember_action_kinds(protocol:&str,manifest:&Value){
+    let Some(actions)=manifest["execution_contexts"]["actions"].as_object() else{return;};
+    let Ok(mut saved)=action_kind_cache().lock() else{return;};
+    for (act_id,decl) in actions{
+        let Some(kind)=decl["kind"].as_str() else{continue;};
+        let key=format!("{protocol}\n{act_id}");
+        if saved.len()>=512 && !saved.contains_key(&key){
+            if let Some(first)=saved.keys().next().cloned(){saved.remove(&first);}
+        }
+        saved.insert(key,kind.to_owned());
+    }
+}
+fn cached_action_kind(protocol:&str,action_id:&str)->Option<String>{
+    action_kind_cache().lock().ok()?.get(&format!("{protocol}\n{action_id}")).cloned()
+}
 fn routed(action:&str)->bool{crate::participant_actions::execution_routed(action)}
 impl KernelClient {
     pub(crate) async fn select_execution_intent(&mut self,identity:&KernelIdentity,authority:&str,wire:&[u8],cancel:&CancellationToken)->Result<Vec<u8>,KernelClientError>{
@@ -180,6 +199,7 @@ impl KernelClient {
         if selected.is_none()&&action=="structure.action" {
             let selector=request["protocol_digest"].as_str().map(|protocol|json!({"protocol_digest":protocol})).unwrap_or_else(||json!({}));
             let legacy=self.execution_instance(identity,authority,&workspace,&instance,selector,false,cancel).await?;
+            if let Some(p)=legacy["instance"]["protocol_digest"].as_str(){remember_action_kinds(p,&legacy["instance"]["manifest"]);}
             let action_id=request["body"]["action_id"].as_str().ok_or_else(invalid)?;
             let mut declaration=legacy["instance"]["manifest"]["execution_contexts"]["actions"][action_id].clone();
             // A newly added CREATE action may not exist in the alias's old
@@ -188,6 +208,7 @@ impl KernelClient {
             if declaration.is_null()&&legacy["default_binding"]["execution_context_id"]!=legacy["instance"]["execution_context_id"] {
                 let context=legacy["default_binding"]["execution_context_id"].as_str().ok_or(KernelClientError::InvalidResult)?;
                 let current=self.execution_instance(identity,authority,&workspace,&instance,json!({"execution_context_id":context}),false,cancel).await?;
+                if let Some(p)=current["instance"]["protocol_digest"].as_str(){remember_action_kinds(p,&current["instance"]["manifest"]);}
                 declaration=current["instance"]["manifest"]["execution_contexts"]["actions"][action_id].clone();
             }
             match declaration["kind"].as_str(){
@@ -209,10 +230,15 @@ impl KernelClient {
         if let Some((context,protocol))=selected {
             // Exact inputs select an immutable context, but CREATE_ROOT still
             // needs the mutable default revision. Never move the inputs.
-            if action=="structure.action" && request["body"].get("expected_binding_revision").is_none()
+            let known_non_create = action=="structure.action"
+                && request["body"]["action_id"].as_str()
+                    .and_then(|act| cached_action_kind(&protocol, act))
+                    .is_some_and(|kind| kind != "CREATE_ROOT");
+            if action=="structure.action" && !known_non_create && request["body"].get("expected_binding_revision").is_none()
                 && (request["record_id"].is_string() || request["default_execution"]==true
                     || request["exact_input_refs"].as_array().is_some_and(|refs|!refs.is_empty())) {
                 let data=self.execution_instance(identity,authority,&workspace,&instance,json!({"execution_context_id":context}),false,cancel).await?;
+                if let Some(p)=data["instance"]["protocol_digest"].as_str(){remember_action_kinds(p,&data["instance"]["manifest"]);}
                 if bind_selected_action(&mut request,&data,&context)?!=protocol{return Err(KernelClientError::InvalidResult);}
             }
             let key=json!([self.origin(),self.discovery.receipt_public_key(),identity.actor_id(),workspace,instance,format!("ctx:{context}")]).to_string();

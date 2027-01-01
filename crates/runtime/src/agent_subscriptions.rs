@@ -1,4 +1,18 @@
 use super::*;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+fn subscription_health_cache() -> &'static Mutex<BTreeMap<String, (Instant, Value)>> {
+    static CACHE: OnceLock<Mutex<BTreeMap<String, (Instant, Value)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn invalidate_subscription_health_cache(origin: &str, actor: &str, workspace: &str) {
+    let prefix = json!([origin, actor, workspace]).to_string();
+    if let Ok(mut cache) = subscription_health_cache().lock() {
+        cache.retain(|k, _| !k.starts_with(&prefix));
+    }
+}
 
 fn stop_arguments(workspace: &str, actor: &str, row: &Value) -> Value {
     let mut body = json!({
@@ -67,6 +81,14 @@ impl AgentTools {
         if bound.is_empty() {
             return None;
         }
+        let cache_key = json!([self.client.origin(), self.client.actor_id(), workspace, &bound]).to_string();
+        if let Ok(cache) = subscription_health_cache().lock() {
+            if let Some((at, val)) = cache.get(&cache_key) {
+                if at.elapsed() < Duration::from_secs(30) {
+                    return Some(val.clone());
+                }
+            }
+        }
         let client = self.directory_client(workspace);
         let scope = Scope {
             workspace_id: Some(workspace.to_owned()),
@@ -106,14 +128,21 @@ impl AgentTools {
             .filter(|alias| !covered_aliases.contains(*alias))
             .cloned()
             .collect();
-        Some(json!({
+        let health = json!({
             "workspace_id": workspace,
             "active_count": rows.iter().filter(|r| r["state"] == "ACTIVE").count(),
             "stale_protocol_digest_count": stale_count,
             "include_self_echo_count": self_echo_count,
             "unsubscribed_bound_protocols": unsubscribed,
             "reconcile_recommended": stale_count > 0 || self_echo_count > 0 || !unsubscribed.is_empty()
-        }))
+        });
+        if let Ok(mut cache) = subscription_health_cache().lock() {
+            if cache.len() >= 64 && !cache.contains_key(&cache_key) {
+                if let Some(first) = cache.keys().next().cloned() { cache.remove(&first); }
+            }
+            cache.insert(cache_key, (Instant::now(), health.clone()));
+        }
+        Some(health)
     }
 
     async fn declared_protocol_actions(
@@ -235,6 +264,9 @@ impl AgentTools {
             workspace_id: Some(workspace.clone()),
             ..Default::default()
         };
+        if mode != "list" {
+            invalidate_subscription_health_cache(self.client.origin(), self.client.actor_id(), &workspace);
+        }
         if mode == "list" {
             let mut value = self
                 .read_client(

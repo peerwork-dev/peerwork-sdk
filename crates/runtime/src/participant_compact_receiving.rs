@@ -34,8 +34,8 @@ const PROBE_ACK:u8=14;
 const SCOPE_LEASES:u8=15;
 const SHORT_RENEWAL: u8 = 0x80;
 const SHORT_RECEIPT: u8 = 0x90;
-// Leave scheduling margin before a 30-second idle cutoff.
-const IDLE_PROBE:Duration=Duration::from_secs(25);
+// Leave scheduling margin before held-presence and 100-second proxy cutoffs while allowing ~55-60s renewals to cover liveness.
+const IDLE_PROBE:Duration=Duration::from_secs(50);
 // The longest probe interval plus one timeout still precedes local lease expiry,
 // so a single lost acknowledgment is retried before the mailbox looks offline.
 const PROBE_TIMEOUT:Duration=Duration::from_secs(15);
@@ -250,14 +250,22 @@ impl CompactChannel {
         tx.try_send(Rotation::Request(wire)).ok()?;
         Some(PendingGrant{binding,sent,all_scopes:terms.all_scopes})
     }
+    pub(crate) fn seed_pulse_clock(&self, server_lower_ms: u64, expires_ms: u64, sent: tokio::time::Instant, deadline: tokio::time::Instant) {
+        if server_lower_ms >= expires_ms { return; }
+        if let Ok(mut clock) = self.pulse_clock.lock() {
+            if clock.is_none() {
+                *clock = Some(VerifiedGrant { expires: expires_ms, deadline, server: server_lower_ms, sent });
+            }
+        }
+    }
     pub(crate) fn confirm_rotation(&self,grant:VerifiedGrant)->bool{
         if !self.rotation.as_ref().is_some_and(|(_,tx)|tx.try_send(Rotation::Verified(grant.deadline)).is_ok()){
             return false;
         }
         if let Ok(mut clock)=self.pulse_clock.lock(){
-            // Cap time uncertainty to one second. Delayed receipts leave the
-            // signed HTTP fallback available once the original clock expires.
-            *clock=(grant.sent.elapsed()<=Duration::from_secs(1)).then_some(grant);
+            // Cap time uncertainty to five seconds. Delayed receipts beyond
+            // that leave the signed fallback available once the clock expires.
+            *clock=(grant.sent.elapsed()<=Duration::from_secs(5)).then_some(grant);
         }
         true
     }
@@ -901,12 +909,12 @@ mod tests {
         probe.acknowledge(2,now+seconds(1));
         assert_eq!(probe.due,now+seconds(15));
         probe.acknowledge(1,now);
-        assert_eq!(probe.due,now+seconds(25));
-        assert!(probe.probe(now+seconds(25)).is_some());
-        assert_eq!(probe.due,now+seconds(40));
-        assert!(probe.probe(now+seconds(40)).is_some());
-        assert_eq!(probe.due,now+seconds(55));
-        assert!(probe.probe(now+seconds(55)).is_none());
+        assert_eq!(probe.due,now+seconds(50));
+        assert!(probe.probe(now+seconds(50)).is_some());
+        assert_eq!(probe.due,now+seconds(65));
+        assert!(probe.probe(now+seconds(65)).is_some());
+        assert_eq!(probe.due,now+seconds(80));
+        assert!(probe.probe(now+seconds(80)).is_none());
     }
 
     #[test]
@@ -916,9 +924,9 @@ mod tests {
         let mut probe=Keepalive::new(now);
         probe.probe(now).unwrap();
         probe.acknowledge(1,now);
+        probe.confirmed_traffic(now+seconds(5));
+        assert_eq!(probe.due,now+seconds(55));
         probe.confirmed_traffic(now+seconds(20));
-        assert_eq!(probe.due,now+seconds(45));
-        probe.confirmed_traffic(now+seconds(44));
         assert_eq!(probe.due,now+seconds(60));
         probe.probe(now+seconds(60)).unwrap();
         probe.confirmed_traffic(now+seconds(61));

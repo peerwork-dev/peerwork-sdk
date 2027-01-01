@@ -1417,10 +1417,20 @@ pub(crate) async fn run(
                         let ids=page.items().iter().filter_map(|item|item.sealed_message_content().map(|body|body.key_id.clone())).collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>();
                         let known=access.cached_mail_keys(&page.mailbox().workspace_id,&ids).unwrap_or_default();
                         store.ingest_with_keys(&identity,&page,64*1024*1024,&known).map(|cursor|{
+                        if let Some(sess)=&session{
+                            let msg_scope=crate::transport::record_scope(&sess.service_key,identity.actor_id(),&page.mailbox().workspace_id);
+                            for item in page.items(){
+                                if item.conversation_message().is_some(){
+                                    if let Some(msg)=item.envelope().get("message"){
+                                        sess.transport.remember_pushed_conversation_message(msg_scope,msg);
+                                    }
+                                }
+                            }
+                        }
                         // Wake consumers immediately. Only custody upload has
                         // a short non-extending coalescing window; an explicit
                         // application consume can acknowledge both facts.
-                        if !page.items().is_empty()&&slot.custody_ack_not_before.is_none(){slot.custody_ack_not_before=Some(Instant::now()+Duration::from_millis(25));}
+                        if !page.items().is_empty()&&slot.custody_ack_not_before.is_none(){slot.custody_ack_not_before=Some(Instant::now()+Duration::from_millis(300));}
                         if let Some(p)=slot.binding.pins.as_mut(){p.after_sequence=cursor.item;p.after_control_sequence=cursor.control;}
                         if !slot.link_verified{slot.next_control=Instant::now();slot.presence.version=slot.presence.version.saturating_add(1);}
                         if store.key_missing(&slot.binding.options.workspace_id).unwrap_or(true){slot.missing_keys();}
@@ -2285,7 +2295,10 @@ async fn stream(
     let _close=connection.clone().drop_guard();
     let (mut compact,compact_failure)=if session.compact_receiving {
         match participant_compact_receiving::connect(&session.transport,token,stream_id,identity,pins.clone(),connection.clone(),deadline,session.compact_batch_renewal,session.compact_scoped_subscriptions,session.compact_connection_lease).await {
-            Ok(channel)=>(Some(channel),None),
+            Ok((channel,rx))=>{
+                channel.seed_pulse_clock(floor,expires,tokio::time::Instant::now(),deadline);
+                (Some((channel,rx)),None)
+            }
             Err("CANCELLED")=>return Ok(()),
             // The driver counts this failure and reconnects on the socket path.
             Err(code) if !http_allowed=>return Err(Failure::code(code)),

@@ -38,10 +38,12 @@ pub struct VerifiedCommandResponse {
     expanded_record_page_json: Option<String>,
     event_sequence: Option<u64>,
     instance_revision: Option<u64>,
+    accepted_at: u64,
     author_proofs: Option<AuthorProofContext>,
 }
 
 impl VerifiedCommandResponse {
+    pub fn accepted_at(&self) -> u64 { self.accepted_at }
     pub fn author_proofs(&self)->Option<&AuthorProofContext>{self.author_proofs.as_ref()}
     pub fn command_id(&self) -> &str {
         &self.command_id
@@ -168,6 +170,9 @@ fn verify_command_response_with_path(
         return Err(VerifyWireReceiptError::Mismatch);
     }
     let digest = ascii_field(&receipt, "result_digest").ok_or(VerifyWireReceiptError::Invalid)?;
+    let Some(accepted_at) = number(&receipt, "accepted_at") else {
+        return Err(VerifyWireReceiptError::Invalid);
+    };
     if !valid_token(expected.actor_id)
         || !valid_token(expected.command_id)
         || !valid_token(expected.receipt_key_id)
@@ -175,7 +180,6 @@ fn verify_command_response_with_path(
         || !valid_digest(&digest)
         || !expected.workspace_id.is_none_or(valid_token)
         || !expected.protocol_digest.is_none_or(valid_digest)
-        || number(&receipt, "accepted_at").is_none()
     {
         return Err(VerifyWireReceiptError::Invalid);
     }
@@ -207,6 +211,7 @@ fn verify_command_response_with_path(
         expanded_record_page_json: None,
         event_sequence: sequence,
         instance_revision: revision,
+        accepted_at,
         author_proofs:if ascii_field(&result,"profile").as_deref()==Some(crate::structure_execution::PROFILE){AuthorProofContext::from_container(&result).map_err(|_|VerifyWireReceiptError::Invalid)?}else{None},
     })
 }

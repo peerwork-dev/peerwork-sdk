@@ -96,12 +96,28 @@ fn active_message_entries(result: &str) -> Vec<(String, String)> {
     out
 }
 
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+struct PersistedReadCache {
+    v: u8,
+    pages: Vec<(String, String, Option<String>, Vec<String>, String)>,
+    scopes: Vec<PersistedScopeCache>,
+    key_proofs: Vec<(String, serde_json::Value)>,
+}
+
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+struct PersistedScopeCache {
+    scope: String,
+    routes: Vec<(String, String, String, String)>,
+    authors: Vec<(String, String)>,
+    messages: Vec<(String, String)>,
+}
+
 fn history_inventory(result: &str) -> Option<String> {
     use peerwork_core::{canonical::Path, crypto::{base64url, sha256},
         wire_json::{canonical_wire_value, parse_wire_json_bounded, WireValue}};
     let value = parse_wire_json_bounded(result.as_bytes(), 32, 1024 * 1024).ok()?;
     let WireValue::Array(items) = value.get("messages")? else { return None; };
-    if !(2..=32).contains(&items.len()) { return None; }
+    if !(1..=32).contains(&items.len()) { return None; }
     let mut inventory = Vec::with_capacity(items.len());
     let mut active = false;
     for item in items {
@@ -279,6 +295,7 @@ pub struct HttpTransport {
     socket_commands: Arc<std::sync::Mutex<Option<crate::socket_commands::SocketCommands>>>,
     discovery_cache: Arc<std::sync::Mutex<Option<(String, Arc<[u8]>)>>>,
     mailbox_key_proof: Arc<std::sync::Mutex<VecDeque<([u8; 32], serde_json::Value)>>>,
+    disk_cache: Arc<std::sync::Mutex<Option<(std::path::PathBuf, Option<Instant>)>>>,
 
     pub(crate) context_refresh: Arc<tokio::sync::Mutex<()>>,
     migration_source_clock:std::sync::Arc<std::sync::Mutex<Option<(u64,Instant)>>>,
@@ -415,6 +432,19 @@ impl HttpTransport {
         let received=Instant::now();
         if let Ok(mut slot)=self.context_cache.lock(){*slot=Some((key.into(),context.clone(),started,received));}
     }
+    pub(crate) fn advance_context_from_receipt(&self,key:&str,context:&peerwork_core::structure_context::VerifiedStructureContext,started:Instant){
+        if started.elapsed()>Duration::from_secs(30){return;}
+        let received=Instant::now();
+        if let Ok(mut slot)=self.context_cache.lock(){
+            let should_advance=match slot.as_ref(){
+                None=>true,
+                Some((pin,prior,prior_started,_))=>pin!=key
+                    || prior_started.elapsed()>=Duration::from_secs(540)
+                    || context.server_time_ms()>=prior.server_time_ms(),
+            };
+            if should_advance{*slot=Some((key.into(),context.clone(),started,received));}
+        }
+    }
     async fn measured_send<F>(&self,future:F)->Result<reqwest::Response,reqwest::Error>
     where F:std::future::Future<Output=Result<reqwest::Response,reqwest::Error>>{
         self.metrics.requests.fetch_add(1,Ordering::Relaxed);let started=Instant::now();let out=future.await;
@@ -477,6 +507,7 @@ impl HttpTransport {
             socket_commands:Default::default(),
             discovery_cache:Default::default(),
             mailbox_key_proof:Default::default(),
+            disk_cache:Default::default(),
             context_refresh: Default::default(),
             migration_source_clock:Default::default(),
             #[cfg(test)]
@@ -569,6 +600,136 @@ impl HttpTransport {
             cache.push_back((scope,proof));
             while cache.len()>16{cache.pop_front();}
         }
+        self.flush_disk_cache_if_due(true);
+    }
+
+    pub(crate) fn bind_disk_cache(&self, path: std::path::PathBuf) {
+        let Ok(mut slot) = self.disk_cache.lock() else { return; };
+        if slot.is_some() { return; }
+        *slot = Some((path.clone(), None));
+        drop(slot);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { return; };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > 12 * 1024 * 1024 { return; }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o077 != 0 { return; }
+        }
+        let Ok(raw) = std::fs::read(&path) else { return; };
+        let Ok(saved) = serde_json::from_slice::<PersistedReadCache>(&raw) else { return; };
+        if saved.v != 1 { return; }
+        let dec32 = |s: &str| -> Option<[u8; 32]> {
+            peerwork_core::crypto::decode_base64url(s).ok()?.try_into().ok()
+        };
+        if let Ok(mut cache) = self.record_page.lock() {
+            if cache.record_pages.is_empty() {
+                let mut total = 0usize;
+                for (k, validator, history, author_digests, result) in saved.pages.into_iter().take(MAX_VERIFIED_RECORD_PAGES) {
+                    let Some(key) = dec32(&k) else { continue; };
+                    if result.len() > 1024 * 1024 || total + result.len() > MAX_RECORD_PAGE_CACHE_BYTES { break; }
+                    total += result.len();
+                    cache.record_pages.push_back((key, Arc::new(VerifiedRecordPage {
+                        validator, history, author_digests, result: Arc::from(result),
+                    })));
+                }
+            }
+            if cache.scopes.is_empty() {
+                for sc in saved.scopes.into_iter().take(MAX_AUTHOR_SCOPES) {
+                    let Some(scope) = dec32(&sc.scope) else { continue; };
+                    let mut out = ScopedRecordCache {
+                        scope, routes: VecDeque::new(), authors: VecDeque::new(), messages: VecDeque::new(),
+                    };
+                    for (instance, record, context, protocol) in sc.routes.into_iter().take(128) {
+                        out.routes.push_back(RecordRoute { instance, record, context, protocol });
+                    }
+                    let mut auth_bytes = 0usize;
+                    for (d, w) in sc.authors.into_iter().take(MAX_CACHED_RECORD_AUTHORS_PER_SCOPE) {
+                        if auth_bytes + w.len() > MAX_AUTHOR_CACHE_BYTES { break; }
+                        auth_bytes += w.len();
+                        out.authors.push_back((d, Arc::from(w)));
+                    }
+                    let mut msg_bytes = 0usize;
+                    for (d, m) in sc.messages.into_iter().take(MAX_CACHED_MESSAGES_PER_SCOPE) {
+                        if msg_bytes + m.len() > MAX_MESSAGE_CACHE_BYTES { break; }
+                        msg_bytes += m.len();
+                        out.messages.push_back((d, Arc::from(m)));
+                    }
+                    cache.scopes.push_back(out);
+                }
+            }
+        }
+        if let Ok(mut proofs) = self.mailbox_key_proof.lock() {
+            if proofs.is_empty() {
+                for (k, v) in saved.key_proofs.into_iter().take(16) {
+                    if let Some(scope) = dec32(&k) { proofs.push_back((scope, v)); }
+                }
+            }
+        }
+    }
+
+    fn flush_disk_cache_if_due(&self, force: bool) {
+        let path = {
+            let Ok(mut slot) = self.disk_cache.lock() else { return; };
+            let Some((path, last)) = slot.as_mut() else { return; };
+            if !force && last.is_some_and(|at| at.elapsed() < Duration::from_secs(2)) { return; }
+            *last = Some(Instant::now());
+            path.clone()
+        };
+        let enc32 = |b: &[u8; 32]| peerwork_core::crypto::base64url(b);
+        let mut snap = PersistedReadCache { v: 1, ..Default::default() };
+        if let Ok(cache) = self.record_page.lock() {
+            let mut page_bytes = 0usize;
+            let mut rev_pages = Vec::new();
+            for (k, p) in cache.record_pages.iter().rev().take(96) {
+                if page_bytes + p.result.len() > 6 * 1024 * 1024 { break; }
+                page_bytes += p.result.len();
+                rev_pages.push((enc32(k), p.validator.clone(), p.history.clone(), p.author_digests.clone(), p.result.to_string()));
+            }
+            rev_pages.reverse();
+            snap.pages = rev_pages;
+            for sc in &cache.scopes {
+                let routes = sc.routes.iter().map(|r| (r.instance.clone(), r.record.clone(), r.context.clone(), r.protocol.clone())).collect();
+                let mut auth_bytes = 0usize;
+                let mut rev_auth = Vec::new();
+                for (d, w) in sc.authors.iter().rev().take(256) {
+                    if auth_bytes + w.len() > 2 * 1024 * 1024 { break; }
+                    auth_bytes += w.len();
+                    rev_auth.push((d.clone(), w.to_string()));
+                }
+                rev_auth.reverse();
+                let mut msg_bytes = 0usize;
+                let mut rev_msg = Vec::new();
+                for (d, m) in sc.messages.iter().rev().take(64) {
+                    if msg_bytes + m.len() > 1024 * 1024 { break; }
+                    msg_bytes += m.len();
+                    rev_msg.push((d.clone(), m.to_string()));
+                }
+                rev_msg.reverse();
+                snap.scopes.push(PersistedScopeCache { scope: enc32(&sc.scope), routes, authors: rev_auth, messages: rev_msg });
+            }
+        }
+        if let Ok(proofs) = self.mailbox_key_proof.lock() {
+            snap.key_proofs = proofs.iter().map(|(k, v)| (enc32(k), v.clone())).collect();
+        }
+        let Ok(bytes) = serde_json::to_vec(&snap) else { return; };
+        if bytes.len() > 12 * 1024 * 1024 { return; }
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if let Ok(mut fh) = opts.open(&tmp) {
+            use std::io::Write;
+            if fh.write_all(&bytes).is_ok() && fh.flush().is_ok() {
+                drop(fh);
+                let _ = std::fs::rename(&tmp, &path);
+                return;
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
     }
 
     /// One anonymous selected publication page; never a journal fallback.
@@ -746,7 +907,7 @@ impl HttpTransport {
         let conditional=page || peerwork_core::structure_execution::is_conditional_result_read(signed.proof().action_id());
         request=request.header("Accept-Encoding","deflate");
         let echo=SignedEcho::of(signed.http_body());
-        if echo.is_some(){request=request.header("X-Peerwork-Elide-Echo","1");}
+        if echo.is_some(){headers.push(("x-peerwork-elide-echo","1".to_owned()));}
         if page {
             use peerwork_core::structure_execution::{RECORD_CONTENT_MEDIA_TYPE, RECORD_PAGE_VALIDATOR};
             let mut accept=match cached.map(|p|p.validator.as_str()) {
@@ -773,7 +934,7 @@ impl HttpTransport {
         if signed.proof().path()=="/api/workspace/v1/commands" {
             // A read changes nothing, so a lost one is simply asked again.
             if let Some(Ok(response))=self.socket_exchange(&headers,signed.http_body(),TransportError::Network,TransportError::Cancelled,cancel).await {
-                return Ok(response);
+                return SignedEcho::restore(echo.as_ref(),response);
             }
             if cancel.is_cancelled(){return Err(TransportError::Cancelled);}
         }
@@ -824,9 +985,9 @@ impl HttpTransport {
                     selected.push(entry.clone());
                 }
             }
-            if !continuation && selected.len() < MAX_WIRE_RECORD_AUTHORS {
+            if !continuation && selected.len() < 8 {
                 for entry in scoped.authors.iter().rev() {
-                    if selected.len() >= MAX_WIRE_RECORD_AUTHORS { break; }
+                    if selected.len() >= 8 { break; }
                     if !selected.iter().any(|(d, _)| d == &entry.0) {
                         selected.push(entry.clone());
                     }
@@ -870,8 +1031,35 @@ impl HttpTransport {
                 bodies.push(raw.to_string());
             }
         }
-        if digests.len() < 2 { return None; }
+        if digests.is_empty() { return None; }
         Some((digests.join("."), format!("{{\"messages\":[{}]}}", bodies.join(","))))
+    }
+
+    pub(crate) fn remember_pushed_conversation_message(&self, scope: [u8; 32], message: &peerwork_core::wire_json::WireValue) {
+        use peerwork_core::{canonical::Path, crypto::{base64url, sha256}, wire_json::{canonical_wire_value, WireValue}};
+        if message.get("state").and_then(WireValue::as_string).as_deref() != Some("ACTIVE") { return; }
+        let Ok(canonical) = canonical_wire_value(message, Path::STRUCTURED) else { return; };
+        if canonical.len() > 512 * 1024 { return; }
+        let digest = base64url(&sha256(canonical.as_bytes()));
+        if let Ok(mut cache) = self.record_page.lock() {
+            let mut scoped = cache.scopes.iter().position(|s| s.scope == scope)
+                .and_then(|index| cache.scopes.remove(index))
+                .unwrap_or_else(|| ScopedRecordCache { scope, routes: VecDeque::new(), authors: VecDeque::new(), messages: VecDeque::new() });
+            scoped.messages.retain(|(saved, _)| saved != &digest);
+            scoped.messages.push_back((digest, Arc::from(canonical)));
+            while scoped.messages.len() > MAX_CACHED_MESSAGES_PER_SCOPE {
+                scoped.messages.pop_front();
+            }
+            cache.scopes.push_back(scoped);
+            while cache.scopes.len() > MAX_AUTHOR_SCOPES {
+                cache.scopes.pop_front();
+            }
+            while cache.scopes.iter().flat_map(|s| &s.messages).map(|(_, raw)| raw.len()).sum::<usize>() > MAX_MESSAGE_CACHE_BYTES {
+                let Some(oldest) = cache.scopes.iter_mut().find(|s| !s.messages.is_empty()) else { break; };
+                oldest.messages.pop_front();
+            }
+        }
+        self.flush_disk_cache_if_due(false);
     }
 
     pub(crate) fn remember_verified_read(&self, key: [u8; 32], author_scope: Option<[u8; 32]>, result: &str, history_read: bool) {
@@ -955,6 +1143,10 @@ impl HttpTransport {
                 oldest.messages.pop_front();
             }
         }
+        if is_record_page || history_read {
+            let terminal = is_record_page && result.contains("\"next_cursor\":null");
+            self.flush_disk_cache_if_due(terminal);
+        }
     }
 
     /// Internal primitive only. The caller must first bind a core-authenticated
@@ -990,7 +1182,7 @@ impl HttpTransport {
         }
         let echo = if command { SignedEcho::of(&body) } else { None };
         if echo.is_some() {
-            request = request.header("X-Peerwork-Elide-Echo", "1");
+            headers.push(("x-peerwork-elide-echo", "1".to_owned()));
         }
         if prefer_minimal {
             // A server ignoring the preference returns the full signed result.
@@ -1003,7 +1195,7 @@ impl HttpTransport {
                 if TEST_DROP_NEXT_SECURE_POST_RESPONSE.swap(false, std::sync::atomic::Ordering::SeqCst) {
                     return Err(TransportError::SubmittedUncertain);
                 }
-                return result;
+                return result.and_then(|value| SignedEcho::restore(echo.as_ref(), value).map_err(|_| TransportError::SubmittedUncertain));
             }
         }
         for (name, value) in headers { request = request.header(name, value); }
@@ -2085,7 +2277,7 @@ fn mailbox_key_proof_lru_and_merged_page_message_history_retain_cross_query_stat
         assert_eq!(transport.cached_mailbox_key_proof([i; 32]), Some(serde_json::json!({"i": i})));
     }
 
-    // A 1-message cached page (saved.history == None) gains pw-history backing once a second active message is observed in the same workspace scope.
+    // Single-message pages now have immediate 1-digest pw-history backing, and merge cross-query active messages in the same workspace scope.
     let scope = [42u8; 32];
     let page1_key = [1u8; 32];
     let page2_key = [2u8; 32];
@@ -2093,12 +2285,51 @@ fn mailbox_key_proof_lru_and_merged_page_message_history_retain_cross_query_stat
     let msg2 = r#"{"messages":[{"id":"m2","sequence":2,"state":"ACTIVE"}]}"#;
     transport.remember_verified_read_typed(page1_key, Some(scope), msg1, false, true);
     let cached1 = transport.verified_record_page(page1_key).unwrap();
-    assert!(cached1.history.is_none());
-    assert!(transport.verified_message_history_for_page(scope, Some(&cached1)).is_none());
+    assert!(cached1.history.is_some());
+    assert_eq!(transport.verified_message_history_for_page(scope, Some(&cached1)).unwrap().0.split('.').count(), 1);
     transport.remember_verified_read_typed(page2_key, Some(scope), msg2, false, true);
     let (inv, synthetic) = transport.verified_message_history_for_page(scope, Some(&cached1)).unwrap();
     assert_eq!(inv.split('.').count(), 2);
     assert!(synthetic.contains(r#""id":"m1""#) && synthetic.contains(r#""id":"m2""#));
+
+    // Pushed conversation message delivery populates pw-history immediately, and disk cache reloads across restart.
+    let pushed = peerwork_core::wire_json::parse_wire_json_bounded(
+        br#"{"id":"m3","sequence":3,"state":"ACTIVE"}"#, 8, 1024,
+    ).unwrap();
+    transport.remember_pushed_conversation_message(scope, &pushed);
+    let (inv3, syn3) = transport.verified_message_history_for_page(scope, None).unwrap();
+    assert_eq!(inv3.split('.').count(), 3);
+    assert!(syn3.contains(r#""id":"m3""#));
+
+    let dir = crate::test_support::protected_test_dir();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let cache_path = dir.path().join("origin.read-cache.json");
+    transport.bind_disk_cache(cache_path.clone());
+    transport.remember_verified_read(
+        [9u8; 32],
+        Some(scope),
+        r#"{"records":[],"next_cursor":null}"#,
+        false,
+    );
+    let mut cfg2 = super::TransportConfig::new("http://127.0.0.1:1");
+    cfg2.allow_loopback_http = true;
+    let restarted = super::HttpTransport::new(cfg2).unwrap();
+    restarted.bind_disk_cache(cache_path);
+    assert!(restarted.verified_record_page([9u8; 32]).is_some(), "restarted transport reloads record pages");
+    assert_eq!(restarted.cached_mailbox_key_proof([1u8; 32]), Some(serde_json::json!({"i": 1})), "restarted transport reloads mailbox_key_proof");
+    assert_eq!(restarted.verified_message_history_for_page(scope, None).unwrap().0.split('.').count(), 3, "restarted transport reloads message history");
+
+    // Monotonic receipt-time context advancement refreshes authorization window without extending backwards.
+    let c1 = peerwork_core::structure_context::VerifiedStructureContext::from_verified_receipt_time(1_800_000_000_000).unwrap();
+    let c0 = peerwork_core::structure_context::VerifiedStructureContext::from_verified_receipt_time(1_799_999_000_000).unwrap();
+    restarted.advance_context_from_receipt("receipt-k", &c1, std::time::Instant::now());
+    assert!(restarted.cached_context("receipt-k").unwrap().server_time_lower_bound_ms() >= 1_800_000_000_000);
+    restarted.advance_context_from_receipt("receipt-k", &c0, std::time::Instant::now());
+    assert!(restarted.cached_context("receipt-k").unwrap().server_time_lower_bound_ms() >= 1_800_000_000_000);
 }
 
 }

@@ -61,7 +61,7 @@ impl AgentTools {
                     if !matches!(request, AgentRequest::Act { .. }) {return Err(invalid("OPERATION_NOT_FOUND"));}
                 }
                 let cache_key = serde_json::json!([self.client.origin(), self.client.actor_id(), &workspace, instance]).to_string();
-                let cached = if matches!(request, AgentRequest::Read { .. } | AgentRequest::Protocol { .. }) {
+                let cached = if matches!(request, AgentRequest::Read { .. } | AgentRequest::Protocol { .. } | AgentRequest::Act { .. }) {
                     resolved_instance_cache().lock().ok().and_then(|c| c.get(&cache_key).cloned())
                 } else {
                     None

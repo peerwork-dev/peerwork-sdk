@@ -21,6 +21,10 @@ pub struct VerifiedStructureContext {
     server_time_ms: u64,
 }
 impl VerifiedStructureContext {
+    pub fn from_verified_receipt_time(server_time_ms: u64) -> Option<Self> {
+        (server_time_ms <= 9_007_199_254_740_991_u64 - AUTHORIZATION_TTL_MS)
+            .then_some(Self { server_time_ms })
+    }
     pub fn server_time_ms(&self) -> u64 { self.server_time_ms }
     pub fn expires_at_ms(&self) -> u64 { self.server_time_ms + AUTHORIZATION_TTL_MS }
 }

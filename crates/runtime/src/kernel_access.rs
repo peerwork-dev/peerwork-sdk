@@ -20,7 +20,7 @@ use std::time::{Duration,Instant};
 
 /// Discovery changes only with a service release. An operation that finds an
 /// older copy revalidates it before use.
-const DISCOVERY_REFRESH:Duration=Duration::from_secs(300);
+const DISCOVERY_REFRESH:Duration=Duration::from_secs(3600);
 
 #[derive(Default)]
 struct PersistentSession {
@@ -391,6 +391,9 @@ impl KernelAccess {
         }
         client.bind_content_key_path(self.content_key_path_for_origin(client.origin()));
         client.bind_access_recipient_path(self.access_recipient_path(client.origin()));
+        if self.session.is_some() {
+            client.transport().bind_disk_cache(self.read_cache_path_for_origin(client.origin()));
+        }
         if let Some(session)=&self.session{
             // Ordinary clients still open/validate their own protected stores
             // and select current keys. These bounded idle connections merely
@@ -417,6 +420,9 @@ impl KernelAccess {
 
     pub(crate) fn content_key_path_for_origin(&self,origin:&str)->PathBuf{
         self.identity_path.with_extension(format!("{}.content-keys.sqlite",sha256_hex(origin.as_bytes())))
+    }
+    pub(crate) fn read_cache_path_for_origin(&self,origin:&str)->PathBuf{
+        self.identity_path.with_extension(format!("{}.read-cache.json",sha256_hex(origin.as_bytes())))
     }
     pub(crate) fn communication_executor(&self)->Result<Arc<Runtime>,KernelAccessError>{self.runtime()}
     pub(crate) fn delivery_wakes(&self,token:&str,cancel:&CancellationToken,on_wake:impl Fn(bool))->Result<(),KernelAccessError>{

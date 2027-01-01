@@ -283,14 +283,15 @@ impl KernelClient {
         let mut message_keys=None;
         if (request.get("plaintext_contents").is_some()||request.get("plaintext_message").is_some()) && self.journal.verified_pending(&command_id,identity.key_id(),self.discovery.audience_utf16())?.is_none(){
             let workspace=required_text(&command,"workspace_id")?;
-            let pinned_message=if request.get("plaintext_message").is_some()&&self.content_key_store_path().is_file(){
+            let pinned_message=if self.content_key_store_path().is_file(){
                 let _key_phase=self.transport.phase(crate::transport::ClientPhase::BodyKeySelection);
                 let keys=crate::kernel_intents::StructureContentKeys::open(&self.content_key_store_path(),self.content_config())?;
                 let pinned=keys.has_pinned_selected(identity.key_id(),&workspace)?;
                 // Retain this validated connection, not a cached key/head.
                 // It owns no transaction across any prerequisite network work;
                 // sealing still selects the then-current key from SQLite.
-                message_keys=Some(keys);pinned
+                if request.get("plaintext_message").is_some(){message_keys=Some(keys);}
+                pinned
             }else{false};
             if !pinned_message{Box::pin(self.ensure_structure_content_ready(identity,authority,&workspace,cancel)).await?;}
             // A new encrypted packet must be frozen with verified time, not
@@ -353,10 +354,12 @@ impl KernelClient {
         Ok(match outcome{
             StructureIntentOutcome::Accepted(mut result)=>{
                 let action=command.get("action_id").and_then(WireValue::as_string).ok_or(KernelClientError::InvalidCommand)?;
-                if action=="structure.message.send" {
+                if matches!(action.as_str(),"structure.message.send"|"structure.conversation.post"|"structure.action") {
                     let value=result.structure_result_json.as_deref().and_then(|v|serde_json::from_str::<serde_json::Value>(v).ok());
                     if value.as_ref().is_some_and(|v|v["status"]=="REJECTED_NO_EFFECT"&&v["error"]["code"]=="CONTENT_KEY_STALE"){
-                        if let Some(stale)=command.get("body").and_then(|v|v.get("content")).and_then(|v|v.get("body")).and_then(|v|v.get("key_id")).and_then(WireValue::as_string){
+                        let stale=command.get("body").and_then(|v|v.get("content")).and_then(|v|v.get("body")).and_then(|v|v.get("key_id")).and_then(WireValue::as_string)
+                            .or_else(||command.get("body").and_then(|v|v.get("contents")).and_then(|v|match v{WireValue::Array(items)=>items.first(),_=>None}).and_then(|v|v.get("body")).and_then(|v|v.get("key_id")).and_then(WireValue::as_string));
+                        if let Some(stale)=stale{
                             let invalidated=(||->Result<(),KernelClientError>{
                                 let mut keys=crate::kernel_intents::StructureContentKeys::open(&self.content_key_store_path(),self.content_config())?;
                                 Ok(keys.invalidate_selected(identity.key_id(),&required_text(&command,"workspace_id")?,&stale)?)
@@ -792,6 +795,7 @@ impl KernelClient {
     /// growing archive of pages/events in the local mutation outbox. Explicit
     /// caller IDs/keys retain the durable historical-query behavior.
     pub(super) async fn submit_structure_read(&self,signed:&SignedPreparedCommand,cancel:&CancellationToken,prefer_minimal:bool)->Result<KernelAcceptedResult,KernelClientError>{
+        let started=Instant::now();
         let receipt_key=self.discovery.receipt_public_key();
         let (page_key,continuation)=verified_read_key(signed,receipt_key,prefer_minimal)
             .map_or((None,false),|(key,continuation)|(Some(key),continuation));
@@ -833,6 +837,11 @@ impl KernelClient {
             return Err(classify_http_rejection(response.status,&response.wire));
         }
         let proof=proof.map_err(|_|KernelClientError::Store(JournalError::InvalidReceipt))?;
+        if response.status==200 {
+            if let Some(ctx)=peerwork_core::structure_context::VerifiedStructureContext::from_verified_receipt_time(proof.accepted_at()){
+                self.transport.advance_context_from_receipt(receipt_key,&ctx,started);
+            }
+        }
         let unchanged=page.as_ref().filter(|page| response.status==200 && page.result.as_ref()==proof.result_canonical_json());
         let raw=page_key.filter(|_| response.status==200 && unchanged.is_none())
             .map(|key|(key,proof.result_canonical_json().to_owned()));
