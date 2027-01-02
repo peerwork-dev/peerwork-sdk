@@ -334,7 +334,21 @@ impl KernelAccess {
         let journal=self.session.as_ref().and_then(|s|s.journal_keeper.lock().ok()?.take());
         let keys=self.session.as_ref().and_then(|s|s.keys_keeper.lock().ok()?.take());
         if runtime.is_some()||journal.is_some()||keys.is_some(){
-            let _=tokio::task::spawn_blocking(move||drop((runtime,journal,keys))).await;
+            let (tx,rx)=tokio::sync::oneshot::channel();
+            let spawned=std::thread::Builder::new()
+                .name("peerwork-session-close".into())
+                .spawn(move||{
+                    drop((journal,keys));
+                    if let Some(runtime)=runtime{
+                        if let Ok(runtime)=Arc::try_unwrap(runtime){
+                            runtime.shutdown_timeout(Duration::from_secs(3));
+                        }
+                    }
+                    let _=tx.send(());
+                });
+            if spawned.is_ok(){
+                let _=tokio::time::timeout(Duration::from_secs(4),rx).await;
+            }
         }
     }
 

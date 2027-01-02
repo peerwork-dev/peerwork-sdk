@@ -1163,16 +1163,33 @@ pub async fn serve(
     connections.abort_all();
     while connections.join_next().await.is_some() {}
     control_connections.abort_all();while control_connections.join_next().await.is_some(){}
-    let maintenance=std::mem::take(&mut *runtime.rebind_tasks.lock().await);
-    for (_,task) in maintenance {let _=task.await;}
+    let aux_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let maintenance = std::mem::take(&mut *runtime.rebind_tasks.lock().await);
+    for (_, mut task) in maintenance {
+        if tokio::time::timeout_at(aux_deadline, &mut task).await.is_err() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
     // A host call may already have reached the selected session. Finish its
-    // evidence write while the owning engine remains available.
-    let _ = cleanup_job.await;
-    let _ = notification_job.await;
+    // evidence write while the owning engine remains available, bounded so a
+    // wedged worker thread cannot block daemon shutdown indefinitely.
+    let mut cleanup_job = cleanup_job;
+    if tokio::time::timeout_at(aux_deadline, &mut cleanup_job).await.is_err() {
+        cleanup_job.abort();
+        let _ = cleanup_job.await;
+    }
+    let mut notification_job = notification_job;
+    if tokio::time::timeout_at(aux_deadline, &mut notification_job).await.is_err() {
+        notification_job.abort();
+        let _ = notification_job.await;
+    }
     runtime.hosts.lock().await.close().await;
     let mut close_error = None;
+    let owner_deadline = tokio::time::Instant::now() + crate::participant::ENGINE_CLOSE_TIMEOUT;
     for owner in runtime.owners.values() {
-        if let Err(error) = owner.close().await {
+        let remaining = owner_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if let Err(error) = owner.close_with_timeout(remaining).await {
             close_error.get_or_insert(error);
         }
     }
@@ -1300,7 +1317,7 @@ pub fn cli(args: &[String]) -> Value {
             .enable_all()
             .build()
             .map_err(|_| local("EXECUTOR_FAILED"))?;
-        match args {
+        let out = match args {
             [verb, path] if verb == "run" => {
                 let config = serde_json::from_value(
                     private_json(Path::new(path), 65536)
@@ -1337,8 +1354,10 @@ pub fn cli(args: &[String]) -> Value {
                                 if let Ok(_writer)=SecureStateStore::open(&directory.join("runtime.state")) {
                                     if let Ok(_intent)=SecureStateStore::open(&directory.join("startup.state")) {
                                         if crate::runtime_startup::read(directory)?.is_some_and(|p|!p.automatic) {
+                                            executor.shutdown_timeout(Duration::from_secs(1));
                                             return Ok(json!({"ok":true,"value":{"state":"STOPPED","automatic_startup":"DISABLED","confirmation":"ORIGINAL_WRITER_RELEASED"}}));
                                         }
+                                        executor.shutdown_timeout(Duration::from_secs(1));
                                         return result;
                                     }
                                 }
@@ -1350,7 +1369,9 @@ pub fn cli(args: &[String]) -> Value {
                 result
             }
             _ => Err(local("RUNTIME_ARGUMENT_INVALID")),
-        }
+        };
+        executor.shutdown_timeout(Duration::from_secs(1));
+        out
     }
     run(args).unwrap_or_else(|error| json!({"state":"FAILED","error":error}))
 }

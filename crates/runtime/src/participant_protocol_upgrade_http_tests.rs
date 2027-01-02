@@ -291,6 +291,7 @@ async fn workspace_client_uses_current_grants_without_local_role_refresh(){
     let pending_host=waiting.run_agent(host_request.clone()).await.unwrap();assert_eq!(pending_host["blocker"]["code"],"HOST_CONTEXT_REQUIRED","{pending_host}");assert_eq!(pending_host["client_authority_model"],"SERVICE_CURRENT");
     drop(waiting);let mut waiting=Connect::open(&waiting_registry).unwrap();waiting.refresh_protocol_alias(Some("owner"),Some(&ws),"tickets",None).await.unwrap();
     let pending_host=waiting.run_agent(host_request).await.unwrap();assert_eq!(pending_host["blocker"]["code"],"HOST_CONTEXT_REQUIRED","{pending_host}");assert_eq!(pending_host["client_authority_model"],"SERVICE_CURRENT");drop(waiting);
+    crate::kernel_client::KernelClient::clear_execution_route_cache_for_test();
     let grant=call(&tools,"manage",json!({"mode":"read","operation":"grant.get","protocol":"tickets","body":{"actor_id":config.expected_actor}})).await;
     let changed=call(&tools,"manage",json!({"mode":"invoke","operation":"grant.set","protocol":"tickets","operation_id":"permission-add-update","body":{"actor_id":config.expected_actor,"membership_id":membership,"expected_grant_revision":grant["grant"]["grant_revision"],"actions":["ticket.create","ticket.update"],"protocol_roles":["WORKER"],"capabilities":["WRITE"],"expires_at":null},"wait_ms":5000})).await;assert_eq!(changed["state"],"ACCEPTED","{changed}");
     let updated=call(&tools,"act",update("permission-after",first,2)).await;assert_eq!(updated["state"],"ACCEPTED","{updated}");

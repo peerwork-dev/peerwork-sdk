@@ -8,6 +8,21 @@ fn resolved_instance_cache() -> &'static Mutex<BTreeMap<String, String>> {
     CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
+fn cached_resolved_instance(key: &str) -> Option<String> {
+    resolved_instance_cache().lock().ok()?.get(key).cloned()
+}
+
+fn remember_resolved_instance(key: &str, digest: &str) {
+    if let Ok(mut c) = resolved_instance_cache().lock() {
+        if c.len() >= 128 && !c.contains_key(key) {
+            if let Some(first) = c.keys().next().cloned() {
+                c.remove(&first);
+            }
+        }
+        c.insert(key.to_owned(), digest.to_owned());
+    }
+}
+
 impl AgentTools {
     pub(super) async fn select_instance(&self, selector: &str, request: &AgentRequest) -> Result<Self> {
         let (workspace, instance) = match selector.split_once('/') {
@@ -62,7 +77,7 @@ impl AgentTools {
                 }
                 let cache_key = serde_json::json!([self.client.origin(), self.client.actor_id(), &workspace, instance]).to_string();
                 let cached = if matches!(request, AgentRequest::Read { .. } | AgentRequest::Protocol { .. } | AgentRequest::Act { .. }) {
-                    resolved_instance_cache().lock().ok().and_then(|c| c.get(&cache_key).cloned())
+                    cached_resolved_instance(&cache_key)
                 } else {
                     None
                 };
@@ -74,12 +89,7 @@ impl AgentTools {
                         .or_else(|| observed["instance"]["protocol_digest"].as_str())
                         .ok_or_else(|| invalid("PROTOCOL_RESOLUTION_FAILED"))?
                         .to_owned();
-                    if let Ok(mut c) = resolved_instance_cache().lock() {
-                        if c.len() >= 128 && !c.contains_key(&cache_key) {
-                            if let Some(first) = c.keys().next().cloned() { c.remove(&first); }
-                        }
-                        c.insert(cache_key, digest.clone());
-                    }
+                    remember_resolved_instance(&cache_key, &digest);
                     digest
                 };
                 (Scope { workspace_id: Some(workspace), instance_id: Some(instance.into()), protocol_digest: Some(digest) }, client.clone())

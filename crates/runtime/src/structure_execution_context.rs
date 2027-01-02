@@ -7,6 +7,9 @@ use std::{collections::BTreeMap,sync::{Mutex,OnceLock}};
 fn invalid()->KernelClientError{KernelClientError::InvalidCommand}
 fn encode(value:&Value)->Result<Vec<u8>,KernelClientError>{serde_json::to_vec(value).map_err(|_|invalid())}
 fn cache()->&'static Mutex<BTreeMap<String,(String,String)>>{static CACHE:OnceLock<Mutex<BTreeMap<String,(String,String)>>>=OnceLock::new();CACHE.get_or_init(||Mutex::new(BTreeMap::new()))}
+fn cached_route(key:&str)->Result<Option<(String,String)>,KernelClientError>{
+    Ok(cache().lock().map_err(|_|invalid())?.get(key).cloned())
+}
 fn remember_route(key:&str,context:&str,protocol:&str){
     if let Ok(mut saved)=cache().lock(){
         if saved.len()>=128 && !saved.contains_key(key){
@@ -14,6 +17,19 @@ fn remember_route(key:&str,context:&str,protocol:&str){
         }
         saved.insert(key.to_owned(),(context.to_owned(),protocol.to_owned()));
     }
+}
+async fn cached_or_fetch_route<F,Fut>(key:&str,fetch:F)->Result<(String,String),KernelClientError>
+where
+    F:FnOnce()->Fut,
+    Fut:std::future::Future<Output=Result<(String,String),KernelClientError>>,
+{
+    let found=cached_route(key)?;
+    if let Some(pair)=found{
+        return Ok(pair);
+    }
+    let pair=fetch().await?;
+    remember_route(key,&pair.0,&pair.1);
+    Ok(pair)
 }
 type Gate=tokio::sync::Mutex<()>;
 fn route_gate(key:&str)->Option<std::sync::Arc<Gate>>{
@@ -47,6 +63,12 @@ fn cached_action_kind(protocol:&str,action_id:&str)->Option<String>{
 }
 fn routed(action:&str)->bool{crate::participant_actions::execution_routed(action)}
 impl KernelClient {
+    #[cfg(test)]
+    pub(crate) fn clear_execution_route_cache_for_test() {
+        if let Ok(mut saved) = cache().lock() {
+            saved.clear();
+        }
+    }
     pub(crate) async fn select_execution_intent(&mut self,identity:&KernelIdentity,authority:&str,wire:&[u8],cancel:&CancellationToken)->Result<Vec<u8>,KernelClientError>{
         let request:Value=serde_json::from_slice(wire).map_err(|_|invalid())?;
         let action=request["action"].as_str().ok_or_else(invalid)?;
@@ -63,7 +85,7 @@ impl KernelClient {
         let Some(workspace)=request["workspace_id"].as_str()else{return Err(invalid());};
         let selection=if let Some(context)=request["body"]["execution_context_id"].as_str(){format!("ctx:{context}")}else if let Some(record)=request["body"]["record_id"].as_str(){record.into()}else{return Ok(None);};
         let key=json!([self.origin(),self.discovery.receipt_public_key(),identity.actor_id(),workspace,instance,selection]).to_string();
-        cache().lock().map_err(|_|invalid())?.get(&key).map(|(_,protocol)|Some(protocol.clone())).ok_or(KernelClientError::InvalidResult)
+        cached_route(&key)?.map(|(_,protocol)|Some(protocol)).ok_or(KernelClientError::InvalidResult)
     }
     pub(crate) async fn prepare_execution_intent(&mut self,identity:&KernelIdentity,authority:&str,wire:&[u8],cancel:&CancellationToken)->Result<Vec<u8>,KernelClientError>{
         let request:Value=serde_json::from_slice(wire).map_err(|_|invalid())?;
@@ -106,7 +128,7 @@ impl KernelClient {
     async fn record_execution(&mut self,identity:&KernelIdentity,authority:&str,workspace:&str,instance:&str,record:&str,cancel:&CancellationToken)->Result<(String,String),KernelClientError>{
         if !crate::workspace_urls::token(record){return Err(invalid());}
         let key=json!([self.origin(),self.discovery.receipt_public_key(),identity.actor_id(),workspace,instance,record]).to_string();
-        if let Some(found)=cache().lock().map_err(|_|invalid())?.get(&key).cloned(){return Ok(found);}
+        if let Some(found)=cached_route(&key)?{return Ok(found);}
         let scope=crate::transport::record_scope(self.discovery.receipt_public_key(),identity.actor_id(),workspace);
         let (context,protocol)=if let Some(route)=self.transport.verified_record_route(scope,instance,record){
             route
@@ -120,7 +142,7 @@ impl KernelClient {
                     guard=gate.lock()=>guard,
                 })
             }else{None};
-            if let Some(found)=cache().lock().map_err(|_|invalid())?.get(&key).cloned(){return Ok(found);}
+            if let Some(found)=cached_route(&key)?{return Ok(found);}
             let data=self.execution_instance(identity,authority,workspace,instance,json!({"record_id":record}),true,cancel).await?;
             let selected=&data["instance"];
             let context=selected["execution_context_id"].as_str().filter(|s|crate::workspace_urls::token(s)).ok_or(KernelClientError::InvalidResult)?.to_owned();
@@ -144,8 +166,14 @@ impl KernelClient {
                 return encode(&request);
             }
             let key=json!([self.origin(),self.discovery.receipt_public_key(),identity.actor_id(),workspace,instance,format!("ctx:{context}")]).to_string();
-            let found=cache().lock().map_err(|_|invalid())?.get(&key).cloned();
-            let protocol=if let Some((_,protocol))=found{protocol}else{let data=self.execution_instance(identity,authority,&workspace,&instance,json!({"execution_context_id":context}),true,cancel).await?;let protocol=data["instance"]["protocol_digest"].as_str().ok_or(KernelClientError::InvalidResult)?.to_owned();let mut saved=cache().lock().map_err(|_|invalid())?;if saved.len()>=128{if let Some(first)=saved.keys().next().cloned(){saved.remove(&first);}}saved.insert(key,(context,protocol.clone()));protocol};
+            let (_,protocol)=cached_or_fetch_route(&key,||{
+                let context=context.clone();
+                async move{
+                    let data=self.execution_instance(identity,authority,&workspace,&instance,json!({"execution_context_id":context}),true,cancel).await?;
+                    let protocol=data["instance"]["protocol_digest"].as_str().ok_or(KernelClientError::InvalidResult)?.to_owned();
+                    Ok((context,protocol))
+                }
+            }).await?;
             if !peerwork_core::structure_execution::has_body_instance_selector(&action){request["protocol_digest"]=json!(protocol);}return encode(&request);
         }
         let mut records=Vec::new();
@@ -164,16 +192,16 @@ impl KernelClient {
             selected=Some(context);
         }
         if selected.is_none()&&peerwork_core::structure_execution::has_body_instance_selector(&action) {
-            if let Some(protocol)=request["body"]["protocol_digest"].as_str(){
+            if let Some(protocol)=request["body"]["protocol_digest"].as_str().map(str::to_owned){
                 let key=json!([self.origin(),self.discovery.receipt_public_key(),identity.actor_id(),&workspace,&instance,format!("proto:{protocol}")]).to_string();
-                if let Some(found)=cache().lock().map_err(|_|invalid())?.get(&key).cloned(){
-                    selected=Some(found);
-                }else{
-                    let data=self.execution_instance(identity,authority,&workspace,&instance,json!({"protocol_digest":protocol}),true,cancel).await?;
-                    let pair=(data["instance"]["execution_context_id"].as_str().ok_or(KernelClientError::InvalidResult)?.to_owned(),data["instance"]["protocol_digest"].as_str().ok_or(KernelClientError::InvalidResult)?.to_owned());
-                    remember_route(&key,&pair.0,&pair.1);
-                    selected=Some(pair);
-                }
+                let pair=cached_or_fetch_route(&key,||async{
+                    let data=self.execution_instance(identity,authority,&workspace,&instance,json!({"protocol_digest":&protocol}),true,cancel).await?;
+                    Ok((
+                        data["instance"]["execution_context_id"].as_str().ok_or(KernelClientError::InvalidResult)?.to_owned(),
+                        data["instance"]["protocol_digest"].as_str().ok_or(KernelClientError::InvalidResult)?.to_owned(),
+                    ))
+                }).await?;
+                selected=Some(pair);
             }
         }
         if selected.is_none()&&(request["default_execution"]==true||matches!(action.as_str(),"structure.protocol.resolve"|"structure.protocol.resource.get")) {
@@ -184,16 +212,16 @@ impl KernelClient {
             selected=Some(pair);
         }
         if selected.is_none()&&action!="structure.action" {
-            if let Some(protocol)=request["protocol_digest"].as_str(){
+            if let Some(protocol)=request["protocol_digest"].as_str().map(str::to_owned){
                 let key=json!([self.origin(),self.discovery.receipt_public_key(),identity.actor_id(),&workspace,&instance,format!("proto:{protocol}")]).to_string();
-                if let Some(found)=cache().lock().map_err(|_|invalid())?.get(&key).cloned(){
-                    selected=Some(found);
-                }else{
-                    let data=self.execution_instance(identity,authority,&workspace,&instance,json!({"protocol_digest":protocol}),true,cancel).await?;
-                    let pair=(data["instance"]["execution_context_id"].as_str().ok_or(KernelClientError::InvalidResult)?.to_owned(),protocol.to_owned());
-                    remember_route(&key,&pair.0,&pair.1);
-                    selected=Some(pair);
-                }
+                let pair=cached_or_fetch_route(&key,||async{
+                    let data=self.execution_instance(identity,authority,&workspace,&instance,json!({"protocol_digest":&protocol}),true,cancel).await?;
+                    Ok((
+                        data["instance"]["execution_context_id"].as_str().ok_or(KernelClientError::InvalidResult)?.to_owned(),
+                        protocol.clone(),
+                    ))
+                }).await?;
+                selected=Some(pair);
             }
         }
         if selected.is_none()&&action=="structure.action" {
@@ -242,7 +270,7 @@ impl KernelClient {
                 if bind_selected_action(&mut request,&data,&context)?!=protocol{return Err(KernelClientError::InvalidResult);}
             }
             let key=json!([self.origin(),self.discovery.receipt_public_key(),identity.actor_id(),workspace,instance,format!("ctx:{context}")]).to_string();
-            let mut saved=cache().lock().map_err(|_|invalid())?;if saved.len()>=128{if let Some(first)=saved.keys().next().cloned(){saved.remove(&first);}}saved.insert(key,(context.clone(),protocol.clone()));drop(saved);
+            remember_route(&key,&context,&protocol);
             if !peerwork_core::structure_execution::has_body_instance_selector(&action){request["protocol_digest"]=json!(protocol);}
             // Protocol role/schema resolution selects by record before role;
             // its public record selector and explicit context are exclusive.
@@ -261,4 +289,67 @@ fn bind_selected_action(request:&mut Value,data:&Value,context:&str)->Result<Str
         request["body"]["expected_binding_revision"]=json!(revision);
     }
     instance["protocol_digest"].as_str().map(str::to_owned).ok_or(KernelClientError::InvalidResult)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    #[test]
+    fn cold_route_cache_miss_releases_mutex_before_await_on_single_thread_local_set() {
+        KernelClient::clear_execution_route_cache_for_test();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let fetches = Arc::new(AtomicUsize::new(0));
+            let key_a = "test-cold-grant-get-proto-route";
+            let key_b = "test-cold-protocol-resolve-body-route";
+
+            let fetches_a = fetches.clone();
+            let first = tokio::task::spawn_local(async move {
+                cached_or_fetch_route(key_a, || async move {
+                    fetches_a.fetch_add(1, Ordering::SeqCst);
+                    tokio::task::yield_now().await;
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    Ok(("ctx-alpha".to_owned(), "proto-alpha".to_owned()))
+                })
+                .await
+            });
+
+            let fetches_b = fetches.clone();
+            let second = tokio::task::spawn_local(async move {
+                cached_or_fetch_route(key_b, || async move {
+                    fetches_b.fetch_add(1, Ordering::SeqCst);
+                    tokio::task::yield_now().await;
+                    Ok(("ctx-beta".to_owned(), "proto-beta".to_owned()))
+                })
+                .await
+            });
+
+            let (ra, rb) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                (first.await.unwrap().unwrap(), second.await.unwrap().unwrap())
+            })
+            .await
+            .expect("single-thread LocalSet route resolution must never deadlock");
+
+            assert_eq!(ra, ("ctx-alpha".to_owned(), "proto-alpha".to_owned()));
+            assert_eq!(rb, ("ctx-beta".to_owned(), "proto-beta".to_owned()));
+            assert_eq!(fetches.load(Ordering::SeqCst), 2);
+
+            // Subsequent lookups hit the populated route cache without re-fetching.
+            let hit = cached_or_fetch_route(key_a, || async {
+                panic!("warm route must not re-fetch");
+            })
+            .await
+            .unwrap();
+            assert_eq!(hit, ("ctx-alpha".to_owned(), "proto-alpha".to_owned()));
+        });
+    }
 }

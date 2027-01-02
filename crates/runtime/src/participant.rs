@@ -1240,6 +1240,9 @@ impl ParticipantClient {
     /// Only the owner client controls engine lifetime; restricted sessions do
     /// not receive a shutdown method through runtime/MCP projections.
     pub async fn close(&self) -> Result<()> {
+        self.close_with_timeout(ENGINE_CLOSE_TIMEOUT).await
+    }
+    pub(crate) async fn close_with_timeout(&self, budget: Duration) -> Result<()> {
         if self.namespace != "program" {
             return Err(ParticipantError::local("ADMIN_REQUIRED", "AUTHORIZATION"));
         }
@@ -1251,10 +1254,23 @@ impl ParticipantClient {
             .map_err(|_| ParticipantError::unavailable())?
             .take();
         if let Some(thread) = thread {
-            tokio::task::spawn_blocking(move || thread.join())
-                .await
-                .map_err(|_| ParticipantError::unavailable())?
+            let (tx, rx) = oneshot::channel();
+            std::thread::Builder::new()
+                .name("peerwork-engine-close".into())
+                .spawn(move || {
+                    let _ = tx.send(thread.join().is_ok());
+                })
                 .map_err(|_| ParticipantError::unavailable())?;
+            match tokio::time::timeout(budget, rx).await {
+                Ok(Ok(true)) => {}
+                Ok(_) => return Err(ParticipantError::unavailable()),
+                Err(_) => {
+                    return Err(ParticipantError::local(
+                        "ENGINE_SHUTDOWN_TIMEOUT",
+                        "CLOSE",
+                    ))
+                }
+            }
         }
         Ok(())
     }
@@ -1318,6 +1334,9 @@ fn admit_request(store:&mut Store,identity:&KernelIdentity,config:&ParticipantCo
     if op.is_terminal(){let _=done_tx.send(op.clone());}else{let list=waiters.entry((context.namespace,original.operation_id)).or_default();list.retain(|w|!w.is_closed());if list.len()<16{list.push(done_tx);}}
     Ok(Admission{operation:op,completed:done_rx})
 }
+
+const ENGINE_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const ENGINE_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 async fn engine_loop(
     config: ParticipantConfig,
@@ -1603,15 +1622,43 @@ async fn engine_loop(
     receiver.close();
     cancel.cancel();
     // Native operations preserve their exact plans/packets on cancellation.
-    // Await all owned tasks before releasing state locks; no detached worker.
-    while let Some(result) = jobs.join_next_with_id().await {
-        if let Ok((id, JobResult::Mutation(value))) = result {
-            if let Some(JobKind::Mutation(key)) = job_kinds.remove(&id) {
-                retry_persistence.insert(key, value);
+    // Await owned tasks within a bounded drain window so a non-cooperative
+    // future cannot block engine shutdown forever.
+    let mut watch_task = watch_task;
+    let drain_deadline = tokio::time::Instant::now() + ENGINE_DRAIN_TIMEOUT;
+    loop {
+        if jobs.is_empty() {
+            break;
+        }
+        match tokio::time::timeout_at(drain_deadline, jobs.join_next_with_id()).await {
+            Ok(Some(result)) => {
+                if let Ok((id, JobResult::Mutation(value))) = result {
+                    if let Some(JobKind::Mutation(key)) = job_kinds.remove(&id) {
+                        retry_persistence.insert(key, value);
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(_) => {
+                jobs.abort_all();
+                while let Some(result) = jobs.join_next_with_id().await {
+                    if let Ok((id, JobResult::Mutation(value))) = result {
+                        if let Some(JobKind::Mutation(key)) = job_kinds.remove(&id) {
+                            retry_persistence.insert(key, value);
+                        }
+                    }
+                }
+                break;
             }
         }
     }
-    let _ = watch_task.await;
+    if tokio::time::timeout_at(drain_deadline, &mut watch_task)
+        .await
+        .is_err()
+    {
+        watch_task.abort();
+        let _ = watch_task.await;
+    }
     access.close_session_executor_async().await;
     for (key, value) in retry_persistence {
         let _ = store.finish(&key.0, &key.1, &identity, &value);
@@ -2068,6 +2115,45 @@ mod tests {
                 <= metrics["max_inflight"].as_u64().unwrap() + 1
         );
         client.close().await.unwrap();
+    }
+
+    #[test]
+    fn close_with_timeout_returns_bounded_error_when_engine_thread_is_wedged_without_hanging_executor() {
+        let (_release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let wedged = std::thread::Builder::new()
+            .name("synthetic-wedged-engine".into())
+            .spawn(move || {
+                let _ = release_rx.recv();
+            })
+            .unwrap();
+        let (tx, _rx) = mpsc::channel(1);
+        let client = ParticipantClient {
+            shared: Arc::new(Shared {
+                state_binding: "synthetic".into(),
+                sender: tx,
+                cancel: KernelCancellationToken::new(),
+                thread: Mutex::new(Some(wedged)),
+                actor: "A".repeat(43),
+                origin: "http://127.0.0.1:1".into(),
+            }),
+            namespace: "program".into(),
+            capability: Capability::service(),
+            local_live: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        };
+
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = Instant::now();
+        let err = executor
+            .block_on(client.close_with_timeout(Duration::from_millis(60)))
+            .unwrap_err();
+        executor.shutdown_timeout(Duration::from_millis(100));
+        assert_eq!(err.code, "ENGINE_SHUTDOWN_TIMEOUT");
+        assert_eq!(err.phase, "CLOSE");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // Dropping `_release_tx` at end of scope lets the synthetic thread exit cleanly.
     }
 }
 

@@ -326,8 +326,15 @@ impl Hosts {
     }
     pub async fn close(&mut self) {
         let jobs = std::mem::take(&mut self.jobs);
-        for (_, job) in jobs {
-            let _ = job.task.await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        for (_, mut job) in jobs {
+            if tokio::time::timeout_at(deadline, &mut job.task)
+                .await
+                .is_err()
+            {
+                job.task.abort();
+                let _ = job.task.await;
+            }
         }
     }
     pub(super) fn configurations(&self)->Vec<HostConfig>{self.configs.clone()}
